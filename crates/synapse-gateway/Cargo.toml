@@ -52,7 +52,7 @@ tracing-subscriber = { workspace = true }
 opentelemetry = "0.32"
 opentelemetry_sdk = { version = "0.32", optional = true }
 opentelemetry-prometheus = { version = "0.32", optional = true }
-opentelemetry-otlp = { version = "0.32", default-features = false, features = ["http-proto", "metrics", "reqwest-blocking-client"], optional = true }
+opentelemetry-otlp = { version = "0.32", default-features = false, features = ["http-proto", "metrics", "trace", "reqwest-blocking-client"], optional = true }
 prometheus = { version = "0.14", optional = true }
 anyhow = { workspace = true }
 thiserror = "1"

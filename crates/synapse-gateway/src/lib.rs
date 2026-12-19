@@ -31,5 +31,6 @@ pub mod routing;
 #[cfg(feature = "server")]
 pub mod server;
 pub mod telemetry;
+pub mod trace_ctx;
 pub mod vertex_endpoint;
 pub mod vertex_native;
