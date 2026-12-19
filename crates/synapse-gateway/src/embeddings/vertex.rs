@@ -140,10 +140,13 @@ impl EmbeddingProvider for VertexEmbedder {
                 status: 502,
                 body: format!("vertex auth: {e}"),
             })?;
+        let mut trace_headers = reqwest::header::HeaderMap::new();
+        crate::trace_ctx::inject_current_trace_headers(&mut trace_headers);
         let resp = self
             .client
             .post(self.predict_url(model))
             .bearer_auth(token)
+            .headers(trace_headers)
             .json(&build_predict_body(inputs, dims))
             .send()
             .await

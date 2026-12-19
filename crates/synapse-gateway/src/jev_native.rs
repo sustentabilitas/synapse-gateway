@@ -55,9 +55,12 @@ impl JevNativeProvider {
     /// upstream status/body — successes and errors both pass through
     /// untranslated, like `VertexNativeProvider::passthrough_request`.
     pub async fn evaluate(&self, body: Value) -> Result<reqwest::Response, GatewayError> {
+        let mut trace_headers = reqwest::header::HeaderMap::new();
+        crate::trace_ctx::inject_current_trace_headers(&mut trace_headers);
         self.http
             .post(format!("{}/v1/systemone", self.base_url))
             .bearer_auth(&self.api_key)
+            .headers(trace_headers)
             .json(&body)
             .send()
             .await

@@ -40,7 +40,7 @@ use synapse_identity::PeerSpiffeId;
 use synapse_mcp::{is_valid_server_name, McpRegistry, RegisteredUpstream};
 use tower::Service;
 
-use crate::auth::{AuthenticatedCtx, TlsConnectionMarker};
+use crate::auth::TlsConnectionMarker;
 use crate::error::GatewayError;
 use crate::extensions::{ExtensionRequest, ExtensionSurface, ExtensionTarget, ExtensionVerdict};
 use crate::gateway::{Gateway, GatewaySnapshot, RequestCtx};
@@ -48,7 +48,7 @@ use crate::guard::leaves::{mcp_argument_leaves, mcp_call_result_leaves};
 use crate::guard::GuardLane;
 use crate::ledger::UsageEntry;
 use crate::quotas::{QuotaCheck, QuotaSurface, QuotaTarget};
-use crate::server::stamped_ctx;
+use crate::server::{stamped_ctx_from_extensions, SharedRequestTraceMeta};
 
 /// Maximum inbound MCP HTTP request body size (`16 MiB`).
 const MAX_MCP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -385,12 +385,11 @@ async fn handle_mcp_http_request(
         Err(BodyReadError::Malformed) => return StatusCode::BAD_REQUEST.into_response(),
     };
 
-    let auth_ctx = parts
-        .extensions
-        .get::<AuthenticatedCtx>()
-        .cloned()
-        .map(axum::Extension);
-    let (mut ctx, request_id) = stamped_ctx(auth_ctx, &parts.headers);
+    let (mut ctx, request_id) = stamped_ctx_from_extensions(
+        &parts.extensions,
+        &parts.headers,
+        &state.gateway.default_tenant,
+    );
     ctx.tenant = ctx.tenant.filter(|s| !s.is_empty());
     let tenant = ctx
         .tenant
@@ -414,6 +413,17 @@ async fn handle_mcp_http_request(
                     let elapsed = started.elapsed().as_secs_f64();
                     match rpc_obj.get("method").and_then(Value::as_str) {
                         Some("tools/list") => {
+                            if let Some((mut span, _)) = crate::trace_ctx::start_child_span(
+                                "mcp.tools/list",
+                                opentelemetry::trace::SpanKind::Client,
+                                vec![
+                                    opentelemetry::KeyValue::new("mcp.server", server.clone()),
+                                    opentelemetry::KeyValue::new("synapse.tenant", tenant.clone()),
+                                    opentelemetry::KeyValue::new("synapse.outcome", "denied"),
+                                ],
+                            ) {
+                                span.finish_err("denied");
+                            }
                             state
                                 .gateway
                                 .metrics
@@ -430,6 +440,21 @@ async fn handle_mcp_http_request(
                                         && !t.chars().any(char::is_control)
                                 })
                             {
+                                if let Some((mut span, _)) = crate::trace_ctx::start_child_span(
+                                    "mcp.tools/call",
+                                    opentelemetry::trace::SpanKind::Client,
+                                    vec![
+                                        opentelemetry::KeyValue::new("mcp.server", server.clone()),
+                                        opentelemetry::KeyValue::new("mcp.tool", tool.to_string()),
+                                        opentelemetry::KeyValue::new(
+                                            "synapse.tenant",
+                                            tenant.clone(),
+                                        ),
+                                        opentelemetry::KeyValue::new("synapse.outcome", "denied"),
+                                    ],
+                                ) {
+                                    span.finish_err("denied");
+                                }
                                 state
                                     .gateway
                                     .metrics
@@ -480,6 +505,9 @@ async fn handle_mcp_http_request(
 
     let is_delete = parts.method == Method::DELETE;
     parts.extensions.insert(PinnedSnapshot(Arc::clone(&snap)));
+    if let Some(scope) = crate::trace_ctx::current_trace_scope() {
+        parts.extensions.insert(scope);
+    }
     let rebuilt_req = Request::from_parts(parts, Body::from(body_bytes));
     let mut svc = state.service.clone();
     let response = match Service::call(&mut svc, rebuilt_req).await {
@@ -512,12 +540,12 @@ async fn handle_mcp_http_request(
 
 async fn list_mcp_servers(
     State(state): State<CatalogState>,
-    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
     headers: HeaderMap,
     uri: Uri,
     extensions: Extensions,
 ) -> Response {
-    let (mut ctx, request_id) = stamped_ctx(auth_ctx, &headers);
+    let (mut ctx, request_id) =
+        stamped_ctx_from_extensions(&extensions, &headers, &state.gateway.default_tenant);
     ctx.tenant = ctx.tenant.filter(|s| !s.is_empty());
     let mut tenant = ctx
         .tenant
@@ -554,6 +582,9 @@ async fn list_mcp_servers(
         {
             ExtensionVerdict::Allow(mut updated_ctx) => {
                 updated_ctx.tenant = updated_ctx.tenant.filter(|s| !s.is_empty());
+                if let Some(tm) = extensions.get::<SharedRequestTraceMeta>() {
+                    tm.record_ctx(&updated_ctx, &state.gateway.default_tenant);
+                }
                 tenant = updated_ctx
                     .tenant
                     .as_deref()
@@ -931,6 +962,8 @@ struct McpRequestMeta {
     tenant: String,
     request_id: String,
     headers: HeaderMap,
+    trace_scope: Option<crate::trace_ctx::TaskTraceScope>,
+    trace_meta: Option<SharedRequestTraceMeta>,
 }
 
 fn extract_request_meta(
@@ -971,12 +1004,8 @@ fn extract_request_meta_from_parts(
         .map(|p| Arc::clone(&p.0))
         .unwrap_or_else(|| gateway.snapshot());
 
-    let auth_ctx = parts
-        .extensions
-        .get::<AuthenticatedCtx>()
-        .cloned()
-        .map(axum::Extension);
-    let (mut ctx, request_id) = stamped_ctx(auth_ctx, &parts.headers);
+    let (mut ctx, request_id) =
+        stamped_ctx_from_extensions(&parts.extensions, &parts.headers, &gateway.default_tenant);
     ctx.tenant = ctx.tenant.filter(|s| !s.is_empty());
     let tenant = ctx
         .tenant
@@ -991,6 +1020,11 @@ fn extract_request_meta_from_parts(
         tenant,
         request_id,
         headers: parts.headers.clone(),
+        trace_scope: parts
+            .extensions
+            .get::<crate::trace_ctx::TaskTraceScope>()
+            .cloned(),
+        trace_meta: parts.extensions.get::<SharedRequestTraceMeta>().cloned(),
     })
 }
 
@@ -1046,230 +1080,308 @@ struct GatewayMcpHandler {
     pool: Arc<McpClientPool>,
 }
 
+fn finish_mcp_span(span: &mut crate::trace_ctx::ActiveSpan, tenant: &str, outcome: &'static str) {
+    span.set_attributes([
+        opentelemetry::KeyValue::new("synapse.tenant", tenant.to_string()),
+        opentelemetry::KeyValue::new("synapse.outcome", outcome),
+    ]);
+    if outcome == "ok" {
+        span.finish_ok();
+    } else {
+        span.finish_err(outcome);
+    }
+}
+
 impl GatewayMcpHandler {
     fn timeout_duration(&self) -> Duration {
         self.gateway.timeouts.first_chunk
     }
-}
 
-impl ServerHandler for GatewayMcpHandler {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    async fn run_in_request_scope<F, T>(&self, meta: &McpRequestMeta, fut: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        use tracing::Instrument as _;
+
+        match meta.trace_scope.clone() {
+            Some(parent_scope) => {
+                let trace_id = parent_scope.trace_id_hex();
+                let span_id = parent_scope.span_id_hex();
+                let req_span = tracing::info_span!(
+                    "request",
+                    trace_id = %trace_id,
+                    span_id = %span_id,
+                    request_id = %meta.request_id,
+                );
+                crate::trace_ctx::with_trace_scope(parent_scope, fut.instrument(req_span)).await
+            }
+            None => fut.await,
+        }
     }
 
-    async fn list_tools(
+    async fn list_tools_scoped(
         &self,
         request: Option<PaginatedRequestParams>,
-        context: RequestContext<RoleServer>,
+        mut meta: McpRequestMeta,
     ) -> Result<ListToolsResult, McpError> {
         let started = Instant::now();
-        let mut meta = extract_request_meta(&self.gateway, &context)?;
         let snap = Arc::clone(&meta.snap);
         let access_policy = &snap.access_policy;
 
-        if access_policy.is_enforcing() {
-            if !access_policy.allows_mcp_server(&meta.ctx, &meta.tenant, &meta.server) {
-                self.gateway.metrics.rbac_decision("mcp", "deny");
-                self.gateway.metrics.mcp_request(
-                    &meta.server,
-                    "_list",
-                    "denied",
-                    started.elapsed().as_secs_f64(),
-                );
-                return Err(McpError::new(
-                    ErrorCode(-32003),
-                    format!("Access denied to MCP server '{}'", meta.server),
-                    None,
-                ));
-            }
-            self.gateway.metrics.rbac_decision("mcp", "allow");
-        }
+        let (mut mcp_span, mcp_scope) = crate::trace_ctx::start_span_or_child(
+            self.gateway.tracer(),
+            "mcp.tools/list",
+            opentelemetry::trace::SpanKind::Client,
+            vec![
+                opentelemetry::KeyValue::new("mcp.server", meta.server.clone()),
+                opentelemetry::KeyValue::new("synapse.tenant", meta.tenant.clone()),
+            ],
+        );
 
-        if snap.extensions.is_active_for(ExtensionSurface::Mcp) {
-            let req_path = format!("/mcp/{}", meta.server);
-            let ext_req = ExtensionRequest {
-                request_id: &meta.request_id,
-                surface: ExtensionSurface::Mcp,
-                operation: "tools/list",
-                method: "POST",
-                path: &req_path,
-                default_tenant: &self.gateway.default_tenant,
-                target: ExtensionTarget {
-                    server: Some(meta.server.clone()),
-                    ..Default::default()
-                },
-                inbound_headers: &meta.headers,
-            };
-            match snap
-                .extensions
-                .evaluate(meta.ctx.clone(), &ext_req, &self.gateway.metrics)
-                .await
-            {
-                ExtensionVerdict::Allow(mut updated_ctx) => {
-                    updated_ctx.tenant = updated_ctx.tenant.filter(|s| !s.is_empty());
-                    meta.tenant = updated_ctx
-                        .tenant
-                        .as_deref()
-                        .unwrap_or(&self.gateway.default_tenant)
-                        .to_string();
-                    meta.ctx = updated_ctx;
+        let outcome_res: Result<ListToolsResult, (&'static str, McpError)> =
+            crate::trace_ctx::with_trace_scope(mcp_scope, async {
+                if access_policy.is_enforcing() {
+                    if !access_policy.allows_mcp_server(&meta.ctx, &meta.tenant, &meta.server) {
+                        self.gateway.metrics.rbac_decision("mcp", "deny");
+                        self.gateway.metrics.mcp_request(
+                            &meta.server,
+                            "_list",
+                            "denied",
+                            started.elapsed().as_secs_f64(),
+                        );
+                        return Err((
+                            "denied",
+                            McpError::new(
+                                ErrorCode(-32003),
+                                format!("Access denied to MCP server '{}'", meta.server),
+                                None,
+                            ),
+                        ));
+                    }
+                    self.gateway.metrics.rbac_decision("mcp", "allow");
                 }
-                ExtensionVerdict::Deny { reason, .. } => {
-                    self.gateway.metrics.mcp_request(
-                        &meta.server,
-                        "_list",
-                        "denied",
-                        started.elapsed().as_secs_f64(),
-                    );
-                    return Err(McpError::new(ErrorCode(-32003), reason, None));
+
+                if snap.extensions.is_active_for(ExtensionSurface::Mcp) {
+                    let req_path = format!("/mcp/{}", meta.server);
+                    let ext_req = ExtensionRequest {
+                        request_id: &meta.request_id,
+                        surface: ExtensionSurface::Mcp,
+                        operation: "tools/list",
+                        method: "POST",
+                        path: &req_path,
+                        default_tenant: &self.gateway.default_tenant,
+                        target: ExtensionTarget {
+                            server: Some(meta.server.clone()),
+                            ..Default::default()
+                        },
+                        inbound_headers: &meta.headers,
+                    };
+                    match snap
+                        .extensions
+                        .evaluate(meta.ctx.clone(), &ext_req, &self.gateway.metrics)
+                        .await
+                    {
+                        ExtensionVerdict::Allow(mut updated_ctx) => {
+                            updated_ctx.tenant = updated_ctx.tenant.filter(|s| !s.is_empty());
+                            if let Some(ref tm) = meta.trace_meta {
+                                tm.record_ctx(&updated_ctx, &self.gateway.default_tenant);
+                            }
+                            meta.tenant = updated_ctx
+                                .tenant
+                                .as_deref()
+                                .unwrap_or(&self.gateway.default_tenant)
+                                .to_string();
+                            meta.ctx = updated_ctx;
+                        }
+                        ExtensionVerdict::Deny { reason, .. } => {
+                            self.gateway.metrics.mcp_request(
+                                &meta.server,
+                                "_list",
+                                "denied",
+                                started.elapsed().as_secs_f64(),
+                            );
+                            return Err(("denied", McpError::new(ErrorCode(-32003), reason, None)));
+                        }
+                        ExtensionVerdict::Unavailable { extension } => {
+                            self.gateway.metrics.mcp_request(
+                                &meta.server,
+                                "_list",
+                                "upstream_error",
+                                started.elapsed().as_secs_f64(),
+                            );
+                            return Err((
+                                "upstream_error",
+                                McpError::new(
+                                    ErrorCode(-32002),
+                                    format!("Service extension '{extension}' unavailable"),
+                                    None,
+                                ),
+                            ));
+                        }
+                    }
                 }
-                ExtensionVerdict::Unavailable { extension } => {
+
+                let Some(upstream) = self.registry.get(&meta.server) else {
+                    return Err((
+                        "not_found",
+                        McpError::new(
+                            ErrorCode(-32004),
+                            format!("Unknown or expired MCP server '{}'", meta.server),
+                            None,
+                        ),
+                    ));
+                };
+
+                let mut quota_lease = match self.gateway.quota_tracker.acquire_observed(
+                    &snap.quota_policy,
+                    &QuotaCheck {
+                        surface: QuotaSurface::Mcp,
+                        default_tenant: &self.gateway.default_tenant,
+                        ctx: &meta.ctx,
+                        target: QuotaTarget {
+                            mcp_server: Some(&meta.server),
+                            ..Default::default()
+                        },
+                        estimated_input_tokens: 0,
+                    },
+                    &self.gateway.metrics,
+                ) {
+                    Ok(lease) => lease,
+                    Err(rej) => {
+                        self.gateway.metrics.mcp_request(
+                            &meta.server,
+                            "_list",
+                            "rate_limited",
+                            started.elapsed().as_secs_f64(),
+                        );
+                        return Err((
+                            "rate_limited",
+                            McpError::new(
+                                MCP_QUOTA_EXCEEDED_CODE,
+                                format!("quota exceeded: {}", rej.message),
+                                None,
+                            ),
+                        ));
+                    }
+                };
+
+                let Ok((key, header_map)) =
+                    build_upstream_headers(&upstream, &meta.ctx, &meta.tenant)
+                else {
                     self.gateway.metrics.mcp_request(
                         &meta.server,
                         "_list",
                         "upstream_error",
                         started.elapsed().as_secs_f64(),
                     );
-                    return Err(McpError::new(
-                        ErrorCode(-32002),
-                        format!("Service extension '{extension}' unavailable"),
-                        None,
+                    return Err((
+                        "upstream_error",
+                        McpError::internal_error(UPSTREAM_UNAVAILABLE_MESSAGE, None),
                     ));
+                };
+
+                let timeout = self.timeout_duration();
+                let rpc_res = tokio::time::timeout(timeout, async {
+                    let client = self
+                        .pool
+                        .get_or_connect_with_key(&self.registry, &upstream, &key, header_map)
+                        .await
+                        .map_err(|()| UpstreamCallFailure::Transport)?;
+                    match client.list_tools(request).await {
+                        Ok(res) => Ok(res),
+                        Err(ServiceError::McpError(mcp_err)) => {
+                            Err(UpstreamCallFailure::Rpc(mcp_err))
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "synapse::mcp",
+                                server = %meta.server,
+                                error = %err,
+                                "upstream MCP list_tools transport error"
+                            );
+                            Err(UpstreamCallFailure::Transport)
+                        }
+                    }
+                })
+                .await;
+
+                let mut result = match rpc_res {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(UpstreamCallFailure::Rpc(_))) => {
+                        self.gateway.metrics.mcp_request(
+                            &meta.server,
+                            "_list",
+                            "upstream_error",
+                            started.elapsed().as_secs_f64(),
+                        );
+                        return Err((
+                            "upstream_error",
+                            McpError::internal_error(UPSTREAM_UNAVAILABLE_MESSAGE, None),
+                        ));
+                    }
+                    Ok(Err(UpstreamCallFailure::Transport)) | Err(_) => {
+                        self.pool.evict(&key);
+                        if rpc_res.is_err() {
+                            tracing::warn!(
+                                target: "synapse::mcp",
+                                server = %meta.server,
+                                ?timeout,
+                                "upstream MCP list_tools timed out"
+                            );
+                        }
+                        self.gateway.metrics.mcp_request(
+                            &meta.server,
+                            "_list",
+                            "upstream_error",
+                            started.elapsed().as_secs_f64(),
+                        );
+                        return Err((
+                            "upstream_error",
+                            McpError::internal_error(UPSTREAM_UNAVAILABLE_MESSAGE, None),
+                        ));
+                    }
+                };
+
+                if access_policy.is_enforcing() {
+                    result.tools.retain(|t| {
+                        access_policy.allows_mcp_tool(
+                            &meta.ctx,
+                            &meta.tenant,
+                            &meta.server,
+                            t.name.as_ref(),
+                        )
+                    });
                 }
+
+                quota_lease.record_usage(0, 0.0);
+                self.gateway.metrics.mcp_request(
+                    &meta.server,
+                    "_list",
+                    "ok",
+                    started.elapsed().as_secs_f64(),
+                );
+                Ok(result)
+            })
+            .await;
+
+        match outcome_res {
+            Ok(result) => {
+                finish_mcp_span(&mut mcp_span, &meta.tenant, "ok");
+                Ok(result)
+            }
+            Err((outcome, err)) => {
+                finish_mcp_span(&mut mcp_span, &meta.tenant, outcome);
+                Err(err)
             }
         }
-
-        let Some(upstream) = self.registry.get(&meta.server) else {
-            return Err(McpError::new(
-                ErrorCode(-32004),
-                format!("Unknown or expired MCP server '{}'", meta.server),
-                None,
-            ));
-        };
-
-        let mut quota_lease = match self.gateway.quota_tracker.acquire_observed(
-            &snap.quota_policy,
-            &QuotaCheck {
-                surface: QuotaSurface::Mcp,
-                default_tenant: &self.gateway.default_tenant,
-                ctx: &meta.ctx,
-                target: QuotaTarget {
-                    mcp_server: Some(&meta.server),
-                    ..Default::default()
-                },
-                estimated_input_tokens: 0,
-            },
-            &self.gateway.metrics,
-        ) {
-            Ok(lease) => lease,
-            Err(rej) => {
-                self.gateway.metrics.mcp_request(
-                    &meta.server,
-                    "_list",
-                    "rate_limited",
-                    started.elapsed().as_secs_f64(),
-                );
-                return Err(McpError::new(
-                    MCP_QUOTA_EXCEEDED_CODE,
-                    format!("quota exceeded: {}", rej.message),
-                    None,
-                ));
-            }
-        };
-
-        let Ok((key, header_map)) = build_upstream_headers(&upstream, &meta.ctx, &meta.tenant)
-        else {
-            self.gateway.metrics.mcp_request(
-                &meta.server,
-                "_list",
-                "upstream_error",
-                started.elapsed().as_secs_f64(),
-            );
-            return Err(McpError::internal_error(UPSTREAM_UNAVAILABLE_MESSAGE, None));
-        };
-
-        let timeout = self.timeout_duration();
-        let rpc_res = tokio::time::timeout(timeout, async {
-            let client = self
-                .pool
-                .get_or_connect_with_key(&self.registry, &upstream, &key, header_map)
-                .await
-                .map_err(|()| UpstreamCallFailure::Transport)?;
-            match client.list_tools(request).await {
-                Ok(res) => Ok(res),
-                Err(ServiceError::McpError(mcp_err)) => Err(UpstreamCallFailure::Rpc(mcp_err)),
-                Err(err) => {
-                    tracing::warn!(
-                        target: "synapse::mcp",
-                        server = %meta.server,
-                        error = %err,
-                        "upstream MCP list_tools transport error"
-                    );
-                    Err(UpstreamCallFailure::Transport)
-                }
-            }
-        })
-        .await;
-
-        let mut result = match rpc_res {
-            Ok(Ok(r)) => r,
-            Ok(Err(UpstreamCallFailure::Rpc(_))) => {
-                self.gateway.metrics.mcp_request(
-                    &meta.server,
-                    "_list",
-                    "upstream_error",
-                    started.elapsed().as_secs_f64(),
-                );
-                return Err(McpError::internal_error(UPSTREAM_UNAVAILABLE_MESSAGE, None));
-            }
-            Ok(Err(UpstreamCallFailure::Transport)) | Err(_) => {
-                self.pool.evict(&key);
-                if rpc_res.is_err() {
-                    tracing::warn!(
-                        target: "synapse::mcp",
-                        server = %meta.server,
-                        ?timeout,
-                        "upstream MCP list_tools timed out"
-                    );
-                }
-                self.gateway.metrics.mcp_request(
-                    &meta.server,
-                    "_list",
-                    "upstream_error",
-                    started.elapsed().as_secs_f64(),
-                );
-                return Err(McpError::internal_error(UPSTREAM_UNAVAILABLE_MESSAGE, None));
-            }
-        };
-
-        if access_policy.is_enforcing() {
-            result.tools.retain(|t| {
-                access_policy.allows_mcp_tool(
-                    &meta.ctx,
-                    &meta.tenant,
-                    &meta.server,
-                    t.name.as_ref(),
-                )
-            });
-        }
-
-        quota_lease.record_usage(0, 0.0);
-        self.gateway.metrics.mcp_request(
-            &meta.server,
-            "_list",
-            "ok",
-            started.elapsed().as_secs_f64(),
-        );
-        Ok(result)
     }
 
-    async fn call_tool(
+    async fn call_tool_scoped(
         &self,
         mut request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
+        mut meta: McpRequestMeta,
     ) -> Result<CallToolResult, McpError> {
         let started = Instant::now();
-        let mut meta = extract_request_meta(&self.gateway, &context)?;
         let snap = Arc::clone(&meta.snap);
         let tool = request.name.to_string();
 
@@ -1283,90 +1395,301 @@ impl ServerHandler for GatewayMcpHandler {
             ));
         }
 
-        // Step 1 — RBAC check (before `registry.get` when enforcing so unauthorized
-        // callers cannot enumerate registered vs unregistered MCP servers).
-        let access_policy = &snap.access_policy;
-        if access_policy.is_enforcing() {
-            if !access_policy.allows_mcp_tool(&meta.ctx, &meta.tenant, &meta.server, &tool) {
-                self.gateway.metrics.rbac_decision("mcp", "deny");
-                self.gateway.metrics.mcp_request(
-                    &meta.server,
-                    &tool,
-                    "denied",
-                    started.elapsed().as_secs_f64(),
-                );
-                enqueue_mcp_usage(
-                    &self.gateway,
-                    &snap,
-                    &meta.ctx,
-                    &meta.tenant,
-                    &meta.server,
-                    &tool,
-                    &meta.request_id,
-                    "denied",
-                );
-                return Err(McpError::new(
-                    ErrorCode(-32003),
-                    format!(
-                        "Access denied for tool '{tool}' on MCP server '{}'",
-                        meta.server
-                    ),
-                    None,
-                ));
-            }
-            self.gateway.metrics.rbac_decision("mcp", "allow");
-        }
+        let (mut mcp_span, mcp_scope) = crate::trace_ctx::start_span_or_child(
+            self.gateway.tracer(),
+            "mcp.tools/call",
+            opentelemetry::trace::SpanKind::Client,
+            vec![
+                opentelemetry::KeyValue::new("mcp.server", meta.server.clone()),
+                opentelemetry::KeyValue::new("mcp.tool", tool.clone()),
+                opentelemetry::KeyValue::new("synapse.tenant", meta.tenant.clone()),
+            ],
+        );
 
-        if snap.extensions.is_active_for(ExtensionSurface::Mcp) {
-            let req_path = format!("/mcp/{}", meta.server);
-            let ext_req = ExtensionRequest {
-                request_id: &meta.request_id,
-                surface: ExtensionSurface::Mcp,
-                operation: "tools/call",
-                method: "POST",
-                path: &req_path,
-                default_tenant: &self.gateway.default_tenant,
-                target: ExtensionTarget {
-                    server: Some(meta.server.clone()),
-                    tool: Some(tool.clone()),
-                    ..Default::default()
-                },
-                inbound_headers: &meta.headers,
-            };
-            match snap
-                .extensions
-                .evaluate(meta.ctx.clone(), &ext_req, &self.gateway.metrics)
-                .await
-            {
-                ExtensionVerdict::Allow(mut updated_ctx) => {
-                    updated_ctx.tenant = updated_ctx.tenant.filter(|s| !s.is_empty());
-                    meta.tenant = updated_ctx
-                        .tenant
-                        .as_deref()
-                        .unwrap_or(&self.gateway.default_tenant)
-                        .to_string();
-                    meta.ctx = updated_ctx;
+        let outcome_res: Result<(CallToolResult, &'static str), (&'static str, McpError)> =
+            crate::trace_ctx::with_trace_scope(mcp_scope, async {
+                // Step 1 — RBAC check (before `registry.get` when enforcing so unauthorized
+                // callers cannot enumerate registered vs unregistered MCP servers).
+                let access_policy = &snap.access_policy;
+                if access_policy.is_enforcing() {
+                    if !access_policy.allows_mcp_tool(&meta.ctx, &meta.tenant, &meta.server, &tool)
+                    {
+                        self.gateway.metrics.rbac_decision("mcp", "deny");
+                        self.gateway.metrics.mcp_request(
+                            &meta.server,
+                            &tool,
+                            "denied",
+                            started.elapsed().as_secs_f64(),
+                        );
+                        enqueue_mcp_usage(
+                            &self.gateway,
+                            &snap,
+                            &meta.ctx,
+                            &meta.tenant,
+                            &meta.server,
+                            &tool,
+                            &meta.request_id,
+                            "denied",
+                        );
+                        return Err((
+                            "denied",
+                            McpError::new(
+                                ErrorCode(-32003),
+                                format!(
+                                    "Access denied for tool '{tool}' on MCP server '{}'",
+                                    meta.server
+                                ),
+                                None,
+                            ),
+                        ));
+                    }
+                    self.gateway.metrics.rbac_decision("mcp", "allow");
                 }
-                ExtensionVerdict::Deny { reason, .. } => {
-                    self.gateway.metrics.mcp_request(
-                        &meta.server,
-                        &tool,
-                        "denied",
-                        started.elapsed().as_secs_f64(),
-                    );
-                    enqueue_mcp_usage(
-                        &self.gateway,
+
+                if snap.extensions.is_active_for(ExtensionSurface::Mcp) {
+                    let req_path = format!("/mcp/{}", meta.server);
+                    let ext_req = ExtensionRequest {
+                        request_id: &meta.request_id,
+                        surface: ExtensionSurface::Mcp,
+                        operation: "tools/call",
+                        method: "POST",
+                        path: &req_path,
+                        default_tenant: &self.gateway.default_tenant,
+                        target: ExtensionTarget {
+                            server: Some(meta.server.clone()),
+                            tool: Some(tool.clone()),
+                            ..Default::default()
+                        },
+                        inbound_headers: &meta.headers,
+                    };
+                    match snap
+                        .extensions
+                        .evaluate(meta.ctx.clone(), &ext_req, &self.gateway.metrics)
+                        .await
+                    {
+                        ExtensionVerdict::Allow(mut updated_ctx) => {
+                            updated_ctx.tenant = updated_ctx.tenant.filter(|s| !s.is_empty());
+                            if let Some(ref tm) = meta.trace_meta {
+                                tm.record_ctx(&updated_ctx, &self.gateway.default_tenant);
+                            }
+                            meta.tenant = updated_ctx
+                                .tenant
+                                .as_deref()
+                                .unwrap_or(&self.gateway.default_tenant)
+                                .to_string();
+                            meta.ctx = updated_ctx;
+                        }
+                        ExtensionVerdict::Deny { reason, .. } => {
+                            self.gateway.metrics.mcp_request(
+                                &meta.server,
+                                &tool,
+                                "denied",
+                                started.elapsed().as_secs_f64(),
+                            );
+                            enqueue_mcp_usage(
+                                &self.gateway,
+                                &snap,
+                                &meta.ctx,
+                                &meta.tenant,
+                                &meta.server,
+                                &tool,
+                                &meta.request_id,
+                                "denied",
+                            );
+                            return Err(("denied", McpError::new(ErrorCode(-32003), reason, None)));
+                        }
+                        ExtensionVerdict::Unavailable { extension } => {
+                            self.gateway.metrics.mcp_request(
+                                &meta.server,
+                                &tool,
+                                "upstream_error",
+                                started.elapsed().as_secs_f64(),
+                            );
+                            enqueue_mcp_usage(
+                                &self.gateway,
+                                &snap,
+                                &meta.ctx,
+                                &meta.tenant,
+                                &meta.server,
+                                &tool,
+                                &meta.request_id,
+                                "error",
+                            );
+                            return Err((
+                                "upstream_error",
+                                McpError::new(
+                                    ErrorCode(-32002),
+                                    format!("Service extension '{extension}' unavailable"),
+                                    None,
+                                ),
+                            ));
+                        }
+                    }
+                }
+
+                // Step 2 — Resolve server, enforce quotas, & run Input Guardrails (`GuardLane::Mcp`).
+                let Some(upstream) = self.registry.get(&meta.server) else {
+                    return Err((
+                        "not_found",
+                        McpError::new(
+                            ErrorCode(-32004),
+                            format!("Unknown or expired MCP server '{}'", meta.server),
+                            None,
+                        ),
+                    ));
+                };
+
+                let mut quota_lease = match self.gateway.quota_tracker.acquire_observed(
+                    &snap.quota_policy,
+                    &QuotaCheck {
+                        surface: QuotaSurface::Mcp,
+                        default_tenant: &self.gateway.default_tenant,
+                        ctx: &meta.ctx,
+                        target: QuotaTarget {
+                            mcp_server: Some(&meta.server),
+                            ..Default::default()
+                        },
+                        estimated_input_tokens: 0,
+                    },
+                    &self.gateway.metrics,
+                ) {
+                    Ok(lease) => lease,
+                    Err(rej) => {
+                        self.gateway.metrics.mcp_request(
+                            &meta.server,
+                            &tool,
+                            "rate_limited",
+                            started.elapsed().as_secs_f64(),
+                        );
+                        enqueue_mcp_usage(
+                            &self.gateway,
+                            &snap,
+                            &meta.ctx,
+                            &meta.tenant,
+                            &meta.server,
+                            &tool,
+                            &meta.request_id,
+                            "rate_limited",
+                        );
+                        return Err((
+                            "rate_limited",
+                            McpError::new(
+                                MCP_QUOTA_EXCEEDED_CODE,
+                                format!("quota exceeded: {}", rej.message),
+                                None,
+                            ),
+                        ));
+                    }
+                };
+
+                let policy = upstream.policy.as_deref().unwrap_or("default");
+                let route = format!("mcp:{}", meta.server);
+
+                if let Err(err) = self
+                    .gateway
+                    .guard_lane(
                         &snap,
+                        &route,
+                        Some(policy),
+                        GuardLane::Mcp,
+                        mcp_argument_leaves(&mut request.arguments),
                         &meta.ctx,
-                        &meta.tenant,
-                        &meta.server,
-                        &tool,
                         &meta.request_id,
-                        "denied",
-                    );
-                    return Err(McpError::new(ErrorCode(-32003), reason, None));
+                        Some(&mut quota_lease),
+                    )
+                    .await
+                {
+                    match err {
+                        GatewayError::ContentBlocked {
+                            policy,
+                            scanners,
+                            patterns,
+                        } => {
+                            self.gateway.metrics.mcp_request(
+                                &meta.server,
+                                &tool,
+                                "blocked",
+                                started.elapsed().as_secs_f64(),
+                            );
+                            enqueue_mcp_usage(
+                                &self.gateway,
+                                &snap,
+                                &meta.ctx,
+                                &meta.tenant,
+                                &meta.server,
+                                &tool,
+                                &meta.request_id,
+                                "blocked",
+                            );
+                            return Err((
+                                "blocked",
+                                McpError::new(
+                                    ErrorCode(-32001),
+                                    format!("Tool call blocked by content policy '{policy}'"),
+                                    Some(json!({
+                                        "type": "content_policy_violation",
+                                        "policy": policy,
+                                        "scanners": scanners,
+                                        "patterns": patterns,
+                                    })),
+                                ),
+                            ));
+                        }
+                        GatewayError::GuardUnavailable { policy } => {
+                            self.gateway.metrics.mcp_request(
+                                &meta.server,
+                                &tool,
+                                "blocked",
+                                started.elapsed().as_secs_f64(),
+                            );
+                            enqueue_mcp_usage(
+                                &self.gateway,
+                                &snap,
+                                &meta.ctx,
+                                &meta.tenant,
+                                &meta.server,
+                                &tool,
+                                &meta.request_id,
+                                "error",
+                            );
+                            return Err((
+                                "blocked",
+                                McpError::new(
+                                    ErrorCode(-32002),
+                                    format!("Guardrail policy '{policy}' unavailable"),
+                                    None,
+                                ),
+                            ));
+                        }
+                        _ => {
+                            self.gateway.metrics.mcp_request(
+                                &meta.server,
+                                &tool,
+                                "blocked",
+                                started.elapsed().as_secs_f64(),
+                            );
+                            enqueue_mcp_usage(
+                                &self.gateway,
+                                &snap,
+                                &meta.ctx,
+                                &meta.tenant,
+                                &meta.server,
+                                &tool,
+                                &meta.request_id,
+                                "error",
+                            );
+                            return Err((
+                                "blocked",
+                                McpError::internal_error("Internal guardrail error", None),
+                            ));
+                        }
+                    }
                 }
-                ExtensionVerdict::Unavailable { extension } => {
+
+                // Step 3 — Upstream `call_tool` execution.
+                let Ok((key, header_map)) =
+                    build_upstream_headers(&upstream, &meta.ctx, &meta.tenant)
+                else {
                     self.gateway.metrics.mcp_request(
                         &meta.server,
                         &tool,
@@ -1383,332 +1706,212 @@ impl ServerHandler for GatewayMcpHandler {
                         &meta.request_id,
                         "error",
                     );
-                    return Err(McpError::new(
-                        ErrorCode(-32002),
-                        format!("Service extension '{extension}' unavailable"),
-                        None,
+                    return Err((
+                        "upstream_error",
+                        McpError::internal_error(UPSTREAM_UNAVAILABLE_MESSAGE, None),
                     ));
-                }
-            }
-        }
+                };
 
-        // Step 2 — Resolve server, enforce quotas, & run Input Guardrails (`GuardLane::Mcp`).
-        let Some(upstream) = self.registry.get(&meta.server) else {
-            return Err(McpError::new(
-                ErrorCode(-32004),
-                format!("Unknown or expired MCP server '{}'", meta.server),
-                None,
-            ));
-        };
+                let timeout = self.timeout_duration();
+                let upstream_res = tokio::time::timeout(timeout, async {
+                    let client = self
+                        .pool
+                        .get_or_connect_with_key(&self.registry, &upstream, &key, header_map)
+                        .await
+                        .map_err(|()| UpstreamCallFailure::Transport)?;
+                    match client.call_tool(request).await {
+                        Ok(res) => Ok(res),
+                        Err(ServiceError::McpError(mcp_err)) => {
+                            Err(UpstreamCallFailure::Rpc(mcp_err))
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "synapse::mcp",
+                                server = %meta.server,
+                                tool = %tool,
+                                error = %err,
+                                "upstream MCP call_tool transport error"
+                            );
+                            Err(UpstreamCallFailure::Transport)
+                        }
+                    }
+                })
+                .await;
 
-        let mut quota_lease = match self.gateway.quota_tracker.acquire_observed(
-            &snap.quota_policy,
-            &QuotaCheck {
-                surface: QuotaSurface::Mcp,
-                default_tenant: &self.gateway.default_tenant,
-                ctx: &meta.ctx,
-                target: QuotaTarget {
-                    mcp_server: Some(&meta.server),
-                    ..Default::default()
-                },
-                estimated_input_tokens: 0,
-            },
-            &self.gateway.metrics,
-        ) {
-            Ok(lease) => lease,
-            Err(rej) => {
-                self.gateway.metrics.mcp_request(
-                    &meta.server,
-                    &tool,
-                    "rate_limited",
-                    started.elapsed().as_secs_f64(),
-                );
-                enqueue_mcp_usage(
-                    &self.gateway,
-                    &snap,
-                    &meta.ctx,
-                    &meta.tenant,
-                    &meta.server,
-                    &tool,
-                    &meta.request_id,
-                    "rate_limited",
-                );
-                return Err(McpError::new(
-                    MCP_QUOTA_EXCEEDED_CODE,
-                    format!("quota exceeded: {}", rej.message),
-                    None,
-                ));
-            }
-        };
+                let mut result = match upstream_res {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(UpstreamCallFailure::Rpc(mcp_err))) => {
+                        self.gateway.metrics.mcp_request(
+                            &meta.server,
+                            &tool,
+                            "rpc_error",
+                            started.elapsed().as_secs_f64(),
+                        );
+                        enqueue_mcp_usage(
+                            &self.gateway,
+                            &snap,
+                            &meta.ctx,
+                            &meta.tenant,
+                            &meta.server,
+                            &tool,
+                            &meta.request_id,
+                            "error",
+                        );
+                        return Err(("rpc_error", mcp_err));
+                    }
+                    Ok(Err(UpstreamCallFailure::Transport)) | Err(_) => {
+                        self.pool.evict(&key);
+                        if upstream_res.is_err() {
+                            tracing::warn!(
+                                target: "synapse::mcp",
+                                server = %meta.server,
+                                tool = %tool,
+                                ?timeout,
+                                "upstream MCP call_tool timed out"
+                            );
+                        }
+                        self.gateway.metrics.mcp_request(
+                            &meta.server,
+                            &tool,
+                            "upstream_error",
+                            started.elapsed().as_secs_f64(),
+                        );
+                        enqueue_mcp_usage(
+                            &self.gateway,
+                            &snap,
+                            &meta.ctx,
+                            &meta.tenant,
+                            &meta.server,
+                            &tool,
+                            &meta.request_id,
+                            "error",
+                        );
+                        return Err((
+                            "upstream_error",
+                            McpError::internal_error(UPSTREAM_UNAVAILABLE_MESSAGE, None),
+                        ));
+                    }
+                };
 
-        let policy = upstream.policy.as_deref().unwrap_or("default");
-        let route = format!("mcp:{}", meta.server);
-
-        if let Err(err) = self
-            .gateway
-            .guard_lane(
-                &snap,
-                &route,
-                Some(policy),
-                GuardLane::Mcp,
-                mcp_argument_leaves(&mut request.arguments),
-                &meta.ctx,
-                &meta.request_id,
-                Some(&mut quota_lease),
-            )
-            .await
-        {
-            match err {
-                GatewayError::ContentBlocked {
-                    policy,
-                    scanners,
-                    patterns,
-                } => {
-                    self.gateway.metrics.mcp_request(
-                        &meta.server,
-                        &tool,
-                        "blocked",
-                        started.elapsed().as_secs_f64(),
-                    );
-                    enqueue_mcp_usage(
-                        &self.gateway,
-                        &snap,
-                        &meta.ctx,
-                        &meta.tenant,
-                        &meta.server,
-                        &tool,
-                        &meta.request_id,
-                        "blocked",
-                    );
-                    return Err(McpError::new(
-                        ErrorCode(-32001),
-                        format!("Tool call blocked by content policy '{policy}'"),
-                        Some(json!({
-                            "type": "content_policy_violation",
-                            "policy": policy,
-                            "scanners": scanners,
-                            "patterns": patterns,
-                        })),
-                    ));
-                }
-                GatewayError::GuardUnavailable { policy } => {
-                    self.gateway.metrics.mcp_request(
-                        &meta.server,
-                        &tool,
-                        "blocked",
-                        started.elapsed().as_secs_f64(),
-                    );
-                    enqueue_mcp_usage(
-                        &self.gateway,
-                        &snap,
-                        &meta.ctx,
-                        &meta.tenant,
-                        &meta.server,
-                        &tool,
-                        &meta.request_id,
-                        "error",
-                    );
-                    return Err(McpError::new(
-                        ErrorCode(-32002),
-                        format!("Guardrail policy '{policy}' unavailable"),
-                        None,
-                    ));
-                }
-                _ => {
-                    self.gateway.metrics.mcp_request(
-                        &meta.server,
-                        &tool,
-                        "blocked",
-                        started.elapsed().as_secs_f64(),
-                    );
-                    enqueue_mcp_usage(
-                        &self.gateway,
-                        &snap,
-                        &meta.ctx,
-                        &meta.tenant,
-                        &meta.server,
-                        &tool,
-                        &meta.request_id,
-                        "error",
-                    );
-                    return Err(McpError::internal_error("Internal guardrail error", None));
-                }
-            }
-        }
-
-        // Step 3 — Upstream `call_tool` execution.
-        let Ok((key, header_map)) = build_upstream_headers(&upstream, &meta.ctx, &meta.tenant)
-        else {
-            self.gateway.metrics.mcp_request(
-                &meta.server,
-                &tool,
-                "upstream_error",
-                started.elapsed().as_secs_f64(),
-            );
-            enqueue_mcp_usage(
-                &self.gateway,
-                &snap,
-                &meta.ctx,
-                &meta.tenant,
-                &meta.server,
-                &tool,
-                &meta.request_id,
-                "error",
-            );
-            return Err(McpError::internal_error(UPSTREAM_UNAVAILABLE_MESSAGE, None));
-        };
-
-        let timeout = self.timeout_duration();
-        let upstream_res = tokio::time::timeout(timeout, async {
-            let client = self
-                .pool
-                .get_or_connect_with_key(&self.registry, &upstream, &key, header_map)
-                .await
-                .map_err(|()| UpstreamCallFailure::Transport)?;
-            match client.call_tool(request).await {
-                Ok(res) => Ok(res),
-                Err(ServiceError::McpError(mcp_err)) => Err(UpstreamCallFailure::Rpc(mcp_err)),
-                Err(err) => {
-                    tracing::warn!(
-                        target: "synapse::mcp",
-                        server = %meta.server,
-                        tool = %tool,
-                        error = %err,
-                        "upstream MCP call_tool transport error"
-                    );
-                    Err(UpstreamCallFailure::Transport)
-                }
-            }
-        })
-        .await;
-
-        let mut result = match upstream_res {
-            Ok(Ok(r)) => r,
-            Ok(Err(UpstreamCallFailure::Rpc(mcp_err))) => {
-                self.gateway.metrics.mcp_request(
-                    &meta.server,
-                    &tool,
-                    "rpc_error",
-                    started.elapsed().as_secs_f64(),
-                );
-                enqueue_mcp_usage(
-                    &self.gateway,
-                    &snap,
-                    &meta.ctx,
-                    &meta.tenant,
-                    &meta.server,
-                    &tool,
-                    &meta.request_id,
-                    "error",
-                );
-                return Err(mcp_err);
-            }
-            Ok(Err(UpstreamCallFailure::Transport)) | Err(_) => {
-                self.pool.evict(&key);
-                if upstream_res.is_err() {
-                    tracing::warn!(
-                        target: "synapse::mcp",
-                        server = %meta.server,
-                        tool = %tool,
-                        ?timeout,
-                        "upstream MCP call_tool timed out"
-                    );
-                }
-                self.gateway.metrics.mcp_request(
-                    &meta.server,
-                    &tool,
-                    "upstream_error",
-                    started.elapsed().as_secs_f64(),
-                );
-                enqueue_mcp_usage(
-                    &self.gateway,
-                    &snap,
-                    &meta.ctx,
-                    &meta.tenant,
-                    &meta.server,
-                    &tool,
-                    &meta.request_id,
-                    "error",
-                );
-                return Err(McpError::internal_error(UPSTREAM_UNAVAILABLE_MESSAGE, None));
-            }
-        };
-
-        // Step 4 — Output Guardrails (`GuardLane::Mcp`).
-        if snap.guard.has_output(policy) {
-            let scan_started = Instant::now();
-            let scan = match snap
-                .guard
-                .screen_output_segments_async(
-                    policy,
-                    GuardLane::Mcp,
-                    mcp_call_result_leaves(&mut result),
-                )
-                .await
-            {
-                Ok(scan) => scan,
-                Err(GatewayError::GuardUnavailable { policy }) => {
+                // Step 4 — Output Guardrails (`GuardLane::Mcp`).
+                if snap.guard.has_output(policy) {
+                    let scan_started = Instant::now();
+                    let scan = match snap
+                        .guard
+                        .screen_output_segments_async(
+                            policy,
+                            GuardLane::Mcp,
+                            mcp_call_result_leaves(&mut result),
+                        )
+                        .await
+                    {
+                        Ok(scan) => scan,
+                        Err(GatewayError::GuardUnavailable { policy }) => {
+                            snap.guard.record_lane_output_scan(
+                                &policy,
+                                GuardLane::Mcp,
+                                "model_armor_error",
+                                scan_started.elapsed().as_secs_f64(),
+                                &[],
+                            );
+                            self.gateway.metrics.mcp_request(
+                                &meta.server,
+                                &tool,
+                                "blocked",
+                                started.elapsed().as_secs_f64(),
+                            );
+                            enqueue_mcp_usage(
+                                &self.gateway,
+                                &snap,
+                                &meta.ctx,
+                                &meta.tenant,
+                                &meta.server,
+                                &tool,
+                                &meta.request_id,
+                                "error",
+                            );
+                            return Err((
+                                "blocked",
+                                McpError::new(
+                                    ErrorCode(-32002),
+                                    format!("Guardrail policy '{policy}' unavailable"),
+                                    None,
+                                ),
+                            ));
+                        }
+                        Err(_) => {
+                            self.gateway.metrics.mcp_request(
+                                &meta.server,
+                                &tool,
+                                "blocked",
+                                started.elapsed().as_secs_f64(),
+                            );
+                            enqueue_mcp_usage(
+                                &self.gateway,
+                                &snap,
+                                &meta.ctx,
+                                &meta.tenant,
+                                &meta.server,
+                                &tool,
+                                &meta.request_id,
+                                "error",
+                            );
+                            return Err((
+                                "blocked",
+                                McpError::internal_error("Internal guardrail error", None),
+                            ));
+                        }
+                    };
                     snap.guard.record_lane_output_scan(
-                        &policy,
+                        policy,
                         GuardLane::Mcp,
-                        "model_armor_error",
+                        scan.outcome,
                         scan_started.elapsed().as_secs_f64(),
-                        &[],
+                        &scan.matched,
                     );
-                    self.gateway.metrics.mcp_request(
-                        &meta.server,
-                        &tool,
-                        "blocked",
-                        started.elapsed().as_secs_f64(),
-                    );
-                    enqueue_mcp_usage(
-                        &self.gateway,
-                        &snap,
-                        &meta.ctx,
-                        &meta.tenant,
-                        &meta.server,
-                        &tool,
-                        &meta.request_id,
-                        "error",
-                    );
-                    return Err(McpError::new(
-                        ErrorCode(-32002),
-                        format!("Guardrail policy '{policy}' unavailable"),
-                        None,
-                    ));
+                    if !scan.blockers.is_empty() {
+                        self.gateway.metrics.mcp_request(
+                            &meta.server,
+                            &tool,
+                            "blocked",
+                            started.elapsed().as_secs_f64(),
+                        );
+                        enqueue_mcp_usage(
+                            &self.gateway,
+                            &snap,
+                            &meta.ctx,
+                            &meta.tenant,
+                            &meta.server,
+                            &tool,
+                            &meta.request_id,
+                            "blocked",
+                        );
+                        return Err((
+                            "blocked",
+                            McpError::new(
+                                ErrorCode(-32001),
+                                format!("Tool output blocked by content policy '{policy}'"),
+                                Some(json!({
+                                    "type": "content_policy_violation",
+                                    "policy": policy,
+                                    "scanners": scan.blockers,
+                                })),
+                            ),
+                        ));
+                    }
                 }
-                Err(_) => {
-                    self.gateway.metrics.mcp_request(
-                        &meta.server,
-                        &tool,
-                        "blocked",
-                        started.elapsed().as_secs_f64(),
-                    );
-                    enqueue_mcp_usage(
-                        &self.gateway,
-                        &snap,
-                        &meta.ctx,
-                        &meta.tenant,
-                        &meta.server,
-                        &tool,
-                        &meta.request_id,
-                        "error",
-                    );
-                    return Err(McpError::internal_error("Internal guardrail error", None));
-                }
-            };
-            snap.guard.record_lane_output_scan(
-                policy,
-                GuardLane::Mcp,
-                scan.outcome,
-                scan_started.elapsed().as_secs_f64(),
-                &scan.matched,
-            );
-            if !scan.blockers.is_empty() {
+
+                // Step 5 — Finalize Metrics & Ledger.
+                quota_lease.record_usage(0, 0.0);
+                let (outcome, status) = if result.is_error == Some(true) {
+                    ("rpc_error", "error")
+                } else {
+                    ("ok", "ok")
+                };
                 self.gateway.metrics.mcp_request(
                     &meta.server,
                     &tool,
-                    "blocked",
+                    outcome,
                     started.elapsed().as_secs_f64(),
                 );
                 enqueue_mcp_usage(
@@ -1719,44 +1922,68 @@ impl ServerHandler for GatewayMcpHandler {
                     &meta.server,
                     &tool,
                     &meta.request_id,
-                    "blocked",
+                    status,
                 );
-                return Err(McpError::new(
-                    ErrorCode(-32001),
-                    format!("Tool output blocked by content policy '{policy}'"),
-                    Some(json!({
-                        "type": "content_policy_violation",
-                        "policy": policy,
-                        "scanners": scan.blockers,
-                    })),
-                ));
+                Ok((result, outcome))
+            })
+            .await;
+
+        match outcome_res {
+            Ok((result, outcome)) => {
+                finish_mcp_span(&mut mcp_span, &meta.tenant, outcome);
+                Ok(result)
+            }
+            Err((outcome, err)) => {
+                finish_mcp_span(&mut mcp_span, &meta.tenant, outcome);
+                Err(err)
             }
         }
+    }
+}
 
-        // Step 5 — Finalize Metrics & Ledger.
-        quota_lease.record_usage(0, 0.0);
-        let (outcome, status) = if result.is_error == Some(true) {
-            ("rpc_error", "error")
-        } else {
-            ("ok", "ok")
+impl ServerHandler for GatewayMcpHandler {
+    fn get_info(&self) -> ServerInfo {
+        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let meta = extract_request_meta(&self.gateway, &context)?;
+        let run_meta = McpRequestMeta {
+            snap: Arc::clone(&meta.snap),
+            server: meta.server.clone(),
+            ctx: meta.ctx.clone(),
+            tenant: meta.tenant.clone(),
+            request_id: meta.request_id.clone(),
+            headers: meta.headers.clone(),
+            trace_scope: meta.trace_scope.clone(),
+            trace_meta: meta.trace_meta.clone(),
         };
-        self.gateway.metrics.mcp_request(
-            &meta.server,
-            &tool,
-            outcome,
-            started.elapsed().as_secs_f64(),
-        );
-        enqueue_mcp_usage(
-            &self.gateway,
-            &snap,
-            &meta.ctx,
-            &meta.tenant,
-            &meta.server,
-            &tool,
-            &meta.request_id,
-            status,
-        );
-        Ok(result)
+        self.run_in_request_scope(&meta, self.list_tools_scoped(request, run_meta))
+            .await
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let meta = extract_request_meta(&self.gateway, &context)?;
+        let run_meta = McpRequestMeta {
+            snap: Arc::clone(&meta.snap),
+            server: meta.server.clone(),
+            ctx: meta.ctx.clone(),
+            tenant: meta.tenant.clone(),
+            request_id: meta.request_id.clone(),
+            headers: meta.headers.clone(),
+            trace_scope: meta.trace_scope.clone(),
+            trace_meta: meta.trace_meta.clone(),
+        };
+        self.run_in_request_scope(&meta, self.call_tool_scoped(request, run_meta))
+            .await
     }
 }
 
@@ -2485,5 +2712,177 @@ mod tests {
             ),
             "{prom}"
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_gateway_bridges_server_span_across_rmcp_session_for_list_and_call_tool() {
+        use opentelemetry::trace::{SpanKind, Status};
+        use opentelemetry::{KeyValue, Value};
+
+        use crate::auth::GatewayAuth;
+        use crate::telemetry::test_tracer;
+        use crate::trace_ctx::{TRACEPARENT_HEADER, TRACESTATE_HEADER};
+
+        #[derive(Clone, Default)]
+        struct EchoMcpServer;
+        impl ServerHandler for EchoMcpServer {
+            fn get_info(&self) -> ServerInfo {
+                ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            }
+            async fn list_tools(
+                &self,
+                _req: Option<PaginatedRequestParams>,
+                _ctx: RequestContext<RoleServer>,
+            ) -> Result<ListToolsResult, McpError> {
+                Ok(ListToolsResult::with_all_items(vec![Tool::new(
+                    "ping",
+                    "ping tool",
+                    serde_json::Map::new(),
+                )]))
+            }
+            async fn call_tool(
+                &self,
+                _req: CallToolRequestParams,
+                _ctx: RequestContext<RoleServer>,
+            ) -> Result<CallToolResult, McpError> {
+                Ok(CallToolResult::success(vec![ContentBlock::text("pong")]))
+            }
+        }
+
+        let upstream_svc = StreamableHttpService::new(
+            || Ok(EchoMcpServer),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default(),
+        );
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                upstream_listener,
+                Router::new().nest_service("/mcp", upstream_svc),
+            )
+            .await;
+        });
+
+        let (tracer, collector) = test_tracer();
+        let routes =
+            crate::routing::table::RouteTable::from_toml_str("[routes.\"d\"]\nlegs = []").unwrap();
+        let catalog = crate::providers::Catalog::build(
+            &HashMap::new(),
+            &routes.referenced_providers(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let store = Arc::new(crate::ledger::InMemoryLedger::default());
+        let ledger =
+            crate::ledger::LedgerHandle::spawn(store as Arc<dyn crate::ledger::LedgerStore>, 32);
+        let gw = Arc::new(
+            Gateway::builder()
+                .routes(routes)
+                .catalog(catalog)
+                .pricing(crate::pricing::PricingTable::default())
+                .ledger(ledger)
+                .tracer(tracer)
+                .build()
+                .unwrap(),
+        );
+        let mcp_reg = Arc::new(McpRegistry::new());
+        mcp_reg.register("erp".into(), format!("http://{upstream_addr}/mcp"), None);
+        let a2a_reg = Arc::new(synapse_a2a::A2aRegistry::new());
+
+        let (app, _) = crate::server::apps_with_registries(
+            gw,
+            a2a_reg,
+            mcp_reg,
+            false,
+            GatewayAuth::disabled(),
+        );
+        let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, app).await;
+        });
+
+        let mut custom_headers = HashMap::new();
+        custom_headers.insert(
+            HeaderName::from_static("x-synapse-tenant"),
+            HeaderValue::from_static("mcp-tenant"),
+        );
+        custom_headers.insert(
+            HeaderName::from_static(TRACEPARENT_HEADER),
+            HeaderValue::from_static("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+        );
+        custom_headers.insert(
+            HeaderName::from_static(TRACESTATE_HEADER),
+            HeaderValue::from_static("vendor=acme"),
+        );
+        let transport = StreamableHttpClientTransport::from_config(
+            StreamableHttpClientTransportConfig::with_uri(format!("http://{gw_addr}/mcp/erp"))
+                .custom_headers(custom_headers),
+        );
+        let client = ClientInfo::new(
+            ClientCapabilities::default(),
+            Implementation::new("trace-mcp-client", "1.0"),
+        )
+        .serve(transport)
+        .await
+        .unwrap();
+
+        let listed = client.list_tools(None).await.unwrap();
+        assert_eq!(listed.tools.len(), 1);
+        let called = client
+            .call_tool(CallToolRequestParams::new("ping"))
+            .await
+            .unwrap();
+        assert_eq!(called.is_error, Some(false));
+        let _ = client.cancel().await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let spans = collector.exported_spans();
+        let server_spans: Vec<_> = spans
+            .iter()
+            .filter(|s| s.name == "HTTP POST /mcp/{server}" && s.span_kind == SpanKind::Server)
+            .collect();
+        assert!(
+            server_spans.len() >= 2,
+            "expected HTTP Server spans for MCP requests: {spans:?}"
+        );
+
+        let list_span = spans
+            .iter()
+            .find(|s| s.name == "mcp.tools/list")
+            .expect("missing mcp.tools/list span");
+        let call_span = spans
+            .iter()
+            .find(|s| s.name == "mcp.tools/call")
+            .expect("missing mcp.tools/call span");
+
+        for s in [list_span, call_span] {
+            assert_eq!(
+                format!("{:032x}", s.span_context.trace_id()),
+                "4bf92f3577b34da6a3ce929d0e0e4736"
+            );
+            assert_eq!(s.span_kind, SpanKind::Client);
+            assert_eq!(s.status, Status::Ok);
+            assert!(
+                server_spans
+                    .iter()
+                    .any(|srv| srv.span_context.span_id() == s.parent_span_id),
+                "expected MCP child span {:?} to parent under an HTTP POST /mcp/{{server}} span",
+                s.name
+            );
+            assert!(s
+                .attributes
+                .contains(&KeyValue::new("mcp.server", Value::from("erp"))));
+            assert!(s
+                .attributes
+                .contains(&KeyValue::new("synapse.tenant", Value::from("mcp-tenant"))));
+            assert!(s
+                .attributes
+                .contains(&KeyValue::new("synapse.outcome", Value::from("ok"))));
+        }
+        assert!(call_span
+            .attributes
+            .contains(&KeyValue::new("mcp.tool", Value::from("ping"))));
     }
 }

@@ -87,6 +87,37 @@ impl Classifier {
     /// stopped the walk, after one warning naming the route, the last model
     /// and the failure.
     pub async fn score(&self, text: &str) -> Option<Scored> {
+        let child = crate::trace_ctx::start_child_span(
+            "synapse.guard.classifier",
+            opentelemetry::trace::SpanKind::Client,
+            vec![opentelemetry::KeyValue::new(
+                "synapse.route",
+                self.route.clone(),
+            )],
+        );
+        let (mut cls_span, res) = match child {
+            Some((span, scope)) => {
+                let r = crate::trace_ctx::with_trace_scope(scope, self.score_legs(text)).await;
+                (Some(span), r)
+            }
+            None => (None, self.score_legs(text).await),
+        };
+        if let Some(ref mut span) = cls_span {
+            match &res {
+                Some(_) => {
+                    span.set_attribute(opentelemetry::KeyValue::new("synapse.outcome", "ok"));
+                    span.finish_ok();
+                }
+                None => {
+                    span.set_attribute(opentelemetry::KeyValue::new("synapse.outcome", "error"));
+                    span.finish_err("guard classifier gave no answer");
+                }
+            }
+        }
+        res
+    }
+
+    async fn score_legs(&self, text: &str) -> Option<Scored> {
         let state = fit_state(text);
         let mut last = None;
         for model in &self.models {

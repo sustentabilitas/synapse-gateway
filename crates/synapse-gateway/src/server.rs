@@ -32,8 +32,297 @@ pub fn router(gateway: Arc<Gateway>) -> Router {
 }
 
 const OAUTH_TOKEN_MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_MESSAGE_REQUEST_ID_BYTES: usize = 256;
+const MAX_TRACE_IDENTITY_BYTES: usize = 512;
+
+fn is_valid_request_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_MESSAGE_REQUEST_ID_BYTES
+        && s.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+fn sanitize_trace_identity_field(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| {
+        !s.is_empty() && s.len() <= MAX_TRACE_IDENTITY_BYTES && !s.chars().any(char::is_control)
+    })
+}
+
+/// Request ID pre-resolved once in the outer HTTP tracing middleware so the
+/// root `Server` span, `tracing` request log span, access log, and downstream
+/// ledger rows all share the exact same correlation ID.
+#[derive(Clone, Debug)]
+pub(crate) struct PreResolvedRequestId(pub(crate) String);
+
+/// Mutable per-request identity & route metadata populated by downstream
+/// middleware/handlers and read when [`TracedResponseBody`] finalizes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RequestTraceMeta {
+    pub(crate) matched_path: Option<String>,
+    pub(crate) tenant: Option<String>,
+    pub(crate) workspace: Option<String>,
+    pub(crate) agent_id: Option<String>,
+}
+
+/// Shared handle inserted into `Request::extensions` by `http_tracing_middleware`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedRequestTraceMeta(pub(crate) Arc<parking_lot::Mutex<RequestTraceMeta>>);
+
+impl SharedRequestTraceMeta {
+    pub(crate) fn record_ctx(&self, ctx: &RequestCtx, default_tenant: &str) {
+        let mut guard = self.0.lock();
+        let resolved_tenant =
+            sanitize_trace_identity_field(ctx.tenant.as_deref()).unwrap_or(default_tenant);
+        guard.tenant = Some(resolved_tenant.to_string());
+        guard.workspace =
+            sanitize_trace_identity_field(ctx.workspace.as_deref()).map(str::to_string);
+        guard.agent_id = sanitize_trace_identity_field(ctx.agent_id.as_deref()).map(str::to_string);
+    }
+
+    pub(crate) fn record_partial_ctx(&self, ctx: &RequestCtx) {
+        let mut guard = self.0.lock();
+        if let Some(t) = sanitize_trace_identity_field(ctx.tenant.as_deref()) {
+            guard.tenant = Some(t.to_string());
+        }
+        if let Some(ws) = sanitize_trace_identity_field(ctx.workspace.as_deref()) {
+            guard.workspace = Some(ws.to_string());
+        }
+        if let Some(aid) = sanitize_trace_identity_field(ctx.agent_id.as_deref()) {
+            guard.agent_id = Some(aid.to_string());
+        }
+    }
+}
+
+fn pre_resolve_request_id(headers: &HeaderMap) -> String {
+    headers
+        .get("x-synapse-message")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| is_valid_request_id(s))
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+}
+
+fn wrap_with_http_tracing(router: Router, gateway: Arc<Gateway>) -> Router {
+    router
+        .route_layer(axum::middleware::from_fn(capture_matched_path_middleware))
+        .layer(axum::middleware::from_fn_with_state(
+            gateway,
+            http_tracing_middleware,
+        ))
+}
+
+async fn capture_matched_path_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let (Some(matched), Some(meta)) = (
+        req.extensions().get::<axum::extract::MatchedPath>(),
+        req.extensions().get::<SharedRequestTraceMeta>(),
+    ) {
+        meta.0.lock().matched_path = Some(matched.as_str().to_string());
+    }
+    next.run(req).await
+}
+
+async fn http_tracing_middleware(
+    State(gateway): State<Arc<Gateway>>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use tracing::Instrument as _;
+
+    let raw_path = req.uri().path();
+    if raw_path == "/health" || raw_path == "/metrics" {
+        return next.run(req).await;
+    }
+
+    let started = std::time::Instant::now();
+    let method = req.method().as_str().to_string();
+    let path = raw_path.to_string();
+    let request_id = pre_resolve_request_id(req.headers());
+    let trace_meta = SharedRequestTraceMeta::default();
+
+    let initial_span_name = match req.extensions().get::<axum::extract::MatchedPath>() {
+        Some(matched) => format!("HTTP {} {}", method, matched.as_str()),
+        None => format!("HTTP {}", method),
+    };
+    let initial_attrs = vec![
+        opentelemetry::KeyValue::new("http.request.method", method.clone()),
+        opentelemetry::KeyValue::new("url.path", path.clone()),
+        opentelemetry::KeyValue::new("synapse.request_id", request_id.clone()),
+    ];
+    let (mut server_span, server_scope) = crate::trace_ctx::start_server_span(
+        gateway.tracer(),
+        initial_span_name,
+        req.headers(),
+        initial_attrs,
+    );
+    let trace_id_hex = server_span.trace_id_hex();
+    let span_id_hex = server_span.span_id_hex();
+
+    req.extensions_mut()
+        .insert(PreResolvedRequestId(request_id.clone()));
+    req.extensions_mut().insert(trace_meta.clone());
+
+    let req_log_span = tracing::info_span!(
+        "request",
+        trace_id = %trace_id_hex,
+        span_id = %span_id_hex,
+        request_id = %request_id,
+    );
+    let response = crate::trace_ctx::with_trace_scope(
+        server_scope,
+        next.run(req).instrument(req_log_span.clone()),
+    )
+    .await;
+
+    if let Some(ref matched) = trace_meta.0.lock().matched_path {
+        server_span.update_name(format!("HTTP {} {}", method, matched));
+    }
+
+    let status = response.status().as_u16();
+    let (mut parts, inner_body) = response.into_parts();
+    if let Ok(hv) = HeaderValue::from_str(&trace_id_hex) {
+        parts
+            .headers
+            .insert(crate::trace_ctx::X_TRACE_ID_HEADER, hv);
+    }
+
+    let traced_body = TracedResponseBody {
+        inner: inner_body,
+        span: server_span,
+        req_log_span,
+        started,
+        access_log: gateway.access_log(),
+        method,
+        path,
+        status,
+        request_id,
+        trace_id_hex,
+        default_tenant: gateway.default_tenant.clone(),
+        trace_meta,
+        finalized: false,
+    };
+    Response::from_parts(parts, axum::body::Body::new(traced_body))
+}
+
+struct TracedResponseBody {
+    inner: axum::body::Body,
+    span: crate::trace_ctx::ActiveSpan,
+    req_log_span: tracing::Span,
+    started: std::time::Instant,
+    access_log: bool,
+    method: String,
+    path: String,
+    status: u16,
+    request_id: String,
+    trace_id_hex: String,
+    default_tenant: String,
+    trace_meta: SharedRequestTraceMeta,
+    finalized: bool,
+}
+
+impl TracedResponseBody {
+    fn finalize(&mut self, body_error: bool) {
+        if self.finalized {
+            return;
+        }
+        self.finalized = true;
+        let _enter = self.req_log_span.enter();
+
+        let meta = self.trace_meta.0.lock().clone();
+        self.span.set_attribute(opentelemetry::KeyValue::new(
+            "http.response.status_code",
+            i64::from(self.status),
+        ));
+        if let Some(ref tenant) = meta.tenant {
+            self.span.set_attribute(opentelemetry::KeyValue::new(
+                "synapse.tenant",
+                tenant.clone(),
+            ));
+        }
+        if let Some(ref ws) = meta.workspace {
+            self.span.set_attribute(opentelemetry::KeyValue::new(
+                "synapse.workspace",
+                ws.clone(),
+            ));
+        }
+        if let Some(ref agent_id) = meta.agent_id {
+            self.span.set_attribute(opentelemetry::KeyValue::new(
+                "synapse.agent_id",
+                agent_id.clone(),
+            ));
+        }
+
+        if body_error {
+            self.span.finish_err("response body stream error");
+        } else if self.status >= 500 {
+            self.span.finish_err(format!("HTTP {}", self.status));
+        } else {
+            self.span.finish_ok();
+        }
+
+        if self.access_log {
+            let tenant = meta.tenant.as_deref().unwrap_or(&self.default_tenant);
+            let agent_id = meta.agent_id.as_deref().unwrap_or("");
+            tracing::info!(
+                target: "synapse::access",
+                method = %self.method,
+                path = %self.path,
+                status = self.status,
+                duration_ms = self.started.elapsed().as_millis() as u64,
+                request_id = %self.request_id,
+                trace_id = %self.trace_id_hex,
+                tenant = %tenant,
+                agent_id = %agent_id,
+                "http access"
+            );
+        }
+    }
+}
+
+impl axum::body::HttpBody for TracedResponseBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let poll = {
+            let _enter = this.req_log_span.enter();
+            std::pin::Pin::new(&mut this.inner).poll_frame(cx)
+        };
+        match poll {
+            std::task::Poll::Ready(Some(Ok(frame))) => std::task::Poll::Ready(Some(Ok(frame))),
+            std::task::Poll::Ready(Some(Err(err))) => {
+                this.finalize(true);
+                std::task::Poll::Ready(Some(Err(err)))
+            }
+            std::task::Poll::Ready(None) => {
+                this.finalize(false);
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for TracedResponseBody {
+    fn drop(&mut self) {
+        self.finalize(false);
+    }
+}
 
 pub fn router_with_auth(gateway: Arc<Gateway>, auth: GatewayAuth) -> Router {
+    wrap_with_http_tracing(router_with_auth_inner(gateway.clone(), auth), gateway)
+}
+
+fn router_with_auth_inner(gateway: Arc<Gateway>, auth: GatewayAuth) -> Router {
     let public_and_sts = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/.well-known/jwks.json", get(jwks_handler))
@@ -90,6 +379,9 @@ async fn gemini_auth_middleware(
         .await
     {
         Ok(ctx) => {
+            if let Some(meta) = req.extensions().get::<SharedRequestTraceMeta>() {
+                meta.record_partial_ctx(&ctx);
+            }
             req.extensions_mut().insert(AuthenticatedCtx(ctx));
             next.run(req).await
         }
@@ -182,7 +474,8 @@ pub fn apps_with_reload(
             auth_middleware,
         ));
 
-    let api = router_with_auth(gateway, auth.clone()).merge(agent_and_mcp_surface);
+    let base_api =
+        router_with_auth_inner(gateway.clone(), auth.clone()).merge(agent_and_mcp_surface);
     let mut admin = synapse_a2a::a2a_admin_router(a2a_registry)
         .merge(synapse_mcp::mcp_admin_router(mcp_registry));
     if let Some(coordinator) = reload {
@@ -191,42 +484,62 @@ pub fn apps_with_reload(
     if shared_admin {
         let protected_admin =
             admin.layer(axum::middleware::from_fn_with_state(auth, auth_middleware));
-        (api.merge(protected_admin), None)
+        (
+            wrap_with_http_tracing(base_api.merge(protected_admin), gateway),
+            None,
+        )
     } else {
-        (api, Some(admin))
+        let traced_api = wrap_with_http_tracing(base_api, gateway.clone());
+        let traced_admin = wrap_with_http_tracing(admin, gateway);
+        (traced_api, Some(traced_admin))
     }
 }
 
-fn extract_ctx(
-    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
+/// Resolve `RequestCtx` + `request_id` from `extensions` and `headers`, reusing
+/// [`PreResolvedRequestId`] when present and recording `(tenant, workspace, agent_id)`
+/// into [`SharedRequestTraceMeta`] for the root `Server` span and access log.
+pub(crate) fn stamped_ctx_from_extensions(
+    extensions: &axum::http::Extensions,
     headers: &HeaderMap,
-) -> RequestCtx {
-    match auth_ctx {
-        Some(axum::Extension(AuthenticatedCtx(ctx))) => ctx,
-        None => crate::auth::legacy_request_ctx(headers),
-    }
-}
-
-/// `RequestCtx` with its request id resolved once (the caller's, else a
-/// fresh UUID), so the guard row and the lane's usage row share it.
-pub(crate) fn stamped_ctx(
-    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
-    headers: &HeaderMap,
+    default_tenant: &str,
 ) -> (RequestCtx, String) {
-    let ctx = extract_ctx(auth_ctx, headers);
+    let ctx = match extensions.get::<AuthenticatedCtx>() {
+        Some(AuthenticatedCtx(ctx)) => ctx.clone(),
+        None => crate::auth::legacy_request_ctx(headers),
+    };
     let request_id = ctx
-        .resolved_request_id()
+        .request_id
+        .as_deref()
+        .filter(|s| is_valid_request_id(s))
+        .map(str::to_string)
+        .or_else(|| {
+            extensions
+                .get::<PreResolvedRequestId>()
+                .map(|p| p.0.clone())
+        })
+        .or_else(|| {
+            ctx.message
+                .as_deref()
+                .filter(|s| is_valid_request_id(s))
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    (
-        RequestCtx {
-            request_id: Some(request_id.clone()),
-            ..ctx
-        },
-        request_id,
-    )
+    let stamped = RequestCtx {
+        request_id: Some(request_id.clone()),
+        ..ctx
+    };
+    if let Some(meta) = extensions.get::<SharedRequestTraceMeta>() {
+        meta.record_ctx(&stamped, default_tenant);
+    }
+    (stamped, request_id)
 }
 
-async fn list_models(State(st): State<AppState>) -> impl IntoResponse {
+async fn list_models(
+    State(st): State<AppState>,
+    extensions: axum::http::Extensions,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let _ = stamped_ctx_from_extensions(&extensions, &headers, &st.gateway.default_tenant);
     let data = st
         .gateway
         .model_aliases()
@@ -236,7 +549,12 @@ async fn list_models(State(st): State<AppState>) -> impl IntoResponse {
     Json(json!({ "object": "list", "data": data }))
 }
 
-async fn list_harnesses(State(st): State<AppState>) -> impl IntoResponse {
+async fn list_harnesses(
+    State(st): State<AppState>,
+    extensions: axum::http::Extensions,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let _ = stamped_ctx_from_extensions(&extensions, &headers, &st.gateway.default_tenant);
     let snap = st.gateway.snapshot();
     let data = snap
         .harnesses
@@ -265,6 +583,7 @@ async fn evaluate_model_extension(
     path: &str,
     route: Option<String>,
     headers: &HeaderMap,
+    extensions: &axum::http::Extensions,
 ) -> Result<RequestCtx, GatewayError> {
     use crate::extensions::{
         ExtensionRequest, ExtensionSurface, ExtensionTarget, ExtensionVerdict,
@@ -292,6 +611,9 @@ async fn evaluate_model_extension(
     {
         ExtensionVerdict::Allow(mut updated) => {
             updated.request_id = Some(request_id.to_string());
+            if let Some(meta) = extensions.get::<SharedRequestTraceMeta>() {
+                meta.record_ctx(&updated, &gateway.default_tenant);
+            }
             Ok(updated)
         }
         ExtensionVerdict::Deny { reason, .. } => Err(GatewayError::Forbidden(reason)),
@@ -303,12 +625,13 @@ async fn evaluate_model_extension(
 
 async fn create_uhp_response(
     State(st): State<AppState>,
-    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
+    extensions: axum::http::Extensions,
     headers: HeaderMap,
     Json(req): Json<UhpCreateRequest>,
 ) -> Result<Response, GatewayError> {
     let snap = st.gateway.snapshot();
-    let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
+    let (ctx, request_id) =
+        stamped_ctx_from_extensions(&extensions, &headers, &st.gateway.default_tenant);
     let target_route = req
         .harness_id()
         .map(str::to_string)
@@ -322,6 +645,7 @@ async fn create_uhp_response(
         "/v1/responses",
         target_route,
         &headers,
+        &extensions,
     )
     .await?;
     let (body, routing) = st
@@ -358,14 +682,15 @@ fn with_harness_routing_headers(response: Response, routing: &HarnessRoutingRepo
 
 async fn chat_completions(
     State(st): State<AppState>,
-    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
+    extensions: axum::http::Extensions,
     headers: HeaderMap,
     Json(req): Json<ChatRequest>,
 ) -> Result<Response, GatewayError> {
     // Prefer an explicit message id for correlation when the client stamps
     // x-synapse-message; otherwise mint a UUID shared by ledger + response body.
     let snap = st.gateway.snapshot();
-    let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
+    let (ctx, request_id) =
+        stamped_ctx_from_extensions(&extensions, &headers, &st.gateway.default_tenant);
     let ctx = evaluate_model_extension(
         &st.gateway,
         &snap,
@@ -375,6 +700,7 @@ async fn chat_completions(
         "/v1/chat/completions",
         Some(req.model.clone()),
         &headers,
+        &extensions,
     )
     .await?;
 
@@ -421,12 +747,13 @@ fn with_routing_headers(response: Response, routing: &RoutingReport) -> Response
 
 async fn embeddings(
     State(st): State<AppState>,
-    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
+    extensions: axum::http::Extensions,
     headers: HeaderMap,
     Json(req): Json<crate::embeddings::EmbeddingRequest>,
 ) -> Result<Response, GatewayError> {
     let snap = st.gateway.snapshot();
-    let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
+    let (ctx, request_id) =
+        stamped_ctx_from_extensions(&extensions, &headers, &st.gateway.default_tenant);
     let ctx = evaluate_model_extension(
         &st.gateway,
         &snap,
@@ -436,6 +763,7 @@ async fn embeddings(
         "/v1/embeddings",
         Some(req.model.clone()),
         &headers,
+        &extensions,
     )
     .await?;
     let (resp, decision) = st
@@ -459,7 +787,7 @@ fn with_guard_header(mut resp: Response, d: &crate::guard::GuardDecision) -> Res
 /// through unchanged.
 async fn gemini_passthrough(
     state: State<AppState>,
-    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
+    extensions: axum::http::Extensions,
     uri: axum::http::Uri,
     model_action: axum::extract::Path<String>,
     query: axum::extract::RawQuery,
@@ -470,7 +798,7 @@ async fn gemini_passthrough(
         Ok(body) => body,
         Err(rejection) => return gemini_error(GatewayError::BadRequest(rejection.body_text())),
     };
-    forward_gemini(state, auth_ctx, uri, model_action, query, headers, body)
+    forward_gemini(state, extensions, uri, model_action, query, headers, body)
         .await
         .unwrap_or_else(gemini_error)
 }
@@ -620,7 +948,7 @@ fn check_model_action(model: &str, action: &str) -> Result<(), GatewayError> {
 /// `RouteTable::vertex_fallback_chain`); other actions are a single forward.
 async fn forward_gemini(
     State(st): State<AppState>,
-    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
+    extensions: axum::http::Extensions,
     uri: axum::http::Uri,
     axum::extract::Path(model_action): axum::extract::Path<String>,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
@@ -639,7 +967,8 @@ async fn forward_gemini(
 
     let snap = st.gateway.snapshot();
     let chain = snap.routes.vertex_fallback_chain(model);
-    let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
+    let (ctx, request_id) =
+        stamped_ctx_from_extensions(&extensions, &headers, &st.gateway.default_tenant);
     let route_name = chain.route.as_deref().unwrap_or(model);
     let ctx = evaluate_model_extension(
         &st.gateway,
@@ -650,6 +979,7 @@ async fn forward_gemini(
         uri.path(),
         Some(route_name.to_string()),
         &headers,
+        &extensions,
     )
     .await?;
 
@@ -805,6 +1135,24 @@ async fn forward_gemini_legs(
     use axum::http::{header, StatusCode};
 
     let route_alias = chain.route.as_deref();
+    let req_model_attr = route_alias
+        .or_else(|| chain.legs.first().map(|l| l.model.as_str()))
+        .unwrap_or("unknown")
+        .to_string();
+    let (mut chat_span, chat_scope) = crate::trace_ctx::start_span_or_child(
+        st.gateway.tracer(),
+        "gen_ai.chat",
+        opentelemetry::trace::SpanKind::Client,
+        vec![
+            opentelemetry::KeyValue::new("gen_ai.operation.name", "chat"),
+            opentelemetry::KeyValue::new("gen_ai.system", "vertexai"),
+            opentelemetry::KeyValue::new("gen_ai.request.model", req_model_attr.clone()),
+            opentelemetry::KeyValue::new("synapse.route", req_model_attr),
+            opentelemetry::KeyValue::new("synapse.lane", "passthrough"),
+            opentelemetry::KeyValue::new("synapse.tenant", st.gateway.tenant_of(ctx).to_string()),
+            opentelemetry::KeyValue::new("synapse.stream", streaming && alt_sse),
+        ],
+    );
     let mut prev_model: Option<String> = None;
     let mut last_failure: Option<(u16, axum::body::Bytes)> = None;
 
@@ -813,15 +1161,17 @@ async fn forward_gemini_legs(
             st.gateway.metrics.passthrough_fallback(&from, &leg.model);
         }
 
-        let attempt = provider
-            .passthrough_request(
+        let attempt = crate::trace_ctx::with_trace_scope(
+            chat_scope.clone(),
+            provider.passthrough_request(
                 &leg.model,
                 action,
                 alt_sse && streaming,
                 body.clone(),
                 leg.region.as_deref(),
-            )
-            .await;
+            ),
+        )
+        .await;
 
         let resp = match attempt {
             Ok(r) => r,
@@ -846,6 +1196,11 @@ async fn forward_gemini_legs(
                     prev_model = Some(leg.model.clone());
                     continue;
                 }
+                chat_span.set_attribute(opentelemetry::KeyValue::new(
+                    "synapse.legs_attempted",
+                    i64::try_from(i + 1).unwrap_or(1),
+                ));
+                chat_span.finish_err(e.to_string());
                 return Err(e);
             }
         };
@@ -856,6 +1211,13 @@ async fn forward_gemini_legs(
             .passthrough("vertex", &leg.model, action, status.is_success());
 
         if status.is_success() {
+            chat_span.set_attributes([
+                opentelemetry::KeyValue::new("gen_ai.response.model", leg.model.clone()),
+                opentelemetry::KeyValue::new(
+                    "synapse.legs_attempted",
+                    i64::try_from(i + 1).unwrap_or(1),
+                ),
+            ]);
             let mut guard = PassthroughUsageGuard::new(
                 &st.gateway,
                 snap,
@@ -865,7 +1227,8 @@ async fn forward_gemini_legs(
                 "vertex",
                 "chat",
             )
-            .with_quota_lease(quota_lease);
+            .with_quota_lease(quota_lease)
+            .with_span(chat_span);
             if streaming && alt_sse {
                 let content_type = resp
                     .headers()
@@ -900,7 +1263,7 @@ async fn forward_gemini_legs(
             if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 guard.observe_usage_metadata(&value);
             }
-            drop(guard);
+            guard.finish();
             return passthrough_response(status.as_u16(), "application/json", bytes)
                 .map(|r| with_passthrough_leg_headers(r, i + 1, true));
         }
@@ -925,14 +1288,28 @@ async fn forward_gemini_legs(
             last_failure = Some((status.as_u16(), bytes));
             continue;
         }
+        chat_span.set_attributes([
+            opentelemetry::KeyValue::new("gen_ai.response.model", leg.model.clone()),
+            opentelemetry::KeyValue::new(
+                "synapse.legs_attempted",
+                i64::try_from(i + 1).unwrap_or(1),
+            ),
+        ]);
+        chat_span.finish_err(format!("upstream HTTP {}", status.as_u16()));
         return passthrough_response(status.as_u16(), "application/json", bytes)
             .map(|r| with_passthrough_leg_headers(r, i + 1, false));
     }
 
     if let Some((code, bytes)) = last_failure {
+        chat_span.set_attribute(opentelemetry::KeyValue::new(
+            "synapse.legs_attempted",
+            i64::try_from(chain.legs.len()).unwrap_or(0),
+        ));
+        chat_span.finish_err(format!("upstream HTTP {code}"));
         return passthrough_response(code, "application/json", bytes)
             .map(|r| with_passthrough_leg_headers(r, chain.legs.len(), false));
     }
+    chat_span.finish_err("empty vertex fallback chain");
     Err(GatewayError::Upstream {
         status: 502,
         body: "gemini passthrough: empty vertex fallback chain".into(),
@@ -972,8 +1349,8 @@ fn with_passthrough_leg_headers(
 /// untranslated.
 async fn jev_passthrough(
     State(st): State<AppState>,
-    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
-    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    mut headers: HeaderMap,
     Json(mut body): Json<serde_json::Value>,
 ) -> Result<Response, GatewayError> {
     if !body.is_object() {
@@ -989,7 +1366,8 @@ async fn jev_passthrough(
         .unwrap_or(crate::jev_native::DEFAULT_MODEL)
         .to_string();
     let snap = st.gateway.snapshot();
-    let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
+    let (ctx, request_id) =
+        stamped_ctx_from_extensions(&extensions, &headers, &st.gateway.default_tenant);
     let ctx = evaluate_model_extension(
         &st.gateway,
         &snap,
@@ -999,8 +1377,13 @@ async fn jev_passthrough(
         "/typesafe/v1/systemone",
         Some(model.clone()),
         &headers,
+        &extensions,
     )
     .await?;
+    // Strip any inbound W3C trace headers so downstream passthrough injection
+    // always uses the gateway's active child span context.
+    headers.remove(crate::trace_ctx::TRACEPARENT_HEADER);
+    headers.remove(crate::trace_ctx::TRACESTATE_HEADER);
     let provider = st
         .gateway
         .jev_native
@@ -1052,14 +1435,25 @@ async fn forward_jev(
     body: serde_json::Value,
     quota_lease: crate::quotas::QuotaLease,
 ) -> Result<Response, GatewayError> {
+    let (jev_span, jev_scope) = crate::trace_ctx::start_span_or_child(
+        st.gateway.tracer(),
+        "synapse.router.jev",
+        opentelemetry::trace::SpanKind::Client,
+        vec![
+            opentelemetry::KeyValue::new("synapse.route", model.to_string()),
+            opentelemetry::KeyValue::new("synapse.tenant", st.gateway.tenant_of(ctx).to_string()),
+        ],
+    );
     let mut guard =
         PassthroughUsageGuard::new(&st.gateway, snap, ctx, model, None, "typesafe", "systemone")
-            .with_quota_lease(quota_lease);
+            .with_quota_lease(quota_lease)
+            .with_span(jev_span);
 
-    let resp = match provider.evaluate(body).await {
+    let resp = match crate::trace_ctx::with_trace_scope(jev_scope, provider.evaluate(body)).await {
         Ok(r) => r,
         Err(e) => {
             guard.status = "error";
+            guard.finish();
             return Err(e);
         }
     };
@@ -1072,6 +1466,7 @@ async fn forward_jev(
     if status.is_success() {
         let bytes = resp.bytes().await.map_err(|e| {
             guard.status = "error";
+            guard.finish();
             GatewayError::Upstream {
                 status: 502,
                 body: e.to_string(),
@@ -1081,11 +1476,13 @@ async fn forward_jev(
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
             guard.observe_usage_metadata(&value);
         }
+        guard.finish();
         return passthrough_response(status.as_u16(), "application/json", bytes);
     }
 
     let bytes = resp.bytes().await.unwrap_or_default();
     guard.status = "error";
+    guard.finish();
     passthrough_response(status.as_u16(), "application/json", bytes)
 }
 
@@ -1143,6 +1540,8 @@ struct PassthroughUsageGuard {
     status: &'static str,
     op: &'static str,
     quota_lease: Option<crate::quotas::QuotaLease>,
+    span: Option<crate::trace_ctx::ActiveSpan>,
+    fired: bool,
 }
 
 impl PassthroughUsageGuard {
@@ -1175,6 +1574,8 @@ impl PassthroughUsageGuard {
             status: "ok",
             op,
             quota_lease: None,
+            span: None,
+            fired: false,
         }
     }
 
@@ -1183,35 +1584,38 @@ impl PassthroughUsageGuard {
         self
     }
 
-    /// Fold a response's usage into the running totals, overwriting earlier
-    /// counts. Both metered shapes are understood: Vertex `usageMetadata`
-    /// (counts are cumulative per chunk) and TypeSafe `usage` (single shot).
-    fn observe_usage_metadata(&mut self, value: &serde_json::Value) {
-        if let Some(n) = value["usage"]["input_tokens"].as_u64() {
-            self.input_tokens = n;
-        }
-        if let Some(n) = value["usage"]["output_tokens"].as_u64() {
-            self.output_tokens = n;
-        }
-        if let Some(n) = value["usageMetadata"]["promptTokenCount"].as_u64() {
-            self.input_tokens = n;
-        }
-        if let Some(n) = value["usageMetadata"]["candidatesTokenCount"].as_u64() {
-            self.output_tokens = n;
-        }
+    fn with_span(mut self, span: crate::trace_ctx::ActiveSpan) -> Self {
+        self.span = Some(span);
+        self
     }
 
-    fn observe_sse_line(&mut self, line: &str) {
-        if let Some(data) = line.strip_prefix("data:") {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(data.trim()) {
-                self.observe_usage_metadata(&value);
+    fn finish(&mut self) {
+        if self.fired {
+            return;
+        }
+        self.fired = true;
+
+        if let Some(mut span) = self.span.take() {
+            span.set_attributes([
+                opentelemetry::KeyValue::new(
+                    "gen_ai.usage.input_tokens",
+                    i64::try_from(self.input_tokens).unwrap_or(i64::MAX),
+                ),
+                opentelemetry::KeyValue::new(
+                    "gen_ai.usage.output_tokens",
+                    i64::try_from(self.output_tokens).unwrap_or(i64::MAX),
+                ),
+            ]);
+            if self.op == "systemone" {
+                span.set_attribute(opentelemetry::KeyValue::new("synapse.outcome", self.status));
+            }
+            if self.status == "error" {
+                span.finish_err("passthrough error");
+            } else {
+                span.finish_ok();
             }
         }
-    }
-}
 
-impl Drop for PassthroughUsageGuard {
-    fn drop(&mut self) {
         let cost = self.pricing.cost_usd(
             self.provider,
             &self.model,
@@ -1250,6 +1654,38 @@ impl Drop for PassthroughUsageGuard {
             outcome: None,
         });
     }
+
+    /// Fold a response's usage into the running totals, overwriting earlier
+    /// counts. Both metered shapes are understood: Vertex `usageMetadata`
+    /// (counts are cumulative per chunk) and TypeSafe `usage` (single shot).
+    fn observe_usage_metadata(&mut self, value: &serde_json::Value) {
+        if let Some(n) = value["usage"]["input_tokens"].as_u64() {
+            self.input_tokens = n;
+        }
+        if let Some(n) = value["usage"]["output_tokens"].as_u64() {
+            self.output_tokens = n;
+        }
+        if let Some(n) = value["usageMetadata"]["promptTokenCount"].as_u64() {
+            self.input_tokens = n;
+        }
+        if let Some(n) = value["usageMetadata"]["candidatesTokenCount"].as_u64() {
+            self.output_tokens = n;
+        }
+    }
+
+    fn observe_sse_line(&mut self, line: &str) {
+        if let Some(data) = line.strip_prefix("data:") {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(data.trim()) {
+                self.observe_usage_metadata(&value);
+            }
+        }
+    }
+}
+
+impl Drop for PassthroughUsageGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 /// Tee a Vertex SSE byte stream to the client while scanning complete
@@ -1286,10 +1722,11 @@ where
                 std::task::Poll::Ready(Some(Err(std::io::Error::other(e.to_string()))))
             }
             std::task::Poll::Ready(None) => {
-                // Flush a final unterminated data line before the guard drops.
+                // Flush a final unterminated data line before the guard finishes.
                 let rest = std::mem::take(&mut this.line_buf);
                 this.guard.observe_sse_line(rest.trim_end());
                 this.guard.completed = true;
+                this.guard.finish();
                 std::task::Poll::Ready(None)
             }
             std::task::Poll::Pending => std::task::Poll::Pending,
@@ -1934,5 +2371,665 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sse2.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn http_tracing_propagates_w3c_headers_and_keeps_sse_chat_spans_open_until_done() {
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use opentelemetry::trace::{SpanKind, Status};
+        use opentelemetry::{KeyValue, Value};
+        use tower::ServiceExt as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::extensions::ExtensionChain;
+        use crate::guard::GuardrailsConfig;
+        use crate::telemetry::test_tracer;
+        use crate::trace_ctx::{TRACEPARENT_HEADER, TRACESTATE_HEADER, X_TRACE_ID_HEADER};
+
+        let ext_mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/authz"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "allow": true })))
+            .mount(&ext_mock)
+            .await;
+
+        let ma_mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p/locations/us-central1/templates/tmpl:sanitizeUserPrompt",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "NO_MATCH_FOUND",
+                    "invocationResult": "SUCCESS"
+                }
+            })))
+            .mount(&ma_mock)
+            .await;
+
+        let captured_llm_headers: Arc<parking_lot::Mutex<Vec<HeaderMap>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (sse_tx, sse_rx) =
+            tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(4);
+        let rx_slot = Arc::new(parking_lot::Mutex::new(Some(sse_rx)));
+        let cap_llm = Arc::clone(&captured_llm_headers);
+        let slot = Arc::clone(&rx_slot);
+        let vertex_app = Router::new().route(
+            "/v1/projects/p/locations/global/publishers/google/models/gemini-2.5-flash:streamGenerateContent",
+            post(move |headers: HeaderMap| {
+                let cap_llm = Arc::clone(&cap_llm);
+                let slot = Arc::clone(&slot);
+                async move {
+                    cap_llm.lock().push(headers);
+                    let rx = slot.lock().take().unwrap();
+                    let stream = futures::stream::unfold(rx, |mut rx| async move {
+                        rx.recv().await.map(|item| (item, rx))
+                    });
+                    let mut resp = (StatusCode::OK, Body::from_stream(stream)).into_response();
+                    resp.headers_mut().insert(
+                        axum::http::header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    );
+                    resp
+                }
+            }),
+        );
+        let v_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let v_addr = v_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(v_listener, vertex_app).await;
+        });
+
+        let routes = crate::routing::table::RouteTable::from_toml_str(
+            r#"
+            [routes."fast"]
+            policy = "ma-pol"
+            legs = [{ provider = "vertex", model = "gemini-2.5-flash" }]
+            "#,
+        )
+        .unwrap();
+        let guardrails = GuardrailsConfig::from_toml_str(&format!(
+            r#"
+            [guardrails."ma-pol"]
+            scanners = []
+            [guardrails."ma-pol".model_armor]
+            template = "tmpl"
+            project = "p"
+            location = "us-central1"
+            endpoint = "{}"
+            direction = "input"
+            "#,
+            ma_mock.uri()
+        ))
+        .unwrap();
+        let extensions = ExtensionChain::from_toml_str_with_env(
+            &format!(
+                r#"
+                [[extensions]]
+                name = "opa"
+                mode = "webhook"
+                url = "{}/authz"
+                surfaces = ["model"]
+                "#,
+                ext_mock.uri()
+            ),
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        let catalog =
+            crate::providers::Catalog::for_test(vec![("vertex", format!("http://{v_addr}"))]);
+        let vertex_auth = Arc::new(crate::providers::vertex_auth::VertexAuth::with_fetcher(
+            || Box::pin(async { Ok(("tok".into(), Duration::from_secs(3600))) }),
+        ));
+        let vertex_native = crate::vertex_native::VertexNativeProvider::new(
+            vertex_auth,
+            "p".into(),
+            "global".into(),
+            Duration::from_secs(5),
+            Some(format!("http://{v_addr}")),
+        );
+        let store = Arc::new(crate::ledger::InMemoryLedger::default());
+        let ledger =
+            crate::ledger::LedgerHandle::spawn(store as Arc<dyn crate::ledger::LedgerStore>, 32);
+        let (tracer, collector) = test_tracer();
+
+        let gw = Arc::new(
+            Gateway::builder()
+                .routes(routes)
+                .catalog(catalog)
+                .pricing(crate::pricing::PricingTable::default())
+                .ledger(ledger)
+                .vertex_native(Some(vertex_native))
+                .guardrails(guardrails)
+                .extensions(extensions)
+                .tracer(tracer)
+                .default_tenant("acme")
+                .build()
+                .unwrap(),
+        );
+        // Exercise `apps` (which wraps `apps_with_reload`) to ensure zero double-wrapping!
+        let (app, _) = apps(gw, Arc::new(synapse_a2a::A2aRegistry::new()), true);
+
+        // 1. `/health` skips tracing spans completely.
+        let health = app
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        let _ = health.into_body().collect().await.unwrap();
+        assert!(collector.exported_spans().is_empty());
+
+        // 2. Unmatched 404 uses bounded span name `HTTP GET` (never leaking raw arbitrary path).
+        let not_found = app
+            .clone()
+            .oneshot(
+                Request::get("/unmatched/high/cardinality/12345")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+        let _ = not_found.into_body().collect().await.unwrap();
+        let nf_spans = collector.exported_spans();
+        assert_eq!(nf_spans.len(), 1, "must wrap once, not twice: {nf_spans:?}");
+        assert_eq!(nf_spans[0].name, "HTTP GET");
+        collector.clear();
+
+        // 3. Streaming SSE chat with inbound W3C `traceparent` + `tracestate`
+        let mut sse_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .header("x-synapse-tenant", "tenant-sse")
+                    .header("x-synapse-workspace", "ws-1")
+                    .header("x-synapse-message", "msg-corr-1")
+                    .header(
+                        TRACEPARENT_HEADER,
+                        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                    )
+                    .header(TRACESTATE_HEADER, "vendor=acme")
+                    .body(Body::from(
+                        json!({
+                            "model": "fast",
+                            "stream": true,
+                            "messages": [{ "role": "user", "content": "hello world" }],
+                            "vertex": { "cached_content": "cachedContents/1" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        assert_eq!(
+            sse_resp.headers()[X_TRACE_ID_HEADER],
+            "4bf92f3577b34da6a3ce929d0e0e4736"
+        );
+
+        sse_tx
+            .send(Ok(axum::body::Bytes::from(
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"part-1\"}]}}]}\n\n",
+            )))
+            .await
+            .unwrap();
+        let first_frame = sse_resp.body_mut().frame().await.unwrap().unwrap();
+        assert!(first_frame.is_data());
+
+        // Mid-stream: `synapse.extension` and `synapse.guard.model_armor` have finished,
+        // while `gen_ai.chat` and `HTTP POST /v1/chat/completions` MUST still be open!
+        let mid_spans = collector.exported_spans();
+        assert_eq!(mid_spans.len(), 2, "mid-stream spans: {mid_spans:?}");
+        assert!(mid_spans.iter().all(|s| s.name != "gen_ai.chat"));
+        assert!(mid_spans
+            .iter()
+            .all(|s| s.name != "HTTP POST /v1/chat/completions"));
+
+        // Send terminal chunk with usage + close stream -> `[DONE]`
+        sse_tx
+            .send(Ok(axum::body::Bytes::from(
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"!\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":21,\"candidatesTokenCount\":14}}\n\n",
+            )))
+            .await
+            .unwrap();
+        drop(sse_tx);
+        let full_body = sse_resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&full_body).contains("[DONE]"));
+
+        let all_spans = collector.exported_spans();
+        assert_eq!(all_spans.len(), 4, "expected 4 total spans: {all_spans:?}");
+        let srv = all_spans
+            .iter()
+            .find(|s| s.name == "HTTP POST /v1/chat/completions")
+            .expect("missing Server span");
+        let ext = all_spans
+            .iter()
+            .find(|s| s.name == "synapse.extension")
+            .expect("missing extension span");
+        let ma = all_spans
+            .iter()
+            .find(|s| s.name == "synapse.guard.model_armor")
+            .expect("missing model_armor span");
+        let chat = all_spans
+            .iter()
+            .find(|s| s.name == "gen_ai.chat")
+            .expect("missing gen_ai.chat span");
+
+        assert_eq!(srv.span_kind, SpanKind::Server);
+        assert_eq!(srv.status, Status::Ok);
+        assert_eq!(format!("{:016x}", srv.parent_span_id), "00f067aa0ba902b7");
+        assert!(srv
+            .attributes
+            .contains(&KeyValue::new("synapse.tenant", Value::from("tenant-sse"))));
+        assert!(srv
+            .attributes
+            .contains(&KeyValue::new("synapse.workspace", Value::from("ws-1"))));
+        assert!(srv.attributes.contains(&KeyValue::new(
+            "synapse.request_id",
+            Value::from("msg-corr-1")
+        )));
+
+        for child in [ext, ma, chat] {
+            assert_eq!(child.parent_span_id, srv.span_context.span_id());
+            assert_eq!(child.span_kind, SpanKind::Client);
+        }
+        assert!(chat
+            .attributes
+            .contains(&KeyValue::new("gen_ai.usage.input_tokens", Value::I64(21))));
+        assert!(chat
+            .attributes
+            .contains(&KeyValue::new("gen_ai.usage.output_tokens", Value::I64(14))));
+        assert!(chat
+            .attributes
+            .contains(&KeyValue::new("synapse.stream", Value::Bool(true))));
+
+        let llm_hdrs = &captured_llm_headers.lock()[0];
+        assert_eq!(
+            llm_hdrs[TRACEPARENT_HEADER],
+            format!(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-{:016x}-01",
+                chat.span_context.span_id()
+            )
+        );
+        assert_eq!(llm_hdrs[TRACESTATE_HEADER], "vendor=acme");
+    }
+
+    #[tokio::test]
+    async fn access_log_emits_metadata_only_json_skips_health_and_omits_bodies() {
+        use std::time::Duration;
+
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt as _;
+        use tracing::instrument::WithSubscriber as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::telemetry::{build_json_subscriber_with_writer, test_tracer};
+        use crate::trace_ctx::TRACEPARENT_HEADER;
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<parking_lot::Mutex<Vec<u8>>>);
+        struct BufGuard(Arc<parking_lot::Mutex<Vec<u8>>>);
+        impl std::io::Write for BufGuard {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = BufGuard;
+            fn make_writer(&'a self) -> Self::Writer {
+                BufGuard(Arc::clone(&self.0))
+            }
+        }
+
+        let vertex_mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p/locations/global/publishers/google/models/gemini-2.5-flash:streamGenerateContent",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"TOP_SECRET_COMPLETION_BODY\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":5}}\n\n",
+                    ),
+            )
+            .mount(&vertex_mock)
+            .await;
+
+        let routes = crate::routing::table::RouteTable::from_toml_str(
+            r#"[routes."fast"]
+               legs = [{ provider = "vertex", model = "gemini-2.5-flash" }]"#,
+        )
+        .unwrap();
+        let catalog = crate::providers::Catalog::for_test(vec![("vertex", vertex_mock.uri())]);
+        let vertex_auth = Arc::new(crate::providers::vertex_auth::VertexAuth::with_fetcher(
+            || Box::pin(async { Ok(("tok".into(), Duration::from_secs(3600))) }),
+        ));
+        let vertex_native = crate::vertex_native::VertexNativeProvider::new(
+            vertex_auth,
+            "p".into(),
+            "global".into(),
+            Duration::from_secs(5),
+            Some(vertex_mock.uri()),
+        );
+        let store = Arc::new(crate::ledger::InMemoryLedger::default());
+        let ledger =
+            crate::ledger::LedgerHandle::spawn(store as Arc<dyn crate::ledger::LedgerStore>, 32);
+        let (tracer, _collector) = test_tracer();
+
+        let gw = Arc::new(
+            Gateway::builder()
+                .routes(routes)
+                .catalog(catalog)
+                .pricing(crate::pricing::PricingTable::default())
+                .ledger(ledger)
+                .vertex_native(Some(vertex_native))
+                .tracer(tracer)
+                .access_log(true)
+                .default_tenant("default-t")
+                .build()
+                .unwrap(),
+        );
+        let app = router(gw);
+
+        let writer = BufWriter::default();
+        let subscriber = build_json_subscriber_with_writer(writer.clone(), "synapse::access=info");
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        async {
+            let h = app
+                .clone()
+                .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let _ = h.into_body().collect().await.unwrap();
+
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions?api_key=SECRET_QUERY_CREDENTIAL")
+                        .header("content-type", "application/json")
+                        .header("authorization", "Bearer SECRET_AUTH_HEADER")
+                        .header("x-synapse-tenant", "acme-corp")
+                        .header("x-synapse-message", "req-json-1")
+                        .header(
+                            TRACEPARENT_HEADER,
+                            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                        )
+                        .body(Body::from(
+                            json!({
+                                "model": "fast",
+                                "messages": [{ "role": "user", "content": "TOP_SECRET_USER_PROMPT" }],
+                                "vertex": { "cached_content": "cachedContents/1" }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let _ = resp.into_body().collect().await.unwrap();
+        }
+        .with_subscriber(dispatch)
+        .await;
+
+        let raw = String::from_utf8(writer.0.lock().clone()).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 1, "expected exactly 1 access log line:\n{raw}");
+        for forbidden in [
+            "TOP_SECRET_USER_PROMPT",
+            "TOP_SECRET_COMPLETION_BODY",
+            "SECRET_QUERY_CREDENTIAL",
+            "SECRET_AUTH_HEADER",
+            "/health",
+        ] {
+            assert!(
+                !raw.contains(forbidden),
+                "access log leaked `{forbidden}`:\n{raw}"
+            );
+        }
+
+        let parsed: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(parsed["target"], "synapse::access");
+        assert_eq!(parsed["message"], "http access");
+        assert_eq!(parsed["method"], "POST");
+        assert_eq!(parsed["path"], "/v1/chat/completions");
+        assert_eq!(parsed["status"], 200);
+        assert!(parsed["duration_ms"].as_u64().is_some());
+        assert_eq!(parsed["request_id"], "req-json-1");
+        assert_eq!(parsed["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(parsed["tenant"], "acme-corp");
+        assert_eq!(parsed["agent_id"], "");
+    }
+
+    #[tokio::test]
+    async fn stamped_ctx_correlates_invalid_message_id_sanitizes_control_chars_and_sets_systemone_outcome(
+    ) {
+        use std::time::Duration;
+
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use http_body_util::BodyExt as _;
+        use opentelemetry::{KeyValue, Value as OtelValue};
+        use tower::ServiceExt as _;
+        use tracing::instrument::WithSubscriber as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::telemetry::{build_json_subscriber_with_writer, test_tracer};
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<parking_lot::Mutex<Vec<u8>>>);
+        struct BufGuard(Arc<parking_lot::Mutex<Vec<u8>>>);
+        impl std::io::Write for BufGuard {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = BufGuard;
+            fn make_writer(&'a self) -> Self::Writer {
+                BufGuard(Arc::clone(&self.0))
+            }
+        }
+
+        // Direct unit check on SharedRequestTraceMeta control-character sanitization:
+        let meta = SharedRequestTraceMeta::default();
+        meta.record_ctx(
+            &RequestCtx {
+                tenant: Some("evil\nforge-line".into()),
+                workspace: Some("ws\x1b[31mred".into()),
+                agent_id: Some("bot\r\ninjected".into()),
+                ..Default::default()
+            },
+            "safe-default",
+        );
+        {
+            let snap = meta.0.lock().clone();
+            assert_eq!(snap.tenant.as_deref(), Some("safe-default"));
+            assert_eq!(snap.workspace, None);
+            assert_eq!(snap.agent_id, None);
+        }
+
+        let jev_mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": "jev-latest",
+                "answers": { "q1": { "score": 0.5, "confidence": 0.9 } },
+                "usage": { "input_tokens": 6, "output_tokens": 2 }
+            })))
+            .mount(&jev_mock)
+            .await;
+
+        let routes = crate::routing::table::RouteTable::from_toml_str(
+            r#"[routes."jev-direct"]
+               legs = [{ provider = "typesafe", model = "jev-latest" }]"#,
+        )
+        .unwrap();
+        let catalog = crate::providers::Catalog::for_test(vec![]);
+        let jev_native = crate::jev_native::JevNativeProvider::new(
+            "jtok".into(),
+            Some(jev_mock.uri()),
+            Duration::from_secs(5),
+        );
+        let store = Arc::new(crate::ledger::InMemoryLedger::default());
+        let ledger = crate::ledger::LedgerHandle::spawn(
+            Arc::clone(&store) as Arc<dyn crate::ledger::LedgerStore>,
+            32,
+        );
+        let (tracer, collector) = test_tracer();
+
+        let gw = Arc::new(
+            Gateway::builder()
+                .routes(routes)
+                .catalog(catalog)
+                .pricing(crate::pricing::PricingTable::default())
+                .ledger(ledger.clone())
+                .jev_native(Some(jev_native))
+                .tracer(tracer)
+                .access_log(true)
+                .default_tenant("safe-default")
+                .build()
+                .unwrap(),
+        );
+        let stream_app = wrap_with_http_tracing(
+            Router::new().route(
+                "/stream-warn",
+                get(|| async {
+                    let s = futures::stream::once(async {
+                        tracing::warn!("mid-stream body poll warning");
+                        Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_static(b"chunk"))
+                    });
+                    Body::from_stream(s)
+                }),
+            ),
+            gw.clone(),
+        );
+        let app = router(gw);
+
+        let writer = BufWriter::default();
+        let subscriber = build_json_subscriber_with_writer(writer.clone(), "info");
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        let oversized_message = "m".repeat(300);
+        async {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/typesafe/v1/systemone")
+                        .header("content-type", "application/json")
+                        .header("x-synapse-message", &oversized_message)
+                        .header("x-synapse-tenant", "bad\ttenant")
+                        .header("x-synapse-agent-id", "bad\tagent")
+                        .body(Body::from(
+                            json!({
+                                "model": "jev-direct",
+                                "state": { "prompt": "hi" },
+                                "questions": { "q1": { "instructions": "check" } }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let _ = resp.into_body().collect().await.unwrap();
+
+            let sresp = stream_app
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/stream-warn")
+                        .header("x-synapse-message", "stream-req-42")
+                        .header(
+                            crate::trace_ctx::TRACEPARENT_HEADER,
+                            "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+                        )
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let _ = sresp.into_body().collect().await.unwrap();
+        }
+        .with_subscriber(dispatch)
+        .await;
+
+        let _ = ledger.shutdown(Duration::from_secs(2)).await;
+        let entries = store.entries();
+        assert_eq!(entries.len(), 1);
+        let resp_req_id = entries[0].request_id.clone();
+        assert!(uuid::Uuid::parse_str(&resp_req_id).is_ok(), "{resp_req_id}");
+
+        let spans = collector.exported_spans();
+        let srv_span = spans
+            .iter()
+            .find(|s| s.name == "HTTP POST /typesafe/v1/systemone")
+            .expect("missing Server span");
+        let jev_span = spans
+            .iter()
+            .find(|s| s.name == "synapse.router.jev")
+            .expect("missing synapse.router.jev span");
+
+        assert!(srv_span.attributes.contains(&KeyValue::new(
+            "synapse.request_id",
+            OtelValue::from(resp_req_id.clone())
+        )));
+        assert!(srv_span.attributes.contains(&KeyValue::new(
+            "synapse.tenant",
+            OtelValue::from("safe-default")
+        )));
+        assert!(jev_span
+            .attributes
+            .contains(&KeyValue::new("synapse.outcome", OtelValue::from("ok"))));
+
+        let raw = String::from_utf8(writer.0.lock().clone()).unwrap();
+        let parsed_lines: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let access_line = parsed_lines
+            .iter()
+            .find(|v| v["path"] == "/typesafe/v1/systemone")
+            .expect("missing systemone access log line");
+        assert_eq!(access_line["request_id"], resp_req_id);
+        assert_eq!(access_line["tenant"], "safe-default");
+        assert_eq!(access_line["agent_id"], "");
+
+        let warn_line = parsed_lines
+            .iter()
+            .find(|v| v["message"] == "mid-stream body poll warning")
+            .expect("missing mid-stream warning log line");
+        assert_eq!(
+            warn_line["span"]["trace_id"],
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert!(warn_line["span"]["span_id"].as_str().is_some());
+        assert_eq!(warn_line["span"]["request_id"], "stream-req-42");
     }
 }

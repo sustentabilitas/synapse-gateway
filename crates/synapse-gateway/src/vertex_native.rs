@@ -128,10 +128,14 @@ impl VertexNativeProvider {
                 body: format!("vertex auth: {e}"),
             })?;
 
+        let mut trace_headers = reqwest::header::HeaderMap::new();
+        crate::trace_ctx::inject_current_trace_headers(&mut trace_headers);
+
         let resp = self
             .http
             .post(self.generate_url(model, region))
             .bearer_auth(token)
+            .headers(trace_headers)
             .json(&payload)
             .send()
             .await
@@ -185,7 +189,14 @@ impl VertexNativeProvider {
                 status: 401,
                 body: format!("vertex auth: {e}"),
             })?;
-        let mut request = self.http.post(url).bearer_auth(token).json(&body);
+        let mut trace_headers = reqwest::header::HeaderMap::new();
+        crate::trace_ctx::inject_current_trace_headers(&mut trace_headers);
+        let mut request = self
+            .http
+            .post(url)
+            .bearer_auth(token)
+            .headers(trace_headers)
+            .json(&body);
         if alt_sse {
             // The shared client's request timeout covers the WHOLE response
             // body. Long agent generations routinely stream past it, which
@@ -245,10 +256,14 @@ impl VertexNativeProvider {
                 body: format!("vertex auth: {e}"),
             })?;
 
+        let mut trace_headers = reqwest::header::HeaderMap::new();
+        crate::trace_ctx::inject_current_trace_headers(&mut trace_headers);
+
         let resp = self
             .http
             .post(self.stream_url(model, region))
             .bearer_auth(token)
+            .headers(trace_headers)
             .json(&payload)
             .send()
             .await

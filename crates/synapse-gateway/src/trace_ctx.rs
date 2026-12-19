@@ -421,6 +421,26 @@ pub async fn with_trace_scope<F: Future>(scope: TaskTraceScope, fut: F) -> F::Ou
     TASK_TRACE_SCOPE.scope(scope, fut).await
 }
 
+/// Ensure a [`TaskTraceScope`] is installed for `fut` even when `Gateway`
+/// methods are called directly in-process without HTTP tracing middleware.
+///
+/// When a task-local scope is already active, `fut` runs unchanged under that
+/// scope; otherwise a root-capable scope backed by `tracer` is installed so
+/// nested [`start_child_span`] calls emit root `Client` spans and inject W3C
+/// `traceparent` headers.
+pub async fn with_tracer_fallback<F: Future>(tracer: &GatewayTracer, fut: F) -> F::Output {
+    if current_trace_scope().is_some() {
+        fut.await
+    } else {
+        let fallback_scope = TaskTraceScope {
+            tracer: tracer.clone(),
+            parent_otel_ctx: Context::new(),
+            w3c: W3cTraceContext::new_root(false),
+        };
+        TASK_TRACE_SCOPE.scope(fallback_scope, fut).await
+    }
+}
+
 /// Return a clone of the active [`TaskTraceScope`] on the current Tokio task, if any.
 pub fn current_trace_scope() -> Option<TaskTraceScope> {
     TASK_TRACE_SCOPE.try_with(Clone::clone).ok()
@@ -539,6 +559,70 @@ pub fn start_child_span(
 ) -> Option<(ActiveSpan, TaskTraceScope)> {
     let scope = current_trace_scope()?;
     Some(start_child_span_in_scope(&scope, name, kind, attrs))
+}
+
+/// Start a child span under the current task's [`TaskTraceScope`], or start a
+/// fresh root span on `fallback_tracer` when no task-local scope is active
+/// (for example when `Gateway` methods are called directly in-process).
+pub fn start_span_or_child(
+    fallback_tracer: &GatewayTracer,
+    name: impl Into<Cow<'static, str>>,
+    kind: SpanKind,
+    attrs: Vec<KeyValue>,
+) -> (ActiveSpan, TaskTraceScope) {
+    if let Some(scope) = current_trace_scope() {
+        return start_child_span_in_scope(&scope, name, kind, attrs);
+    }
+
+    if let Some(ref boxed_tracer) = fallback_tracer.inner {
+        let builder = boxed_tracer
+            .span_builder(name)
+            .with_kind(kind)
+            .with_attributes(attrs);
+        let span = boxed_tracer.build_with_context(builder, &Context::new());
+        let sc = span.span_context().clone();
+        if sc.is_valid() {
+            let w3c = W3cTraceContext {
+                trace_id: sc.trace_id(),
+                span_id: sc.span_id(),
+                trace_flags: sc.trace_flags(),
+                tracestate: None,
+            };
+            let local_parent_ctx = Context::new().with_remote_span_context(sc);
+            return (
+                ActiveSpan {
+                    span: Some(span),
+                    w3c: w3c.clone(),
+                },
+                TaskTraceScope {
+                    tracer: fallback_tracer.clone(),
+                    parent_otel_ctx: local_parent_ctx,
+                    w3c,
+                },
+            );
+        }
+    }
+
+    let w3c = W3cTraceContext::new_root(false);
+    let local_sc = SpanContext::new(
+        w3c.trace_id,
+        w3c.span_id,
+        w3c.trace_flags,
+        false,
+        TraceState::NONE,
+    );
+    let local_parent_ctx = Context::new().with_remote_span_context(local_sc);
+    (
+        ActiveSpan {
+            span: None,
+            w3c: w3c.clone(),
+        },
+        TaskTraceScope {
+            tracer: fallback_tracer.clone(),
+            parent_otel_ctx: local_parent_ctx,
+            w3c,
+        },
+    )
 }
 
 /// Start a child span explicitly parented under `scope`.

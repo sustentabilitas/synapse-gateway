@@ -222,6 +222,26 @@ impl ReloadCoordinator {
         overlay: Option<Arc<dyn OverlaySource>>,
         uhp_runner: Option<Arc<dyn crate::harness_planner::UhpRunner>>,
     ) -> anyhow::Result<Arc<Self>> {
+        Self::bootstrap_with_tracer(
+            config,
+            ledger,
+            metrics,
+            crate::trace_ctx::GatewayTracer::noop(),
+            overlay,
+            uhp_runner,
+        )
+        .await
+    }
+
+    /// Like [`Self::bootstrap_with_uhp_runner`], attaching an OpenTelemetry [`crate::trace_ctx::GatewayTracer`].
+    pub async fn bootstrap_with_tracer(
+        config: Config,
+        ledger: LedgerHandle,
+        metrics: Arc<GatewayMetrics>,
+        tracer: crate::trace_ctx::GatewayTracer,
+        overlay: Option<Arc<dyn OverlaySource>>,
+        uhp_runner: Option<Arc<dyn crate::harness_planner::UhpRunner>>,
+    ) -> anyhow::Result<Arc<Self>> {
         let seed_http_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(A2A_SEED_HTTP_TIMEOUT)
@@ -285,7 +305,9 @@ impl ReloadCoordinator {
                     .access_policy(parsed.access_policy)
                     .extensions(parsed.extensions)
                     .quota_policy(Arc::new(parsed.quota_policy))
-                    .metrics(build_metrics);
+                    .metrics(build_metrics)
+                    .tracer(tracer)
+                    .access_log(build_config.access_log);
 
                 if needs_model_armor_auth && !has_vertex_native {
                     builder = builder.model_armor_auth(

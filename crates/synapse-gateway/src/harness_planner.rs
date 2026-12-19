@@ -503,18 +503,32 @@ impl Gateway {
             ask_horizon,
         );
 
+        let mut jev_span = None;
         let result = match &self.jev_native {
             None => Err(DecisionOutcome::Unavailable),
             Some(provider) => {
+                let (span, jev_scope) = crate::trace_ctx::start_span_or_child(
+                    &self.tracer,
+                    "synapse.router.jev",
+                    opentelemetry::trace::SpanKind::Client,
+                    vec![opentelemetry::KeyValue::new(
+                        "synapse.route",
+                        route_alias.to_string(),
+                    )],
+                );
+                jev_span = Some(span);
                 let started = Instant::now();
                 let body = json!({
                     "model": route.router.model,
                     "state": state,
                     "questions": questions,
                 });
-                tokio::time::timeout(
-                    Duration::from_millis(route.router.timeout_ms),
-                    call_harness_jev(provider, body, route_alias),
+                crate::trace_ctx::with_trace_scope(
+                    jev_scope,
+                    tokio::time::timeout(
+                        Duration::from_millis(route.router.timeout_ms),
+                        call_harness_jev(provider, body, route_alias),
+                    ),
                 )
                 .await
                 .unwrap_or(Err(DecisionOutcome::Timeout))
@@ -531,6 +545,15 @@ impl Gateway {
             route,
             ask_profile,
         );
+        if let Some(mut span) = jev_span {
+            let outcome_lbl = selection.outcome.metric_label();
+            span.set_attribute(opentelemetry::KeyValue::new("synapse.outcome", outcome_lbl));
+            if result.is_ok() {
+                span.finish_ok();
+            } else {
+                span.finish_err(outcome_lbl);
+            }
+        }
         let mut router_tokens = 0u64;
         let mut router_cost_usd = 0.0;
         if let Ok(d) = &result {
@@ -700,6 +723,18 @@ impl Gateway {
             GatewayError::HarnessUnavailable("no UHP runner configured on gateway".into())
         })?;
 
+        let (mut resp_span, resp_scope) = crate::trace_ctx::start_span_or_child(
+            &self.tracer,
+            "gen_ai.responses",
+            opentelemetry::trace::SpanKind::Client,
+            vec![
+                opentelemetry::KeyValue::new("gen_ai.operation.name", "responses"),
+                opentelemetry::KeyValue::new("synapse.route", route_alias.clone()),
+                opentelemetry::KeyValue::new("synapse.harness", harness_id.clone()),
+                opentelemetry::KeyValue::new("synapse.tenant", self.tenant_of(ctx).to_string()),
+            ],
+        );
+
         let started = Instant::now();
         let mut failures = Vec::new();
         for planned in &plan.legs {
@@ -721,8 +756,32 @@ impl Gateway {
                 timeout_seconds: planned.timeout_seconds,
                 request: req.clone(),
             };
-            match runner.execute_turn(&dispatch).await {
+            match crate::trace_ctx::with_trace_scope(
+                resp_scope.clone(),
+                runner.execute_turn(&dispatch),
+            )
+            .await
+            {
                 Ok(output) => {
+                    resp_span.set_attributes([
+                        opentelemetry::KeyValue::new(
+                            "gen_ai.system",
+                            crate::observability::system_for(&planned.leg.provider),
+                        ),
+                        opentelemetry::KeyValue::new(
+                            "gen_ai.response.model",
+                            planned.leg.model.clone(),
+                        ),
+                        opentelemetry::KeyValue::new(
+                            "gen_ai.usage.input_tokens",
+                            i64::try_from(output.input_tokens).unwrap_or(i64::MAX),
+                        ),
+                        opentelemetry::KeyValue::new(
+                            "gen_ai.usage.output_tokens",
+                            i64::try_from(output.output_tokens).unwrap_or(i64::MAX),
+                        ),
+                    ]);
+                    resp_span.finish_ok();
                     let elapsed_secs = started.elapsed().as_secs_f64();
                     let report = plan.report_for(Some((
                         &planned.base,
@@ -854,10 +913,12 @@ impl Gateway {
             "failed",
             started.elapsed().as_secs_f64(),
         );
-        Err(GatewayError::AllLegsFailed {
+        let err = GatewayError::AllLegsFailed {
             route: route_alias,
             failures,
-        })
+        };
+        resp_span.finish_err(err.to_string());
+        Err(err)
     }
 
     pub fn get_uhp_response(&self, response_id: &str) -> Option<Value> {

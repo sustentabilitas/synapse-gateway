@@ -28,6 +28,7 @@ pub fn system_for(provider: &str) -> &'static str {
         "vertex" => "vertexai",
         "openai" => "openai",
         "qwen" => "dashscope",
+        "typesafe" => "typesafe",
         _ => "oai_compat",
     }
 }
@@ -61,6 +62,39 @@ impl GenAiSpan {
     pub fn emit_metrics(&self, metrics: &GatewayMetrics, latency_secs: f64) {
         metrics.request(self, latency_secs);
     }
+
+    /// OpenLLMetry + Synapse span attributes for `gen_ai.chat` completion/drop.
+    pub fn otel_attributes(&self) -> Vec<opentelemetry::KeyValue> {
+        use opentelemetry::KeyValue;
+        let lane_str = match self.lane {
+            Lane::Standard => "standard",
+            Lane::NativeVertex => "native",
+            Lane::Jev => "jev",
+        };
+        let mut attrs = vec![
+            KeyValue::new("gen_ai.operation.name", "chat"),
+            KeyValue::new("gen_ai.system", self.system),
+            KeyValue::new("gen_ai.request.model", self.request_model.clone()),
+            KeyValue::new("gen_ai.response.model", self.response_model.clone()),
+            KeyValue::new(
+                "gen_ai.usage.input_tokens",
+                i64::try_from(self.input_tokens).unwrap_or(i64::MAX),
+            ),
+            KeyValue::new(
+                "gen_ai.usage.output_tokens",
+                i64::try_from(self.output_tokens).unwrap_or(i64::MAX),
+            ),
+            KeyValue::new("synapse.route", self.route.clone()),
+            KeyValue::new("synapse.lane", lane_str),
+            KeyValue::new("synapse.tenant", self.tenant.clone()),
+            KeyValue::new("synapse.legs_attempted", i64::from(self.legs_attempted)),
+            KeyValue::new("synapse.stream", self.stream),
+        ];
+        if let Some(ref ws) = self.workspace {
+            attrs.push(KeyValue::new("synapse.workspace", ws.clone()));
+        }
+        attrs
+    }
 }
 
 #[cfg(test)]
@@ -72,6 +106,7 @@ mod tests {
         assert_eq!(system_for("vertex"), "vertexai");
         assert_eq!(system_for("qwen"), "dashscope");
         assert_eq!(system_for("openai"), "openai");
+        assert_eq!(system_for("typesafe"), "typesafe");
         assert_eq!(system_for("oai_compat"), "oai_compat");
     }
 

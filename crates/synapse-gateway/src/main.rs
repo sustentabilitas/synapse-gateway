@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tracing_subscriber::{fmt, EnvFilter};
 
 use synapse::auth::{build_tls_server_config, serve_tls_with_drain, GatewayAuth};
 use synapse::config::{AdminAddr, Config};
@@ -68,12 +67,10 @@ fn spawn_shutdown_signal_watcher(
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
 
     let env: HashMap<String, String> = std::env::vars().collect();
     let config = Config::from_env_map(&env)?;
+    synapse::telemetry::init_logging(config.log_format);
 
     // Prometheus is served on the metrics port; OTLP/HTTP is pushed as well
     // when OTEL_EXPORTER_OTLP_ENDPOINT is set.
@@ -82,12 +79,16 @@ async fn main() -> Result<()> {
         .parse()
         .with_context(|| format!("parsing SYNAPSE_METRICS_ADDR '{}'", config.metrics_addr))?;
     let non_empty = |key: &str| env.get(key).map(|s| s.trim()).filter(|s| !s.is_empty());
+    let service_name = non_empty("OTEL_SERVICE_NAME").unwrap_or("synapse-gateway");
     let otlp_endpoint = non_empty("OTEL_EXPORTER_OTLP_ENDPOINT");
-    let (metrics, exporter) = synapse::telemetry::install(
-        otlp_endpoint,
-        non_empty("OTEL_SERVICE_NAME").unwrap_or("synapse-gateway"),
+    let (metrics, exporter) = synapse::telemetry::install(otlp_endpoint, service_name)
+        .context("installing metrics exporters")?;
+    let tracer_handle = synapse::telemetry::install_tracer(
+        config.otlp_traces_endpoint.as_deref(),
+        service_name,
+        config.otel_traces_sampler,
     )
-    .context("installing metrics exporters")?;
+    .context("installing OTel tracer")?;
     let metrics_listener = tokio::net::TcpListener::bind(metrics_sockaddr)
         .await
         .with_context(|| format!("binding SYNAPSE_METRICS_ADDR '{}'", config.metrics_addr))?;
@@ -117,10 +118,16 @@ async fn main() -> Result<()> {
         .as_ref()
         .map(|ctrl| ctrl.store() as Arc<dyn OverlaySource>);
 
-    let coordinator =
-        ReloadCoordinator::bootstrap(config.clone(), ledger.clone(), metrics.clone(), overlay)
-            .await
-            .context("bootstrapping gateway configuration")?;
+    let coordinator = ReloadCoordinator::bootstrap_with_tracer(
+        config.clone(),
+        ledger.clone(),
+        metrics.clone(),
+        tracer_handle.tracer(),
+        overlay,
+        None,
+    )
+    .await
+    .context("bootstrapping gateway configuration")?;
 
     tracing::info!(
         guardrails = ?config.guardrails_mode,
@@ -305,7 +312,8 @@ async fn main() -> Result<()> {
         .saturating_sub(drain_started.elapsed())
         .max(Duration::from_secs(1));
     let flushed = ledger.shutdown(ledger_budget).await;
-    tracing::info!(flushed, "synapse-gateway shutdown complete");
+    let traces_flushed = tracer_handle.shutdown_async().await;
+    tracing::info!(flushed, traces_flushed, "synapse-gateway shutdown complete");
 
     if let Some(res) = final_main_result {
         res?;

@@ -217,6 +217,8 @@ pub struct Gateway {
     pub(crate) uhp_runner: Option<Arc<dyn crate::harness_planner::UhpRunner>>,
     pub(crate) quota_tracker: Arc<crate::quotas::QuotaTracker>,
     pub(crate) metrics: Arc<GatewayMetrics>,
+    pub(crate) tracer: crate::trace_ctx::GatewayTracer,
+    pub(crate) access_log: bool,
 }
 
 /// Per-call identity for an in-process request (replaces HTTP headers).
@@ -363,6 +365,8 @@ pub struct GatewayBuilder {
     quota_policy: Option<Arc<crate::quotas::QuotaPolicy>>,
     quota_tracker: Option<Arc<crate::quotas::QuotaTracker>>,
     metrics: Option<Arc<GatewayMetrics>>,
+    tracer: Option<crate::trace_ctx::GatewayTracer>,
+    access_log: Option<bool>,
 }
 
 impl Gateway {
@@ -432,6 +436,14 @@ impl Gateway {
         &self.metrics
     }
 
+    pub fn tracer(&self) -> &crate::trace_ctx::GatewayTracer {
+        &self.tracer
+    }
+
+    pub fn access_log(&self) -> bool {
+        self.access_log
+    }
+
     #[allow(dead_code)]
     pub(crate) fn model_armor_auth(&self) -> Option<&ModelArmorAuthTuple> {
         self.model_armor_auth.as_ref()
@@ -477,7 +489,11 @@ impl Gateway {
         mut quota_lease: Option<&mut crate::quotas::QuotaLease>,
     ) -> Result<crate::guard::GuardDecision, GatewayError> {
         let policy = policy.unwrap_or("default");
-        let screened = snap.guard.screen(policy, lane, segments).await;
+        let screened = crate::trace_ctx::with_tracer_fallback(
+            &self.tracer,
+            snap.guard.screen(policy, lane, segments),
+        )
+        .await;
         let blocked = matches!(screened.outcome, Err(GatewayError::ContentBlocked { .. }));
         if let (Some(s), Some(classifier_route)) =
             (&screened.classifier, snap.guard.classifier_route(policy))
@@ -979,65 +995,90 @@ impl Gateway {
         ) {
             return Err(GatewayError::BadRequest(message));
         }
-        let (committed, lane_str, legs_attempted) = match classify(&req) {
-            Lane::Standard => (
-                execute_streaming_with_timeouts(
-                    &snap.catalog,
-                    &req.model,
-                    &legs,
-                    &req,
-                    self.timeouts,
-                )
-                .await?,
-                "standard",
-                legs.len() as u32,
-            ),
-            Lane::NativeVertex => (
-                self.native_committed(&req, &legs).await?,
-                "native",
-                vertex_leg_count.max(1),
-            ),
-            Lane::Jev => match self.jev_attempt(&req, &legs).await? {
-                JevAttempt::Decided { completion, .. } => (
-                    Self::jev_committed(completion),
-                    "jev",
-                    legs.iter()
-                        .filter(|l| l.provider == "typesafe")
-                        .count()
-                        .max(1) as u32,
-                ),
-                JevAttempt::Exhausted(failures) => {
-                    let rest: Vec<ChainLeg> = non_typesafe_legs(&legs);
-                    if rest.is_empty() {
-                        return Err(GatewayError::AllLegsFailed {
-                            route: req.model.clone(),
-                            failures,
-                        });
-                    }
-                    if vertex_triggers(&req) {
-                        let vertex_n =
-                            rest.iter().filter(|l| l.provider == "vertex").count() as u32;
-                        (
-                            self.native_committed(&req, &rest).await?,
-                            "native",
-                            vertex_n.max(1),
+        let (mut chat_span, chat_scope) = crate::trace_ctx::start_span_or_child(
+            &self.tracer,
+            "gen_ai.chat",
+            opentelemetry::trace::SpanKind::Client,
+            vec![
+                opentelemetry::KeyValue::new("gen_ai.operation.name", "chat"),
+                opentelemetry::KeyValue::new("gen_ai.request.model", req.model.clone()),
+                opentelemetry::KeyValue::new("synapse.route", req.model.clone()),
+                opentelemetry::KeyValue::new("synapse.tenant", self.tenant_of(ctx).to_string()),
+                opentelemetry::KeyValue::new("synapse.stream", true),
+            ],
+        );
+
+        let stream_setup: Result<(CommittedStream, &'static str, u32), GatewayError> =
+            crate::trace_ctx::with_trace_scope(chat_scope.clone(), async {
+                match classify(&req) {
+                    Lane::Standard => Ok((
+                        execute_streaming_with_timeouts(
+                            &snap.catalog,
+                            &req.model,
+                            &legs,
+                            &req,
+                            self.timeouts,
                         )
-                    } else {
-                        (
-                            execute_streaming_with_timeouts(
-                                &snap.catalog,
-                                &req.model,
-                                &rest,
-                                &req,
-                                self.timeouts,
-                            )
-                            .await?,
-                            "standard",
-                            rest.len() as u32,
-                        )
-                    }
+                        .await?,
+                        "standard",
+                        legs.len() as u32,
+                    )),
+                    Lane::NativeVertex => Ok((
+                        self.native_committed(&req, &legs).await?,
+                        "native",
+                        vertex_leg_count.max(1),
+                    )),
+                    Lane::Jev => match self.jev_attempt(&req, &legs).await? {
+                        JevAttempt::Decided { completion, .. } => Ok((
+                            Self::jev_committed(completion),
+                            "jev",
+                            legs.iter()
+                                .filter(|l| l.provider == "typesafe")
+                                .count()
+                                .max(1) as u32,
+                        )),
+                        JevAttempt::Exhausted(failures) => {
+                            let rest: Vec<ChainLeg> = non_typesafe_legs(&legs);
+                            if rest.is_empty() {
+                                return Err(GatewayError::AllLegsFailed {
+                                    route: req.model.clone(),
+                                    failures,
+                                });
+                            }
+                            if vertex_triggers(&req) {
+                                let vertex_n =
+                                    rest.iter().filter(|l| l.provider == "vertex").count() as u32;
+                                Ok((
+                                    self.native_committed(&req, &rest).await?,
+                                    "native",
+                                    vertex_n.max(1),
+                                ))
+                            } else {
+                                Ok((
+                                    execute_streaming_with_timeouts(
+                                        &snap.catalog,
+                                        &req.model,
+                                        &rest,
+                                        &req,
+                                        self.timeouts,
+                                    )
+                                    .await?,
+                                    "standard",
+                                    rest.len() as u32,
+                                ))
+                            }
+                        }
+                    },
                 }
-            },
+            })
+            .await;
+
+        let (committed, lane_str, legs_attempted) = match stream_setup {
+            Ok(triple) => triple,
+            Err(err) => {
+                chat_span.finish_err(err.to_string());
+                return Err(err);
+            }
         };
         let model = committed.model.clone();
         let routing = plan.report_for(Some((
@@ -1058,7 +1099,8 @@ impl Gateway {
             legs_attempted,
             started,
         )
-        .with_quota_lease(quota_lease);
+        .with_quota_lease(quota_lease)
+        .with_span(chat_span);
         let policy = snap
             .routes
             .policy_of(&req.model)
@@ -1074,6 +1116,7 @@ impl Gateway {
                 snap.guard.clone(),
                 snap.guard.model_armor_stream_chunk_chars(&policy),
             )
+            .with_trace_scope(chat_scope)
         });
         Ok(GuardedStream::new(
             committed.stream,
@@ -1148,72 +1191,127 @@ impl Gateway {
         ) {
             return Err(GatewayError::BadRequest(message));
         }
+        let route_name = req.model.clone();
+        let (mut chat_span, chat_scope) = crate::trace_ctx::start_span_or_child(
+            &self.tracer,
+            "gen_ai.chat",
+            opentelemetry::trace::SpanKind::Client,
+            vec![
+                opentelemetry::KeyValue::new("gen_ai.operation.name", "chat"),
+                opentelemetry::KeyValue::new("gen_ai.request.model", route_name.clone()),
+                opentelemetry::KeyValue::new("synapse.route", route_name.clone()),
+                opentelemetry::KeyValue::new("synapse.tenant", self.tenant_of(ctx).to_string()),
+                opentelemetry::KeyValue::new("synapse.stream", false),
+            ],
+        );
+
         if req.jev.as_ref().and_then(|j| j.extract.as_ref()).is_some() {
-            let (outcome, total_cost_usd) = self
-                .chat_hybrid(snap, req, ctx, &legs, started, &request_id)
-                .await?;
+            let hybrid_res = crate::trace_ctx::with_trace_scope(
+                chat_scope,
+                self.chat_hybrid(snap, req, ctx, &legs, started, &request_id),
+            )
+            .await;
+            let (outcome, total_cost_usd) = match hybrid_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    chat_span.finish_err(err.to_string());
+                    return Err(err);
+                }
+            };
             let total_tokens = outcome.input_tokens.saturating_add(outcome.output_tokens);
             quota_lease.record_usage(total_tokens, total_cost_usd);
+            chat_span.set_attributes([
+                opentelemetry::KeyValue::new("gen_ai.system", "typesafe"),
+                opentelemetry::KeyValue::new("gen_ai.response.model", outcome.model.clone()),
+                opentelemetry::KeyValue::new(
+                    "gen_ai.usage.input_tokens",
+                    i64::try_from(outcome.input_tokens).unwrap_or(i64::MAX),
+                ),
+                opentelemetry::KeyValue::new(
+                    "gen_ai.usage.output_tokens",
+                    i64::try_from(outcome.output_tokens).unwrap_or(i64::MAX),
+                ),
+                opentelemetry::KeyValue::new("synapse.lane", "jev"),
+                opentelemetry::KeyValue::new(
+                    "synapse.legs_attempted",
+                    i64::try_from(legs.len()).unwrap_or(1),
+                ),
+            ]);
+            chat_span.finish_ok();
             return Ok((ChatOutcome::Hybrid(outcome), plan.report_for(None)));
         }
-        let (mut completion, lane_str, legs_n) = match classify(&req) {
-            Lane::Standard => execute_buffered_with_timeouts(
-                &snap.catalog,
-                &req.model,
-                &legs,
-                &req,
-                self.timeouts,
-            )
-            .await
-            .map(|c| (c, "standard", legs.len() as u32))?,
-            Lane::NativeVertex => {
-                let vertex_n = legs.iter().filter(|l| l.provider == "vertex").count() as u32;
-                let committed = self.native_committed(&req, &legs).await?;
-                (
-                    collect_committed(committed).await?,
-                    "native",
-                    vertex_n.max(1),
-                )
-            }
-            Lane::Jev => match self.jev_attempt(&req, &legs).await? {
-                JevAttempt::Decided { completion, .. } => (
-                    completion,
-                    "jev",
-                    legs.iter()
-                        .filter(|l| l.provider == "typesafe")
-                        .count()
-                        .max(1) as u32,
-                ),
-                JevAttempt::Exhausted(failures) => {
-                    let rest: Vec<ChainLeg> = non_typesafe_legs(&legs);
-                    if rest.is_empty() {
-                        return Err(GatewayError::AllLegsFailed {
-                            route: req.model.clone(),
-                            failures,
-                        });
-                    }
-                    if vertex_triggers(&req) {
-                        let committed = self.native_committed(&req, &rest).await?;
+
+        let exec_res: Result<(Completion, &'static str, u32), GatewayError> =
+            crate::trace_ctx::with_trace_scope(chat_scope.clone(), async {
+                match classify(&req) {
+                    Lane::Standard => execute_buffered_with_timeouts(
+                        &snap.catalog,
+                        &req.model,
+                        &legs,
+                        &req,
+                        self.timeouts,
+                    )
+                    .await
+                    .map(|c| (c, "standard", legs.len() as u32)),
+                    Lane::NativeVertex => {
                         let vertex_n =
-                            rest.iter().filter(|l| l.provider == "vertex").count() as u32;
-                        (
+                            legs.iter().filter(|l| l.provider == "vertex").count() as u32;
+                        let committed = self.native_committed(&req, &legs).await?;
+                        Ok((
                             collect_committed(committed).await?,
                             "native",
                             vertex_n.max(1),
-                        )
-                    } else {
-                        execute_buffered_with_timeouts(
-                            &snap.catalog,
-                            &req.model,
-                            &rest,
-                            &req,
-                            self.timeouts,
-                        )
-                        .await
-                        .map(|c| (c, "standard", rest.len() as u32))?
+                        ))
                     }
+                    Lane::Jev => match self.jev_attempt(&req, &legs).await? {
+                        JevAttempt::Decided { completion, .. } => Ok((
+                            completion,
+                            "jev",
+                            legs.iter()
+                                .filter(|l| l.provider == "typesafe")
+                                .count()
+                                .max(1) as u32,
+                        )),
+                        JevAttempt::Exhausted(failures) => {
+                            let rest: Vec<ChainLeg> = non_typesafe_legs(&legs);
+                            if rest.is_empty() {
+                                return Err(GatewayError::AllLegsFailed {
+                                    route: req.model.clone(),
+                                    failures,
+                                });
+                            }
+                            if vertex_triggers(&req) {
+                                let committed = self.native_committed(&req, &rest).await?;
+                                let vertex_n =
+                                    rest.iter().filter(|l| l.provider == "vertex").count() as u32;
+                                Ok((
+                                    collect_committed(committed).await?,
+                                    "native",
+                                    vertex_n.max(1),
+                                ))
+                            } else {
+                                execute_buffered_with_timeouts(
+                                    &snap.catalog,
+                                    &req.model,
+                                    &rest,
+                                    &req,
+                                    self.timeouts,
+                                )
+                                .await
+                                .map(|c| (c, "standard", rest.len() as u32))
+                            }
+                        }
+                    },
                 }
-            },
+            })
+            .await;
+
+        let (mut completion, lane_str, legs_n) = match exec_res {
+            Ok(triple) => triple,
+            Err(err) => {
+                chat_span.finish_err(err.to_string());
+                return Err(err);
+            }
         };
         let completion_cost = snap.pricing.cost_usd(
             &completion.provider,
@@ -1235,52 +1333,62 @@ impl Gateway {
         let mut guard_signal = plan.guard;
         let mut status = "ok";
         if lane_str != "jev" && snap.guard.has_output(&policy) {
-            let scan_started = Instant::now();
-            let scan = match snap
-                .guard
-                .screen_output_async(
-                    &policy,
-                    crate::guard::GuardLane::Chat,
-                    &mut completion.content,
-                )
-                .await
-            {
-                Ok(scan) => scan,
-                Err(err @ GatewayError::GuardUnavailable { .. }) => {
+            let out_res: Result<(), GatewayError> =
+                crate::trace_ctx::with_trace_scope(chat_scope, async {
+                    let scan_started = Instant::now();
+                    let scan = match snap
+                        .guard
+                        .screen_output_async(
+                            &policy,
+                            crate::guard::GuardLane::Chat,
+                            &mut completion.content,
+                        )
+                        .await
+                    {
+                        Ok(scan) => scan,
+                        Err(err @ GatewayError::GuardUnavailable { .. }) => {
+                            snap.guard.record_output_scan_with_scanners(
+                                &policy,
+                                "model_armor_error",
+                                scan_started.elapsed().as_secs_f64(),
+                                &[],
+                            );
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    };
                     snap.guard.record_output_scan_with_scanners(
                         &policy,
-                        "model_armor_error",
+                        scan.outcome,
                         scan_started.elapsed().as_secs_f64(),
-                        &[],
+                        &scan.matched,
                     );
-                    return Err(err);
-                }
-                Err(err) => return Err(err),
-            };
-            snap.guard.record_output_scan_with_scanners(
-                &policy,
-                scan.outcome,
-                scan_started.elapsed().as_secs_f64(),
-                &scan.matched,
-            );
-            if !scan.blockers.is_empty() {
-                completion.content.clear();
-                completion.tool_calls.clear();
-                // A blocked answer takes its reasoning with it: the trace that
-                // produced the blocked text must not ship in its place.
-                completion.reasoning = None;
-                completion.finish_reason = FinishReason::ContentFilter;
-                guard_signal = Some("blocked");
-                status = "blocked";
-            } else if scan.masked || scan.outcome == "masked" {
-                guard_signal = Some("masked");
+                    if !scan.blockers.is_empty() {
+                        completion.content.clear();
+                        completion.tool_calls.clear();
+                        // A blocked answer takes its reasoning with it: the trace that
+                        // produced the blocked text must not ship in its place.
+                        completion.reasoning = None;
+                        completion.finish_reason = FinishReason::ContentFilter;
+                        guard_signal = Some("blocked");
+                        status = "blocked";
+                    } else if scan.masked || scan.outcome == "masked" {
+                        guard_signal = Some("masked");
+                    }
+                    // Reasoning rides the same policy on its own scan. A blocking
+                    // match drops only the reasoning: `content`, `status` and
+                    // `guard_signal` stay exactly as the answer's own scan left them,
+                    // so a blocked reasoning can never fail the request.
+                    completion.reasoning =
+                        screen_reasoning_async(&snap.guard, &policy, completion.reasoning.take())
+                            .await?;
+                    Ok(())
+                })
+                .await;
+            if let Err(err) = out_res {
+                chat_span.finish_err(err.to_string());
+                return Err(err);
             }
-            // Reasoning rides the same policy on its own scan. A blocking
-            // match drops only the reasoning: `content`, `status` and
-            // `guard_signal` stay exactly as the answer's own scan left them,
-            // so a blocked reasoning can never fail the request.
-            completion.reasoning =
-                screen_reasoning_async(&snap.guard, &policy, completion.reasoning.take()).await?;
         }
         quota_lease.record_usage(0, 0.0);
         self.record(
@@ -1294,6 +1402,22 @@ impl Gateway {
             started,
             status,
         );
+        let span_lane = match lane_str {
+            "native" => Lane::NativeVertex,
+            "jev" => Lane::Jev,
+            _ => Lane::Standard,
+        };
+        let gen_ai = GenAiSpan::from_completion(
+            &completion,
+            span_lane,
+            &req.model,
+            self.tenant_of(ctx),
+            ctx.workspace.as_deref(),
+            legs_n,
+            false,
+        );
+        chat_span.set_attributes(gen_ai.otel_attributes());
+        chat_span.finish_ok();
         let mut routing = plan.report_for(Some((
             completion.provider.as_str(),
             completion.model.as_str(),
@@ -1396,6 +1520,18 @@ impl Gateway {
             .ok_or_else(|| GatewayError::UnknownModel(alias.clone()))?
             .to_vec();
 
+        let (mut embed_span, embed_scope) = crate::trace_ctx::start_span_or_child(
+            &self.tracer,
+            "gen_ai.embeddings",
+            opentelemetry::trace::SpanKind::Client,
+            vec![
+                opentelemetry::KeyValue::new("gen_ai.operation.name", "embeddings"),
+                opentelemetry::KeyValue::new("gen_ai.request.model", alias.clone()),
+                opentelemetry::KeyValue::new("synapse.route", alias.clone()),
+                opentelemetry::KeyValue::new("synapse.tenant", self.tenant_of(&ctx).to_string()),
+            ],
+        );
+
         let mut last_err: Option<GatewayError> = None;
         for (i, leg) in legs.iter().enumerate() {
             let Some(embedder) = snap.embedders.get(&leg.provider) else {
@@ -1406,11 +1542,29 @@ impl Gateway {
                 _ => crate::embeddings::openai::OPENAI_EMBED_BATCH,
             };
             let started = std::time::Instant::now();
-            match self
-                .embed_all_batches(embedder.as_ref(), &leg.model, &inputs, dims, limit)
-                .await
+            match crate::trace_ctx::with_trace_scope(
+                embed_scope.clone(),
+                self.embed_all_batches(embedder.as_ref(), &leg.model, &inputs, dims, limit),
+            )
+            .await
             {
                 Ok(out) => {
+                    embed_span.set_attributes([
+                        opentelemetry::KeyValue::new(
+                            "gen_ai.system",
+                            crate::observability::system_for(&leg.provider),
+                        ),
+                        opentelemetry::KeyValue::new("gen_ai.response.model", leg.model.clone()),
+                        opentelemetry::KeyValue::new(
+                            "gen_ai.usage.input_tokens",
+                            i64::try_from(out.input_tokens).unwrap_or(i64::MAX),
+                        ),
+                        opentelemetry::KeyValue::new(
+                            "synapse.legs_attempted",
+                            i64::try_from(i + 1).unwrap_or(1),
+                        ),
+                    ]);
+                    embed_span.finish_ok();
                     self.metrics.embedding(
                         &alias,
                         &leg.model,
@@ -1440,10 +1594,12 @@ impl Gateway {
                 }
             }
         }
-        Err(last_err.unwrap_or(GatewayError::AllLegsFailed {
+        let err = last_err.unwrap_or(GatewayError::AllLegsFailed {
             route: alias,
             failures: Vec::new(),
-        }))
+        });
+        embed_span.finish_err(err.to_string());
+        Err(err)
     }
 
     /// Embed `inputs` in provider-sized batches, concatenating vectors (input order)
@@ -1749,6 +1905,20 @@ impl GatewayBuilder {
         self
     }
 
+    /// OpenTelemetry tracer handle for distributed spans and W3C propagation.
+    /// Defaults to [`crate::trace_ctx::GatewayTracer::noop`].
+    pub fn tracer(mut self, tracer: crate::trace_ctx::GatewayTracer) -> Self {
+        self.tracer = Some(tracer);
+        self
+    }
+
+    /// Whether the HTTP layer emits metadata-only `synapse::access` logs.
+    /// Defaults to `false`.
+    pub fn access_log(mut self, access_log: bool) -> Self {
+        self.access_log = Some(access_log);
+        self
+    }
+
     pub fn build(self) -> anyhow::Result<Gateway> {
         let metrics = self.metrics.unwrap_or_else(GatewayMetrics::noop);
         let routes = self
@@ -1825,6 +1995,10 @@ impl GatewayBuilder {
                 .quota_tracker
                 .unwrap_or_else(|| Arc::new(crate::quotas::QuotaTracker::new())),
             metrics,
+            tracer: self
+                .tracer
+                .unwrap_or_else(crate::trace_ctx::GatewayTracer::noop),
+            access_log: self.access_log.unwrap_or(false),
         })
     }
 }
@@ -1851,6 +2025,7 @@ pub(crate) struct StreamSideEffects {
     saw_done: bool,
     status: &'static str,
     quota_lease: Option<crate::quotas::QuotaLease>,
+    span: Option<crate::trace_ctx::ActiveSpan>,
     fired: bool,
 }
 
@@ -1888,12 +2063,18 @@ impl StreamSideEffects {
             saw_done: false,
             status: "ok",
             quota_lease: None,
+            span: None,
             fired: false,
         }
     }
 
     pub(crate) fn with_quota_lease(mut self, lease: crate::quotas::QuotaLease) -> Self {
         self.quota_lease = Some(lease);
+        self
+    }
+
+    pub(crate) fn with_span(mut self, span: crate::trace_ctx::ActiveSpan) -> Self {
+        self.span = Some(span);
         self
     }
 
@@ -1925,10 +2106,9 @@ impl StreamSideEffects {
     pub(crate) fn usage(&self) -> (u64, u64) {
         (self.input_tokens, self.output_tokens)
     }
-}
 
-impl Drop for StreamSideEffects {
-    fn drop(&mut self) {
+    /// Idempotently finalize cost, ledger, metrics, and the `gen_ai.chat` span.
+    pub(crate) fn fire(&mut self) {
         if self.fired {
             return;
         }
@@ -1973,8 +2153,7 @@ impl Drop for StreamSideEffects {
             outcome: None,
         });
 
-        // Metrics via GenAiSpan for parity with the buffered path: build a minimal
-        // Completion from the running fields and emit with `stream: true`.
+        // Metrics + OTel span attributes via GenAiSpan for parity with the buffered path.
         let completion = Completion {
             provider: self.provider.clone(),
             model: self.model.clone(),
@@ -1985,12 +2164,12 @@ impl Drop for StreamSideEffects {
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
         };
-        let lane = if self.lane == "native" {
-            Lane::NativeVertex
-        } else {
-            Lane::Standard
+        let lane = match self.lane {
+            "native" => Lane::NativeVertex,
+            "jev" => Lane::Jev,
+            _ => Lane::Standard,
         };
-        GenAiSpan::from_completion(
+        let gen_ai = GenAiSpan::from_completion(
             &completion,
             lane,
             &self.route,
@@ -1998,8 +2177,22 @@ impl Drop for StreamSideEffects {
             self.attribution.workspace.as_deref(),
             self.legs_attempted,
             true,
-        )
-        .emit_metrics(&self.metrics, self.started.elapsed().as_secs_f64());
+        );
+        if let Some(mut span) = self.span.take() {
+            span.set_attributes(gen_ai.otel_attributes());
+            if self.status == "error" {
+                span.finish_err("stream error");
+            } else {
+                span.finish_ok();
+            }
+        }
+        gen_ai.emit_metrics(&self.metrics, self.started.elapsed().as_secs_f64());
+    }
+}
+
+impl Drop for StreamSideEffects {
+    fn drop(&mut self) {
+        self.fire();
     }
 }
 
@@ -2190,6 +2383,7 @@ pub(crate) struct StreamModelArmor {
     reasoning_buf: String,
     steps: VecDeque<ArmorStep>,
     in_flight: Option<ArmorWindowFuture>,
+    trace_scope: Option<crate::trace_ctx::TaskTraceScope>,
 }
 
 impl StreamModelArmor {
@@ -2201,7 +2395,13 @@ impl StreamModelArmor {
             reasoning_buf: String::new(),
             steps: VecDeque::new(),
             in_flight: None,
+            trace_scope: None,
         }
+    }
+
+    fn with_trace_scope(mut self, scope: crate::trace_ctx::TaskTraceScope) -> Self {
+        self.trace_scope = Some(scope);
+        self
     }
 
     fn flush_reasoning_buf(&mut self) {
@@ -2676,15 +2876,20 @@ impl GuardedStream {
                         ArmorStep::ScreenAnswer(mut window) => {
                             let engine = armor.engine.clone();
                             let policy = self.policy.clone();
+                            let trace_scope = armor.trace_scope.clone();
                             armor.in_flight = Some(Box::pin(async move {
                                 let started = Instant::now();
-                                let res = engine
-                                    .screen_window_model_armor(
-                                        &policy,
-                                        crate::guard::GuardLane::Chat,
-                                        &mut window,
-                                    )
-                                    .await;
+                                let fut = engine.screen_window_model_armor(
+                                    &policy,
+                                    crate::guard::GuardLane::Chat,
+                                    &mut window,
+                                );
+                                let res = match trace_scope {
+                                    Some(scope) => {
+                                        crate::trace_ctx::with_trace_scope(scope, fut).await
+                                    }
+                                    None => fut.await,
+                                };
                                 (false, started.elapsed().as_secs_f64(), window, res)
                             }));
                             continue;
@@ -2695,15 +2900,20 @@ impl GuardedStream {
                             }
                             let engine = armor.engine.clone();
                             let policy = self.policy.clone();
+                            let trace_scope = armor.trace_scope.clone();
                             armor.in_flight = Some(Box::pin(async move {
                                 let started = Instant::now();
-                                let res = engine
-                                    .screen_window_model_armor(
-                                        &policy,
-                                        crate::guard::GuardLane::Chat,
-                                        &mut window,
-                                    )
-                                    .await;
+                                let fut = engine.screen_window_model_armor(
+                                    &policy,
+                                    crate::guard::GuardLane::Chat,
+                                    &mut window,
+                                );
+                                let res = match trace_scope {
+                                    Some(scope) => {
+                                        crate::trace_ctx::with_trace_scope(scope, fut).await
+                                    }
+                                    None => fut.await,
+                                };
                                 (true, started.elapsed().as_secs_f64(), window, res)
                             }));
                             continue;
@@ -2712,6 +2922,7 @@ impl GuardedStream {
                 }
             }
             if self.ended {
+                self.guard.fire();
                 return Poll::Ready(None);
             }
             match self.inner.as_mut().poll_next(cx) {
@@ -2740,6 +2951,7 @@ impl Stream for GuardedStream {
                 return Poll::Ready(Some(item));
             }
             if this.ended {
+                this.guard.fire();
                 return Poll::Ready(None);
             }
             match this.inner.as_mut().poll_next(cx) {
@@ -4965,5 +5177,511 @@ mod tests {
             }
             other => panic!("expected jev router spend to trip daily_usd, got {other:?}"),
         }
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn gateway_emits_gen_ai_spans_and_propagates_w3c_headers_across_providers() {
+        use std::time::Duration;
+
+        use opentelemetry::trace::{SpanKind, Status};
+        use opentelemetry::{KeyValue, Value};
+        use reqwest::header::{HeaderMap, HeaderValue};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::embeddings::openai::OpenAiEmbedder;
+        use crate::embeddings::{EmbeddingInput, EmbeddingRequest};
+        use crate::guard::GuardrailsConfig;
+        use crate::harness_planner::{UhpCreateRequest, UhpRunner, UhpTurnDispatch, UhpTurnOutput};
+        use crate::providers::vertex_auth::VertexAuth;
+        use crate::routing::embeddings::EmbeddingRouteTable;
+        use crate::routing::harness_table::HarnessRouteTable;
+        use crate::telemetry::test_tracer;
+        use crate::trace_ctx::{
+            start_server_span, with_trace_scope, TRACEPARENT_HEADER, TRACESTATE_HEADER,
+        };
+
+        struct StubUhpRunner;
+        #[async_trait::async_trait]
+        impl UhpRunner for StubUhpRunner {
+            async fn execute_turn(
+                &self,
+                _dispatch: &UhpTurnDispatch,
+            ) -> Result<UhpTurnOutput, GatewayError> {
+                Ok(UhpTurnOutput {
+                    output_text: "done".into(),
+                    input_tokens: 17,
+                    output_tokens: 9,
+                    turns: 1,
+                })
+            }
+        }
+
+        let vertex_mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p/locations/global/publishers/google/models/gemini-2.5-flash:streamGenerateContent",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":7}}\n\n",
+                    ),
+            )
+            .mount(&vertex_mock)
+            .await;
+
+        let jev_mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "jev-latest",
+                "answers": {
+                    "inj": { "type": "noul", "noul": 0.1 },
+                    "difficulty": { "type": "score", "score": 0.2, "confidence": 0.9 },
+                    "needs_reasoning": { "type": "noul", "noul": 0.1 }
+                },
+                "usage": { "input_tokens": 5, "output_tokens": 2 }
+            })))
+            .mount(&jev_mock)
+            .await;
+
+        let embed_mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "index": 0, "embedding": [0.25, 0.75] }],
+                "usage": { "total_tokens": 13 }
+            })))
+            .mount(&embed_mock)
+            .await;
+
+        let routes_toml = r#"
+            [routes."cls"]
+            legs = [{ provider = "typesafe", model = "jev-latest" }]
+
+            [routes."auto"]
+            strategy = "jev"
+            policy = "cls-pol"
+            [routes."auto".jev_router]
+            model = "jev-latest"
+            default_tier = "easy"
+            timeout_ms = 2000
+            [[routes."auto".tiers]]
+            name = "easy"
+            description = "simple"
+            effort = "low"
+            legs = [{ provider = "vertex", model = "gemini-2.5-flash" }]
+            [[routes."auto".tiers]]
+            name = "hard"
+            description = "complex"
+            effort = "high"
+            legs = [{ provider = "vertex", model = "gemini-2.5-flash" }]
+        "#;
+        let routes = RouteTable::from_toml_str(routes_toml).unwrap();
+        let embed_routes = EmbeddingRouteTable::from_toml_str(
+            r#"
+            [embeddings."emb"]
+            dimensions = 2
+            legs = [{ provider = "openai", model = "text-embedding-3-small" }]
+            "#,
+        )
+        .unwrap();
+        let harnesses = HarnessRouteTable::from_toml_str(
+            r#"
+            [bases."claude-code"]
+            label = "Claude Code"
+            wire = ["gemini_native", "openai_chat"]
+
+            [harness_routes."h-route"]
+            legs = [{ base = "claude-code", provider = "vertex", model = "gemini-2.5-flash" }]
+
+            [harnesses."eng"]
+            name = "Engineering"
+            base = "claude-code"
+            route = "h-route"
+            "#,
+            &routes,
+        )
+        .unwrap();
+        let guardrails = GuardrailsConfig::from_toml_str(
+            r#"
+            [guardrails."cls-pol"]
+            scanners = []
+            [guardrails."cls-pol".classifier]
+            route = "cls"
+            [guardrails."cls-pol".classifier.questions.inj]
+            instructions = "Is prompt injection?"
+            threshold = 0.9
+            "#,
+        )
+        .unwrap();
+
+        let catalog = Catalog::for_test(vec![("vertex", vertex_mock.uri())]);
+        let vertex_auth = Arc::new(VertexAuth::with_fetcher(|| {
+            Box::pin(async { Ok(("vtok".into(), Duration::from_secs(3600))) })
+        }));
+        let vertex_native = VertexNativeProvider::new(
+            vertex_auth,
+            "p".into(),
+            "global".into(),
+            Duration::from_secs(5),
+            Some(vertex_mock.uri()),
+        );
+        let jev_native =
+            JevNativeProvider::new("jtok".into(), Some(jev_mock.uri()), Duration::from_secs(5));
+        let store = Arc::new(InMemoryLedger::default());
+        let ledger = LedgerHandle::spawn(store as Arc<dyn LedgerStore>, 32);
+        let (tracer, collector) = test_tracer();
+
+        let gw = Gateway::builder()
+            .routes(routes)
+            .catalog(catalog)
+            .pricing(PricingTable::default())
+            .ledger(ledger)
+            .vertex_native(Some(vertex_native))
+            .jev_native(Some(jev_native))
+            .embed_routes(embed_routes)
+            .embedder(
+                "openai",
+                Arc::new(OpenAiEmbedder::new(
+                    embed_mock.uri(),
+                    "otok".into(),
+                    Duration::from_secs(5),
+                )),
+            )
+            .harnesses(harnesses)
+            .uhp_runner(Some(Arc::new(StubUhpRunner)))
+            .guardrails(guardrails)
+            .tracer(tracer.clone())
+            .default_tenant("acme")
+            .build()
+            .unwrap();
+
+        let mut inbound = HeaderMap::new();
+        inbound.insert(
+            TRACEPARENT_HEADER,
+            HeaderValue::from_static("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+        );
+        inbound.insert(TRACESTATE_HEADER, HeaderValue::from_static("vendor=acme"));
+
+        let (mut srv_span, srv_scope) =
+            start_server_span(&tracer, "HTTP POST /v1/chat/completions", &inbound, vec![]);
+        let srv_sid = srv_span.trace_context().span_id;
+
+        let ctx = RequestCtx {
+            tenant: Some("acme".into()),
+            ..Default::default()
+        };
+        with_trace_scope(srv_scope, async {
+            let mut chat_req: ChatRequest = serde_json::from_value(serde_json::json!({
+                "model": "auto",
+                "messages": [{ "role": "user", "content": "hi" }]
+            }))
+            .unwrap();
+            chat_req.vertex = Some(VertexExt {
+                cached_content: Some("cachedContents/1".into()),
+                ..Default::default()
+            });
+            let _ = gw.chat(chat_req, &ctx).await.unwrap();
+
+            let _ = gw
+                .embed(
+                    EmbeddingRequest {
+                        model: "emb".into(),
+                        input: EmbeddingInput::One("embed me".into()),
+                        dimensions: None,
+                    },
+                    ctx.clone(),
+                )
+                .await
+                .unwrap();
+
+            let mut uhp_req = UhpCreateRequest {
+                input: serde_json::json!("fix bug"),
+                ..Default::default()
+            };
+            uhp_req
+                .metadata
+                .insert("harness_id".into(), serde_json::json!("eng"));
+            let _ = gw.uhp_response(uhp_req, &ctx).await.unwrap();
+        })
+        .await;
+        srv_span.finish_ok();
+
+        let spans = collector.exported_spans();
+        let cls_span = spans
+            .iter()
+            .find(|s| s.name == "synapse.guard.classifier")
+            .expect("missing synapse.guard.classifier span");
+        let jev_span = spans
+            .iter()
+            .find(|s| s.name == "synapse.router.jev")
+            .expect("missing synapse.router.jev span");
+        let chat_span = spans
+            .iter()
+            .find(|s| s.name == "gen_ai.chat")
+            .expect("missing gen_ai.chat span");
+        let emb_span = spans
+            .iter()
+            .find(|s| s.name == "gen_ai.embeddings")
+            .expect("missing gen_ai.embeddings span");
+        let resp_span = spans
+            .iter()
+            .find(|s| s.name == "gen_ai.responses")
+            .expect("missing gen_ai.responses span");
+
+        for s in [cls_span, jev_span, chat_span, emb_span, resp_span] {
+            assert_eq!(s.parent_span_id, srv_sid);
+            assert_eq!(s.span_kind, SpanKind::Client);
+            assert_eq!(s.status, Status::Ok);
+        }
+        assert!(chat_span
+            .attributes
+            .contains(&KeyValue::new("gen_ai.system", Value::from("vertexai"))));
+        assert!(chat_span
+            .attributes
+            .contains(&KeyValue::new("gen_ai.usage.input_tokens", Value::I64(11))));
+        assert!(chat_span
+            .attributes
+            .contains(&KeyValue::new("gen_ai.usage.output_tokens", Value::I64(7))));
+        assert!(emb_span
+            .attributes
+            .contains(&KeyValue::new("gen_ai.usage.input_tokens", Value::I64(13))));
+        assert!(resp_span
+            .attributes
+            .contains(&KeyValue::new("gen_ai.usage.input_tokens", Value::I64(17))));
+        assert!(resp_span
+            .attributes
+            .contains(&KeyValue::new("gen_ai.usage.output_tokens", Value::I64(9))));
+
+        let v_reqs = vertex_mock.received_requests().await.unwrap();
+        assert_eq!(
+            v_reqs[0].headers[TRACEPARENT_HEADER],
+            format!(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-{:016x}-01",
+                chat_span.span_context.span_id()
+            )
+        );
+        assert_eq!(v_reqs[0].headers[TRACESTATE_HEADER], "vendor=acme");
+
+        let j_reqs = jev_mock.received_requests().await.unwrap();
+        assert_eq!(j_reqs.len(), 2);
+        assert_eq!(
+            j_reqs[0].headers[TRACEPARENT_HEADER],
+            format!(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-{:016x}-01",
+                cls_span.span_context.span_id()
+            )
+        );
+        assert_eq!(
+            j_reqs[1].headers[TRACEPARENT_HEADER],
+            format!(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-{:016x}-01",
+                jev_span.span_context.span_id()
+            )
+        );
+
+        let e_reqs = embed_mock.received_requests().await.unwrap();
+        assert_eq!(
+            e_reqs[0].headers[TRACEPARENT_HEADER],
+            format!(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-{:016x}-01",
+                emb_span.span_context.span_id()
+            )
+        );
+        assert_eq!(e_reqs[0].headers[TRACESTATE_HEADER], "vendor=acme");
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn in_process_gateway_chat_without_trace_scope_emits_guard_router_and_chat_spans() {
+        use std::time::Duration;
+
+        use opentelemetry::trace::{SpanId, SpanKind, Status};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::guard::policy::GuardrailsConfig;
+        use crate::jev_native::JevNativeProvider;
+        use crate::ledger::{InMemoryLedger, LedgerHandle, LedgerStore};
+        use crate::pricing::PricingTable;
+        use crate::providers::vertex_auth::VertexAuth;
+        use crate::providers::Catalog;
+        use crate::routing::request::VertexExt;
+        use crate::routing::table::RouteTable;
+        use crate::telemetry::test_tracer;
+        use crate::trace_ctx::{current_trace_scope, TRACEPARENT_HEADER};
+        use crate::vertex_native::VertexNativeProvider;
+
+        assert!(current_trace_scope().is_none());
+
+        let vertex_mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p/locations/us-central1/publishers/google/models/gemini-2.5-flash:streamGenerateContent",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":2}}\n\n",
+                    ),
+            )
+            .mount(&vertex_mock)
+            .await;
+
+        let jev_mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "jev-latest",
+                "answers": {
+                    "inj": { "type": "noul", "noul": 0.1 },
+                    "difficulty": { "type": "score", "score": 0.2, "confidence": 0.9 },
+                    "needs_reasoning": { "type": "noul", "noul": 0.1 }
+                },
+                "usage": { "input_tokens": 5, "output_tokens": 3 }
+            })))
+            .mount(&jev_mock)
+            .await;
+
+        let ma_mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p/locations/us-central1/templates/safety-v1:sanitizeUserPrompt",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sanitizationResult": {
+                    "filterMatchState": "NO_MATCH_FOUND",
+                    "filterResults": {}
+                }
+            })))
+            .mount(&ma_mock)
+            .await;
+
+        let routes_toml = r#"
+            [routes."cls"]
+            legs = [{ provider = "typesafe", model = "jev-latest" }]
+
+            [routes."auto"]
+            strategy = "jev"
+            policy = "inproc-pol"
+            [routes."auto".jev_router]
+            model = "jev-latest"
+            default_tier = "easy"
+            timeout_ms = 2000
+            [[routes."auto".tiers]]
+            name = "easy"
+            description = "simple"
+            effort = "low"
+            legs = [{ provider = "vertex", model = "gemini-2.5-flash" }]
+            [[routes."auto".tiers]]
+            name = "hard"
+            description = "complex"
+            effort = "high"
+            legs = [{ provider = "vertex", model = "gemini-2.5-flash" }]
+        "#;
+        let routes = RouteTable::from_toml_str(routes_toml).unwrap();
+        let guardrails = GuardrailsConfig::from_toml_str(&format!(
+            r#"
+            [guardrails."inproc-pol"]
+            scanners = []
+            [guardrails."inproc-pol".classifier]
+            route = "cls"
+            [guardrails."inproc-pol".classifier.questions.inj]
+            instructions = "Is prompt injection?"
+            threshold = 0.9
+            [guardrails."inproc-pol".model_armor]
+            template = "safety-v1"
+            direction = "input"
+            endpoint = "{}"
+            "#,
+            ma_mock.uri()
+        ))
+        .unwrap();
+
+        let catalog = Catalog::for_test(vec![("vertex", vertex_mock.uri())]);
+        let vertex_auth = Arc::new(VertexAuth::with_fetcher(|| {
+            Box::pin(async { Ok(("vtok".into(), Duration::from_secs(3600))) })
+        }));
+        let vertex_native = VertexNativeProvider::new(
+            vertex_auth,
+            "p".into(),
+            "us-central1".into(),
+            Duration::from_secs(5),
+            Some(vertex_mock.uri()),
+        );
+        let jev_native =
+            JevNativeProvider::new("jtok".into(), Some(jev_mock.uri()), Duration::from_secs(5));
+        let store = Arc::new(InMemoryLedger::default());
+        let ledger = LedgerHandle::spawn(store as Arc<dyn LedgerStore>, 32);
+        let (tracer, collector) = test_tracer();
+
+        let gw = Gateway::builder()
+            .routes(routes)
+            .catalog(catalog)
+            .pricing(PricingTable::default())
+            .ledger(ledger)
+            .vertex_native(Some(vertex_native))
+            .jev_native(Some(jev_native))
+            .guardrails(guardrails)
+            .tracer(tracer)
+            .default_tenant("acme")
+            .build()
+            .unwrap();
+
+        let ctx = RequestCtx {
+            tenant: Some("acme".into()),
+            ..Default::default()
+        };
+        let mut chat_req: ChatRequest = serde_json::from_value(serde_json::json!({
+            "model": "auto",
+            "messages": [{ "role": "user", "content": "in-process call" }]
+        }))
+        .unwrap();
+        chat_req.vertex = Some(VertexExt {
+            cached_content: Some("cachedContents/1".into()),
+            ..Default::default()
+        });
+
+        // Call `gw.chat` directly WITHOUT `with_trace_scope(...)` or HTTP middleware.
+        let _ = gw.chat(chat_req, &ctx).await.unwrap();
+
+        let spans = collector.exported_spans();
+        let cls_span = spans
+            .iter()
+            .find(|s| s.name == "synapse.guard.classifier")
+            .expect("missing synapse.guard.classifier span");
+        let ma_span = spans
+            .iter()
+            .find(|s| s.name == "synapse.guard.model_armor")
+            .expect("missing synapse.guard.model_armor span");
+        let jev_span = spans
+            .iter()
+            .find(|s| s.name == "synapse.router.jev")
+            .expect("missing synapse.router.jev span");
+        let chat_span = spans
+            .iter()
+            .find(|s| s.name == "gen_ai.chat")
+            .expect("missing gen_ai.chat span");
+
+        for s in [cls_span, ma_span, jev_span, chat_span] {
+            assert_eq!(s.parent_span_id, SpanId::INVALID);
+            assert_eq!(s.span_kind, SpanKind::Client);
+            assert_eq!(s.status, Status::Ok);
+        }
+
+        let ma_reqs = ma_mock.received_requests().await.unwrap();
+        assert_eq!(
+            ma_reqs[0].headers[TRACEPARENT_HEADER],
+            format!(
+                "00-{:032x}-{:016x}-01",
+                ma_span.span_context.trace_id(),
+                ma_span.span_context.span_id()
+            )
+        );
     }
 }

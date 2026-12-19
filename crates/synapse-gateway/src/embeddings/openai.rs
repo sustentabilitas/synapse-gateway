@@ -77,10 +77,13 @@ impl EmbeddingProvider for OpenAiEmbedder {
         inputs: &[String],
         dims: u32,
     ) -> Result<EmbedOut, GatewayError> {
+        let mut trace_headers = reqwest::header::HeaderMap::new();
+        crate::trace_ctx::inject_current_trace_headers(&mut trace_headers);
         let resp = self
             .client
             .post(format!("{}/embeddings", self.base_url))
             .bearer_auth(&self.api_key)
+            .headers(trace_headers)
             .json(&EmbedReq {
                 input: inputs,
                 model,
