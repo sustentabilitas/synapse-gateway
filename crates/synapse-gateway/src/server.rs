@@ -483,6 +483,14 @@ fn gemini_error(e: GatewayError) -> Response {
         } if !www_authenticate.is_empty() => Some(*www_authenticate),
         _ => None,
     };
+    let rate_limit_headers = match &e {
+        GatewayError::RateLimited {
+            policy,
+            retry_after_secs,
+            ..
+        } => Some((policy.clone(), (*retry_after_secs).max(1))),
+        _ => None,
+    };
     let (reason, metadata, message) = match &e {
         GatewayError::ContentBlocked {
             policy,
@@ -513,6 +521,20 @@ fn gemini_error(e: GatewayError) -> Response {
             }),
             e.to_string(),
         ),
+        GatewayError::RateLimited {
+            policy,
+            dimension,
+            retry_after_secs,
+            ..
+        } => (
+            e.code().to_ascii_uppercase(),
+            json!({
+                "policy": policy,
+                "dimension": dimension,
+                "retry_after_secs": (*retry_after_secs).max(1).to_string(),
+            }),
+            e.to_string(),
+        ),
         other => (
             other.code().to_ascii_uppercase(),
             json!({}),
@@ -536,6 +558,15 @@ fn gemini_error(e: GatewayError) -> Response {
             axum::http::header::WWW_AUTHENTICATE,
             HeaderValue::from_static(www),
         );
+    }
+    if let Some((policy, retry_after)) = rate_limit_headers {
+        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&policy) {
+            resp.headers_mut().insert("x-synapse-quota-policy", val);
+        }
     }
     resp
 }
@@ -642,6 +673,22 @@ async fn forward_gemini(
         )));
     };
 
+    let estimated_input_tokens = estimate_json_body_tokens(&body);
+    let mut quota_lease = st.gateway.quota_tracker.acquire_observed(
+        &snap.quota_policy,
+        &crate::quotas::QuotaCheck {
+            surface: crate::quotas::QuotaSurface::Model,
+            default_tenant: &st.gateway.default_tenant,
+            ctx: &ctx,
+            target: crate::quotas::QuotaTarget {
+                route: Some(model),
+                ..Default::default()
+            },
+            estimated_input_tokens,
+        },
+        &st.gateway.metrics,
+    )?;
+
     let decision = if NON_CONTENT_ACTIONS.contains(&action) {
         crate::guard::GuardDecision::default()
     } else {
@@ -654,6 +701,7 @@ async fn forward_gemini(
             &mut body,
             &ctx,
             &request_id,
+            &mut quota_lease,
         )
         .await?
     };
@@ -677,12 +725,24 @@ async fn forward_gemini(
             status: 502,
             body: e.to_string(),
         })?;
+        if status.is_success() {
+            quota_lease.record_usage(0, 0.0);
+        }
         return passthrough_response(status.as_u16(), "application/json", bytes)
             .map(|r| with_guard_header(r, &decision));
     }
 
     forward_gemini_legs(
-        &st, &snap, &ctx, provider, chain, action, streaming, alt_sse, body,
+        &st,
+        &snap,
+        &ctx,
+        provider,
+        chain,
+        action,
+        streaming,
+        alt_sse,
+        body,
+        quota_lease,
     )
     .await
     .map(|r| with_guard_header(r, &decision))
@@ -701,6 +761,7 @@ async fn screen_gemini(
     body: &mut serde_json::Value,
     ctx: &RequestCtx,
     request_id: &str,
+    quota_lease: &mut crate::quotas::QuotaLease,
 ) -> Result<crate::guard::GuardDecision, GatewayError> {
     let mut decision = crate::guard::GuardDecision::default();
     for policy in snap.routes.passthrough_policies(model) {
@@ -719,6 +780,7 @@ async fn screen_gemini(
                 leaves,
                 ctx,
                 request_id,
+                Some(&mut *quota_lease),
             )
             .await?;
         decision.masked |= d.masked;
@@ -737,6 +799,7 @@ async fn forward_gemini_legs(
     streaming: bool,
     alt_sse: bool,
     body: serde_json::Value,
+    quota_lease: crate::quotas::QuotaLease,
 ) -> Result<Response, GatewayError> {
     use axum::body::Body;
     use axum::http::{header, StatusCode};
@@ -801,7 +864,8 @@ async fn forward_gemini_legs(
                 route_alias,
                 "vertex",
                 "chat",
-            );
+            )
+            .with_quota_lease(quota_lease);
             if streaming && alt_sse {
                 let content_type = resp
                     .headers()
@@ -825,10 +889,14 @@ async fn forward_gemini_legs(
                 return Ok(with_passthrough_leg_headers(response, i + 1, true));
             }
 
-            let bytes = resp.bytes().await.map_err(|e| GatewayError::Upstream {
-                status: 502,
-                body: e.to_string(),
+            let bytes = resp.bytes().await.map_err(|e| {
+                guard.status = "error";
+                GatewayError::Upstream {
+                    status: 502,
+                    body: e.to_string(),
+                }
             })?;
+            guard.completed = true;
             if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 guard.observe_usage_metadata(&value);
             }
@@ -943,6 +1011,20 @@ async fn jev_passthrough(
             )
         })?
         .clone();
+    let mut quota_lease = st.gateway.quota_tracker.acquire_observed(
+        &snap.quota_policy,
+        &crate::quotas::QuotaCheck {
+            surface: crate::quotas::QuotaSurface::Model,
+            default_tenant: &st.gateway.default_tenant,
+            ctx: &ctx,
+            target: crate::quotas::QuotaTarget {
+                route: Some("typesafe"),
+                ..Default::default()
+            },
+            estimated_input_tokens: 0,
+        },
+        &st.gateway.metrics,
+    )?;
     let decision = st
         .gateway
         .guard_lane(
@@ -953,9 +1035,10 @@ async fn jev_passthrough(
             crate::guard::leaves::jev_leaves(&mut body),
             &ctx,
             &request_id,
+            Some(&mut quota_lease),
         )
         .await?;
-    forward_jev(&st, &snap, &ctx, provider, &model, body)
+    forward_jev(&st, &snap, &ctx, provider, &model, body, quota_lease)
         .await
         .map(|r| with_guard_header(r, &decision))
 }
@@ -967,9 +1050,11 @@ async fn forward_jev(
     provider: Arc<crate::jev_native::JevNativeProvider>,
     model: &str,
     body: serde_json::Value,
+    quota_lease: crate::quotas::QuotaLease,
 ) -> Result<Response, GatewayError> {
     let mut guard =
-        PassthroughUsageGuard::new(&st.gateway, snap, ctx, model, None, "typesafe", "systemone");
+        PassthroughUsageGuard::new(&st.gateway, snap, ctx, model, None, "typesafe", "systemone")
+            .with_quota_lease(quota_lease);
 
     let resp = match provider.evaluate(body).await {
         Ok(r) => r,
@@ -992,6 +1077,7 @@ async fn forward_jev(
                 body: e.to_string(),
             }
         })?;
+        guard.completed = true;
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
             guard.observe_usage_metadata(&value);
         }
@@ -1036,6 +1122,10 @@ fn passthrough_response(
         })
 }
 
+fn estimate_json_body_tokens(body: &serde_json::Value) -> u64 {
+    (crate::quotas::json_byte_len(body) / 4).max(1) as u64
+}
+
 /// Accumulates response usage counts and fires exactly one ledger row on
 /// drop — every termination path (completion, error, client disconnect) meters.
 struct PassthroughUsageGuard {
@@ -1049,8 +1139,10 @@ struct PassthroughUsageGuard {
     request_id: String,
     input_tokens: u64,
     output_tokens: u64,
+    completed: bool,
     status: &'static str,
     op: &'static str,
+    quota_lease: Option<crate::quotas::QuotaLease>,
 }
 
 impl PassthroughUsageGuard {
@@ -1079,9 +1171,16 @@ impl PassthroughUsageGuard {
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             input_tokens: 0,
             output_tokens: 0,
+            completed: false,
             status: "ok",
             op,
+            quota_lease: None,
         }
+    }
+
+    fn with_quota_lease(mut self, lease: crate::quotas::QuotaLease) -> Self {
+        self.quota_lease = Some(lease);
+        self
     }
 
     /// Fold a response's usage into the running totals, overwriting earlier
@@ -1119,11 +1218,18 @@ impl Drop for PassthroughUsageGuard {
             self.input_tokens,
             self.output_tokens,
         );
+        if let Some(mut lease) = self.quota_lease.take() {
+            let total_tokens = self.input_tokens.saturating_add(self.output_tokens);
+            if self.completed || total_tokens > 0 || cost > 0.0 {
+                lease.record_usage(total_tokens, cost);
+            }
+        }
         self.ledger.enqueue(crate::ledger::UsageEntry {
             ts: chrono::Utc::now(),
             tenant: self.tenant.clone(),
             workspace: self.attribution.workspace.clone(),
             user: self.attribution.user.clone(),
+            agent_id: self.attribution.agent_id.clone(),
             thread: self.attribution.thread.clone(),
             message: self.attribution.message.clone(),
             route: self.route.clone(),
@@ -1183,6 +1289,7 @@ where
                 // Flush a final unterminated data line before the guard drops.
                 let rest = std::mem::take(&mut this.line_buf);
                 this.guard.observe_sse_line(rest.trim_end());
+                this.guard.completed = true;
                 std::task::Poll::Ready(None)
             }
             std::task::Poll::Pending => std::task::Poll::Pending,
@@ -1394,5 +1501,438 @@ mod tests {
             body["error"]["details"][0]["metadata"]["patterns"],
             "aws_access_key,github_token"
         );
+    }
+
+    #[tokio::test]
+    async fn gemini_rate_limited_returns_429_resource_exhausted_and_headers() {
+        let resp = gemini_error(GatewayError::RateLimited {
+            policy: "vertex-cap".into(),
+            dimension: "tpm",
+            retry_after_secs: 12,
+            is_budget: false,
+            message: "rate limit exceeded on quota policy 'vertex-cap'".into(),
+        });
+        assert_eq!(resp.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "12");
+        assert_eq!(resp.headers()["x-synapse-quota-policy"], "vertex-cap");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], 429);
+        assert_eq!(body["error"]["status"], "RESOURCE_EXHAUSTED");
+        assert_eq!(body["error"]["details"][0]["reason"], "RATE_LIMIT_EXCEEDED");
+        assert_eq!(
+            body["error"]["details"][0]["metadata"]["policy"],
+            "vertex-cap"
+        );
+        assert_eq!(
+            body["error"]["details"][0]["metadata"]["retry_after_secs"],
+            "12"
+        );
+
+        let zero_retry = gemini_error(GatewayError::RateLimited {
+            policy: "vertex-cap".into(),
+            dimension: "rpm",
+            retry_after_secs: 0,
+            is_budget: false,
+            message: "rate limit exceeded".into(),
+        });
+        assert_eq!(zero_retry.headers()[axum::http::header::RETRY_AFTER], "1");
+        let z_bytes = zero_retry.into_body().collect().await.unwrap().to_bytes();
+        let z_body: serde_json::Value = serde_json::from_slice(&z_bytes).unwrap();
+        assert_eq!(
+            z_body["error"]["details"][0]["metadata"]["retry_after_secs"],
+            "1"
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_and_jev_passthrough_enforce_quotas_and_meter_usd() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use std::collections::HashMap;
+        use std::time::Duration;
+        use tower::ServiceExt as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p/locations/global/publishers/google/models/gemini-2.5-flash:generateContent",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "candidates": [{"content": {"parts": [{"text": "ok"}]}}],
+                "usageMetadata": {
+                    "promptTokenCount": 500,
+                    "candidatesTokenCount": 500
+                }
+            })))
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p/locations/global/publishers/google/models/gemini-2.5-flash:streamGenerateContent",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":500,\"candidatesTokenCount\":500}}\n\n",
+                    ),
+            )
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": "jev-latest",
+                "answers": {"q": {"value": 0.9}},
+                "usage": {"input_tokens": 100, "output_tokens": 100}
+            })))
+            .mount(&mock)
+            .await;
+
+        let routes = crate::routing::table::RouteTable::from_toml_str(
+            r#"[routes."fast"]
+               legs = [{ provider = "vertex", model = "gemini-2.5-flash" }]"#,
+        )
+        .unwrap();
+        let catalog = crate::providers::Catalog::build(
+            &HashMap::from([("VERTEX_PROJECT_ID".to_string(), "p".to_string())]),
+            &routes.referenced_providers(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let vertex_auth = Arc::new(crate::providers::vertex_auth::VertexAuth::with_fetcher(
+            || Box::pin(async { Ok(("tok".into(), Duration::from_secs(3600))) }),
+        ));
+        let vertex_native = crate::vertex_native::VertexNativeProvider::new(
+            vertex_auth,
+            "p".into(),
+            "global".into(),
+            Duration::from_secs(5),
+            Some(mock.uri()),
+        );
+        let jev_native = crate::jev_native::JevNativeProvider::new(
+            "sk-jev".into(),
+            Some(mock.uri()),
+            Duration::from_secs(5),
+        );
+        let pricing = crate::pricing::PricingTable::from_toml_str(
+            "[\"vertex:gemini-2.5-flash\"]\ninput = 1000.0\noutput = 1000.0\n",
+        )
+        .unwrap();
+        let quota_policy = crate::quotas::QuotaPolicy::from_toml_str(
+            r#"
+            [[quotas]]
+            name = "gemini-budget"
+            scope_by = "tenant"
+            routes = ["gemini-*"]
+            daily_usd = 1.50
+
+            [[quotas]]
+            name = "jev-rpm"
+            scope_by = "tenant"
+            routes = ["typesafe"]
+            requests_per_minute = 1
+            burst_requests = 1
+            "#,
+        )
+        .unwrap();
+        let store = Arc::new(crate::ledger::InMemoryLedger::default());
+        let ledger =
+            crate::ledger::LedgerHandle::spawn(store as Arc<dyn crate::ledger::LedgerStore>, 32);
+        let gw = Arc::new(
+            Gateway::builder()
+                .routes(routes)
+                .catalog(catalog)
+                .pricing(pricing)
+                .ledger(ledger)
+                .vertex_native(Some(vertex_native))
+                .jev_native(Some(jev_native))
+                .quota_policy(quota_policy)
+                .build()
+                .unwrap(),
+        );
+        let app = router(gw);
+
+        // 1. Unrouted Gemini model returns 404 NOT_FOUND without touching quota.
+        let unrouted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1beta/models/gemini-unrouted:generateContent")
+                    .header("content-type", "application/json")
+                    .header("x-synapse-tenant", "acme")
+                    .body(Body::from(r#"{"contents":[{"parts":[{"text":"hi"}]}]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unrouted.status(), StatusCode::NOT_FOUND);
+
+        // 2. Unary Gemini call spends $1.00 (500+500 @ $1000/1M); SSE Gemini call spends $1.00 -> $2.00 >= $1.50!
+        let gem_unary = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1beta/models/gemini-2.5-flash:generateContent")
+                    .header("content-type", "application/json")
+                    .header("x-synapse-tenant", "acme")
+                    .body(Body::from(r#"{"contents":[{"parts":[{"text":"hi"}]}]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gem_unary.status(), StatusCode::OK);
+        let _ = gem_unary.into_body().collect().await.unwrap();
+
+        let gem_sse = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse")
+                    .header("content-type", "application/json")
+                    .header("x-synapse-tenant", "acme")
+                    .body(Body::from(r#"{"contents":[{"parts":[{"text":"hi"}]}]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gem_sse.status(), StatusCode::OK);
+        let _ = gem_sse.into_body().collect().await.unwrap();
+
+        // 3. Third Gemini call hits `gemini-budget` -> 429 RESOURCE_EXHAUSTED + Retry-After!
+        let gem_blocked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1beta/models/gemini-2.5-flash:generateContent")
+                    .header("content-type", "application/json")
+                    .header("x-synapse-tenant", "acme")
+                    .body(Body::from(r#"{"contents":[{"parts":[{"text":"hi"}]}]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gem_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(gem_blocked
+            .headers()
+            .contains_key(axum::http::header::RETRY_AFTER));
+        assert_eq!(
+            gem_blocked.headers()["x-synapse-quota-policy"],
+            "gemini-budget"
+        );
+        let gem_err_bytes = gem_blocked.into_body().collect().await.unwrap().to_bytes();
+        let gem_err_json: serde_json::Value = serde_json::from_slice(&gem_err_bytes).unwrap();
+        assert_eq!(gem_err_json["error"]["status"], "RESOURCE_EXHAUSTED");
+
+        // 4. Jev passthrough enforces `jev-rpm` (`routes = ["typesafe"]`): 1st 200 OK, 2nd 429!
+        let jev_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/typesafe/v1/systemone")
+                    .header("content-type", "application/json")
+                    .header("x-synapse-tenant", "acme")
+                    .body(Body::from(
+                        r#"{"state":"s","questions":{"q":{"type":"noul","instructions":"i"}}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(jev_ok.status(), StatusCode::OK);
+
+        let jev_blocked = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/typesafe/v1/systemone")
+                    .header("content-type", "application/json")
+                    .header("x-synapse-tenant", "acme")
+                    .body(Body::from(
+                        r#"{"state":"s","questions":{"q":{"type":"noul","instructions":"i"}}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(jev_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(jev_blocked.headers()["x-synapse-quota-policy"], "jev-rpm");
+    }
+
+    #[tokio::test]
+    async fn passthrough_early_sse_disconnect_refunds_reserved_tpm_and_releases_concurrency() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use axum::routing::post as axum_post;
+        use std::collections::HashMap;
+        use std::time::Duration;
+        use tower::ServiceExt as _;
+
+        // Upstream Vertex mock holding SSE stream open after sending one chunk without usageMetadata.
+        let (sse_tx, sse_rx) =
+            tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::convert::Infallible>>(4);
+        let sse_rx_slot = Arc::new(parking_lot::Mutex::new(Some(sse_rx)));
+        let slot_clone = Arc::clone(&sse_rx_slot);
+        let vertex_app = Router::new().route(
+            "/v1/projects/p/locations/global/publishers/google/models/{model_action}",
+            axum_post(move || {
+                let slot = Arc::clone(&slot_clone);
+                async move {
+                    let maybe_rx = slot.lock().take();
+                    if let Some(rx) = maybe_rx {
+                        let stream = futures::stream::unfold(rx, |mut rx| async move {
+                            rx.recv().await.map(|item| (item, rx))
+                        });
+                        let mut resp = (StatusCode::OK, Body::from_stream(stream)).into_response();
+                        resp.headers_mut().insert(
+                            axum::http::header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/event-stream"),
+                        );
+                        resp
+                    } else {
+                        let mut resp = (
+                            StatusCode::OK,
+                            Body::from(
+                                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"done\"}]}}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":10}}\n\n",
+                            ),
+                        )
+                            .into_response();
+                        resp.headers_mut().insert(
+                            axum::http::header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/event-stream"),
+                        );
+                        resp
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, vertex_app).await;
+        });
+
+        let routes = crate::routing::table::RouteTable::from_toml_str(
+            r#"[routes."fast"]
+               legs = [{ provider = "vertex", model = "gemini-2.5-flash" }]"#,
+        )
+        .unwrap();
+        let catalog = crate::providers::Catalog::build(
+            &HashMap::from([("VERTEX_PROJECT_ID".to_string(), "p".to_string())]),
+            &routes.referenced_providers(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let vertex_auth = Arc::new(crate::providers::vertex_auth::VertexAuth::with_fetcher(
+            || Box::pin(async { Ok(("tok".into(), Duration::from_secs(3600))) }),
+        ));
+        let vertex_native = crate::vertex_native::VertexNativeProvider::new(
+            vertex_auth,
+            "p".into(),
+            "global".into(),
+            Duration::from_secs(5),
+            Some(format!("http://{addr}")),
+        );
+        // `burst_tokens = 200`, `tokens_per_minute = 1` (virtually zero refill), `max_concurrent = 1`.
+        let quota_policy = crate::quotas::QuotaPolicy::from_toml_str(
+            r#"
+            [[quotas]]
+            name = "gem-sse-cap"
+            scope_by = "tenant"
+            max_concurrent = 1
+            tokens_per_minute = 1
+            burst_tokens = 200
+            "#,
+        )
+        .unwrap();
+        let store = Arc::new(crate::ledger::InMemoryLedger::default());
+        let ledger =
+            crate::ledger::LedgerHandle::spawn(store as Arc<dyn crate::ledger::LedgerStore>, 32);
+        let gw = Arc::new(
+            Gateway::builder()
+                .routes(routes)
+                .catalog(catalog)
+                .pricing(crate::pricing::PricingTable::default())
+                .ledger(ledger)
+                .vertex_native(Some(vertex_native))
+                .quota_policy(quota_policy)
+                .build()
+                .unwrap(),
+        );
+        let app = router(gw);
+
+        // ~600-byte body -> ~150 estimated input tokens (of 200 burst_tokens).
+        let big_body = json!({
+            "contents": [{"parts": [{"text": "x".repeat(560)}]}]
+        })
+        .to_string();
+
+        let mut sse1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse")
+                    .header("content-type", "application/json")
+                    .header("x-synapse-tenant", "acme")
+                    .body(Body::from(big_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse1.status(), StatusCode::OK);
+        sse_tx
+            .send(Ok(axum::body::Bytes::from(
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n",
+            )))
+            .await
+            .unwrap();
+        let _ = sse1.body_mut().frame().await.unwrap().unwrap();
+
+        // Parallel SSE while `sse1` is open hits `max_concurrent = 1` -> 429 RESOURCE_EXHAUSTED!
+        let conc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse")
+                    .header("content-type", "application/json")
+                    .header("x-synapse-tenant", "acme")
+                    .body(Body::from(r#"{"contents":[{"parts":[{"text":"hi"}]}]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conc.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Client disconnects `sse1` early (before EOF and with 0 usageMetadata tokens):
+        // `PassthroughUsageGuard` drops `QuotaLease` with `completed == false`, refunding the ~150
+        // reserved TPM tokens AND releasing `max_concurrent = 1` so another 150-token body succeeds!
+        drop(sse1);
+        drop(sse_tx);
+
+        let sse2 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse")
+                    .header("content-type", "application/json")
+                    .header("x-synapse-tenant", "acme")
+                    .body(Body::from(big_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse2.status(), StatusCode::OK);
     }
 }

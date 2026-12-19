@@ -19,12 +19,17 @@ cross-validates a complete candidate snapshot off the hot path before committing
 - **Reloaded atomically (`GatewaySnapshot`)**: chat and embedding routes (`routes.toml`), token
   pricing (`pricing.toml`), guardrail policies and compiled span scanners (`guardrails.toml`), 2D
   UHP harness routes (`harnesses.toml`), AI task types (`ai_task_types.toml`), declarative RBAC
-  (`access_policy.toml`), external service extensions (`extensions.toml`), declarative MCP tool
-  servers (`mcp.toml`), and declarative A2A peer agents (`a2a.toml`).
+  (`access_policy.toml`), external service extensions (`extensions.toml`), rate limits and rolling
+  USD spend quotas (`quotas.toml`), declarative MCP tool servers (`mcp.toml`), and declarative A2A
+  peer agents (`a2a.toml`).
 - **Preserved across reloads**:
   - **In-flight requests and streams**: active SSE chat completions, Gemini/Jev passthrough streams,
     MCP tool calls, A2A streams, and pinned UHP harness sessions finish on the snapshot revision
     they started with.
+  - **Live quota buckets and rolling spend (`QuotaTracker`)**: token-bucket balances, active
+    `in_flight` concurrency leases, and 60-slot rolling USD ring buffers live in a process-lifetime
+    tracker on `Gateway` outside `GatewaySnapshot`, so raising or lowering limits via hot-reload
+    takes effect immediately without resetting consumed usage.
   - **Circuit breakers and provider clients**: `Catalog::rebuild_preserving` reuses existing
     provider instances and per-provider circuit-breaker state (open/half-open windows are
     never reset by a config reload).
@@ -60,7 +65,7 @@ All four triggers serialize through the same coordinator mutex and update
 2. **`SIGHUP` (`trigger="sighup"`)**: on Unix, `kill -HUP <pid>` triggers an asynchronous reload.
 3. **ConfigMap and file digest watcher (`trigger="watch"`)**: set `SYNAPSE_CONFIG_WATCH=true`
    (polling interval `SYNAPSE_CONFIG_WATCH_INTERVAL_SECS`, default `5`, minimum `1`). On each tick,
-   the gateway computes a deterministic content fingerprint across all nine configuration paths
+   the gateway computes a deterministic content fingerprint across all ten configuration paths
    following symlinks, so Kubernetes ConfigMap atomic `..data` symlink swaps trigger a single
    coalesced reload as soon as kubelet updates the volume.
 4. **Kubernetes CRD Watch (`trigger="k8s"`)**: set `SYNAPSE_K8S_WATCH=true` to watch
@@ -73,11 +78,28 @@ curl -s -X POST http://127.0.0.1:8081/internal/reload | jq .
 curl -s http://127.0.0.1:8081/internal/reload/status | jq .
 ```
 
+```json
+{
+  "status": "reloaded",
+  "revision": 2,
+  "loaded_at": "2026-12-18T10:30:00Z",
+  "routes": 14,
+  "embedding_routes": 2,
+  "harnesses": 1,
+  "guardrail_policies": 3,
+  "access_rules": 2,
+  "extensions": 1,
+  "quota_rules": 4,
+  "mcp_servers": 2,
+  "a2a_agents": 1
+}
+```
+
 ## Kubernetes CRD controller {#kubernetes-crd-controller}
 
 When `SYNAPSE_K8S_WATCH=true`, `synapse-gateway` runs an in-process REST + chunked NDJSON watch
 controller (`reqwest` + `rustls`, `4 MiB` per-line cap, automatic `410 Gone` relist recovery, and
-bounded exponential backoff) for five namespaced CRDs in group
+bounded exponential backoff) for six namespaced CRDs in group
 `synapse.sustentabilitas.io/v1alpha1`.
 
 ### Install CRDs and RBAC {#install-crds-and-rbac}
@@ -93,7 +115,7 @@ kubectl apply -f deploy/kubernetes/rbac.yaml
 `deploy/kubernetes/rbac.yaml` contains two sections:
 
 - **Single-namespace watch (Section 1)**: `ServiceAccount`, `Role`, and `RoleBinding` granting
-  `get`, `list`, and `watch` on the five Synapse CRD resources in one namespace (the default when
+  `get`, `list`, and `watch` on the six Synapse CRD resources in one namespace (the default when
   `SYNAPSE_K8S_NAMESPACE` is unset or set to a specific namespace).
 - **Cluster-wide watch (Section 2)**: `ClusterRole` and `ClusterRoleBinding` required only when
   `SYNAPSE_K8S_NAMESPACE=*`. Omit Section 2 for namespace-scoped deployments.
@@ -102,7 +124,7 @@ kubectl apply -f deploy/kubernetes/rbac.yaml
 
 | Variable | Default | Description |
 |---|---|---|
-| `SYNAPSE_K8S_WATCH` | `false` | Set to `true` (or `1`) to perform an initial blocking CRD list sync before binding listeners and start background watch loops for all five CRDs. When enabled, base `routes.toml` and `pricing.toml` files become optional so the gateway can run purely from CRDs. |
+| `SYNAPSE_K8S_WATCH` | `false` | Set to `true` (or `1`) to perform an initial blocking CRD list sync before binding listeners and start background watch loops for all six CRDs. When enabled, base `routes.toml` and `pricing.toml` files become optional so the gateway can run purely from CRDs. |
 | `SYNAPSE_K8S_NAMESPACE` | ServiceAccount namespace or `"default"` | Namespace to watch. When unset, reads `/var/run/secrets/kubernetes.io/serviceaccount/namespace` (falling back to `"default"`). Set to `*` for cluster-wide watches across all namespaces. |
 | `SYNAPSE_K8S_TOKEN_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | Bearer token file re-read from disk before every list/watch request so kubelet projected ServiceAccount token rotation works without restarting pods. |
 | `SYNAPSE_K8S_CA_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` | PEM CA bundle verifying the Kubernetes API server TLS certificate (optional when `SYNAPSE_K8S_API_URL` uses `http://` in local test environments). |
@@ -123,16 +145,21 @@ mounted TOML files:
      `mcp.toml` (supporting `${ENV_VAR}` expansion in `spec.headers` with secret-redacted errors).
    - `SynapseA2aAgent` (`spec.id`, defaulting to `metadata.name`) overrides a matching `id` in
      `a2a.toml`.
-2. **Deterministic RBAC composition (`SynapseAccessPolicy`)**:
+2. **Deterministic RBAC and quota composition (`SynapseAccessPolicy`, `SynapseQuotaPolicy`)**:
    - Rules from `access_policy.toml` load first, followed by `spec.rules` from every cached
      `SynapseAccessPolicy` sorted deterministically by `(metadata.namespace, metadata.name)`. Because
      RBAC evaluates `Deny > Allow > Default-Deny`, explicit `effect: deny` rules always win.
    - Presence of **any** `SynapseAccessPolicy` resource (even with `spec: { rules: [] }`) activates
      enforcing default-deny RBAC unless `SYNAPSE_ACCESS_POLICY_MODE=disabled`.
+   - Rules from `quotas.toml` load first, followed by `spec.rules` from every cached
+     `SynapseQuotaPolicy` sorted deterministically by `(metadata.namespace, metadata.name)`. Presence
+     of **any** `SynapseQuotaPolicy` resource activates enforcing quota evaluation unless
+     `SYNAPSE_QUOTAS_MODE=disabled`.
 3. **Fail-closed collision and schema checks**:
    - Every CRD `spec` rejects unknown fields (`deny_unknown_fields`).
    - If two CRDs claim the same route `alias`, guardrail `policy`, MCP server `name`, or A2A agent
-     `id` (for example across two namespaces under `SYNAPSE_K8S_NAMESPACE=*`), or if a CRD
+     `id` (for example across two namespaces under `SYNAPSE_K8S_NAMESPACE=*`), if two quota rules
+     share the same `name` across `quotas.toml` and `SynapseQuotaPolicy` CRDs, or if a CRD
      references a missing guardrail policy under `SYNAPSE_GUARDRAILS=required`, the candidate reload
      fails closed and the active snapshot continues serving until the offending CRD is fixed or
      deleted.
@@ -256,6 +283,50 @@ spec:
   tags:
     - finance
   policy: default
+```
+
+#### `SynapseQuotaPolicy` (`squota`) {#synapsequotapolicy}
+
+Declares rate limits, active concurrency caps, and rolling USD spend quotas across Model, MCP, and
+A2A surfaces (see [Quotas and rate limiting](../configuration/quotas-and-rate-limiting.md)):
+
+```yaml
+apiVersion: synapse.sustentabilitas.io/v1alpha1
+kind: SynapseQuotaPolicy
+metadata:
+  name: finance-quotas
+  namespace: default
+spec:
+  rules:
+    - name: tenant-standard
+      scopeBy: tenant
+      surfaces:
+        - model
+        - mcp
+        - a2a
+      tenants:
+        - "*"
+      requestsPerMinute: 120
+      burstRequests: 150
+      maxConcurrent: 16
+      tokensPerMinute: 200000
+      burstTokens: 250000
+      hourlyUsd: 10.0
+      dailyUsd: 100.0
+      monthlyUsd: 1500.0
+    - name: finance-agent-mcp-cap
+      scopeBy: agent
+      surfaces:
+        - mcp
+        - a2a
+      agents:
+        - "spiffe://prod.acme.internal/ns/finance/sa/*"
+      mcpServers:
+        - "erp*"
+      a2aAgents:
+        - "invoice-*"
+      requestsPerMinute: 60
+      maxConcurrent: 8
 ```
 
 ## Graceful shutdown and Kubernetes pod lifecycle {#graceful-shutdown}

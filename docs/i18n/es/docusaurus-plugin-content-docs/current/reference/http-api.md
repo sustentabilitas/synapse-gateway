@@ -15,9 +15,11 @@ El binario del gateway sirve tres listeners:
 
 La autenticación de entrada (`SPIFFE mTLS`, `STS RFC 8693` + `DPoP RFC 9449` y JWTs `OIDC`) se
 controla con `SYNAPSE_AUTH_MODE=disabled|permissive|strict`, la autorización estática MCP/A2A se
-controla con [`access_policy.toml`](../configuration/access-policy.md) y las llamadas externas de
+controla con [`access_policy.toml`](../configuration/access-policy.md), las llamadas externas de
 políticas en rutas de Modelos, MCP y A2A se controlan con
-[`extensions.toml`](../configuration/service-extensions.md); consulta
+[`extensions.toml`](../configuration/service-extensions.md) y los límites de tasa y cuotas móviles
+de gasto en USD se controlan con
+[`quotas.toml`](../configuration/quotas-and-rate-limiting.md); consulta
 [Seguridad](../operating/security.md).
 
 ## Endpoints {#endpoints}
@@ -79,6 +81,8 @@ Las respuestas de los chat completions llevan el informe de enrutamiento.
 | `x-synapse-reasoning-effort` | El esfuerzo del tramo que sirvió, o `client` cuando la petición fijó el suyo. |
 | `x-synapse-routing-degraded` | `timeout`, `error`, `low_confidence` o `jev_unavailable`. |
 | `x-synapse-guard` | `masked` cuando una política de guardrails reescribió texto de la petición. Aparece en chat completions (con o sin streaming), embeddings, el passthrough de Gemini, el passthrough de Jev y `POST /a2a/agents/{id}`. En una chat completion sin streaming o en una respuesta unaria de `POST /a2a/agents/{id}`, también `masked` cuando el escaneo de salida reescribió la respuesta, y `blocked` cuando la bloqueó (`POST /a2a/agents/{id}` también fija `blocked` en un bloqueo de entrada `400`). Consulta [Acciones y enmascaramiento](../configuration/guardrails-policy.md#actions-and-masking) y [Escaneo de salida](../configuration/guardrails-policy.md#output-scanning). |
+| `Retry-After` | Segundos (`>= 1`) que debe esperar un cliente limitado antes de reintentar, presente en todas las respuestas `429 Too Many Requests` emitidas por [`quotas.toml`](../configuration/quotas-and-rate-limiting.md#error-responses) o `SynapseQuotaPolicy`. |
+| `x-synapse-quota-policy` | Nombre de la regla de cuota que rechazó la petición en una respuesta `429 Too Many Requests`. |
 
 ## Errores {#errors}
 
@@ -101,6 +105,8 @@ Los errores del gateway son JSON con la forma de OpenAI:
 | `400` | `content_blocked` | Una política de guardrails bloqueó la petición. `type` es `content_policy_violation` y un array `scanners` nombra los escáneres (incluidos `model_armor.<filter>`). Consulta [Respuesta de bloqueo](../configuration/guardrails-policy.md#block-response). |
 | `403` | `forbidden` | Falló la vinculación de carga de trabajo de entrada, o una [Extensión de Servicio](../configuration/service-extensions.md) denegó la petición de modelo (`PERMISSION_DENIED` en el passthrough de Gemini). |
 | `404` | `model_not_found` | El `model` no es un alias de ruta de chat (chat) ni un alias de embeddings (embeddings). |
+| `429` | `rate_limit_exceeded` | Se superó la tasa de peticiones (`requests_per_minute`), la tasa de tokens (`tokens_per_minute`) o la concurrencia activa (`max_concurrent`) en una [regla de cuota](../configuration/quotas-and-rate-limiting.md) (`RESOURCE_EXHAUSTED` con `reason = "RATE_LIMIT_EXCEEDED"` en el passthrough de Gemini). Incluye `Retry-After` y `x-synapse-quota-policy`. |
+| `429` | `insufficient_quota` | Se agotó el presupuesto móvil en USD (`hourly_usd`, `daily_usd` o `monthly_usd`) en una [regla de cuota](../configuration/quotas-and-rate-limiting.md) (`RESOURCE_EXHAUSTED` con `reason = "INSUFFICIENT_QUOTA"` en el passthrough de Gemini). Incluye `Retry-After` y `x-synapse-quota-policy`. |
 | `502` | `all_legs_failed` | Fallaron todos los tramos. Un array `failures` lista el `provider`, el `model` y el `message` de cada tramo. Consulta [Cuando fallan todos los tramos](../guides/fallback-chains.md#when-every-leg-fails). |
 | `502` | `upstream_error` | Un proveedor falló donde no era posible ningún fallback más, como el último tramo de Vertex nativo o un tramo de embeddings. |
 | `503` | `guard_unavailable` | Un clasificador Jev o una comprobación de Google Cloud Model Armor falló con `on_error = "block"` en modo `block`. Consulta [Clasificador](../configuration/guardrails-policy.md#classifier) y [Google Cloud Model Armor](../configuration/guardrails-policy.md#google-cloud-model-armor). |
@@ -322,9 +328,11 @@ Los endpoints `/internal/` no tienen autenticación. Bloquéalos en tu proxy; co
 ### `GET /.well-known/a2a-agent-catalog.json` {#get-well-knowna2a-agent-catalogjson}
 
 Lista los agentes vigentes (filtrados por [`access_policy.toml`](../configuration/access-policy.md)
-cuando está activa, y protegidos por [Extensiones de Servicio](../configuration/service-extensions.md)
-con `surface = "a2a"`, que devuelven `403` al denegar o `503` si no están disponibles) con
-`endpoint_url` y `card_url` reescritos al propio origen del gateway
+cuando está activa, protegidos por [Extensiones de Servicio](../configuration/service-extensions.md)
+con `surface = "a2a"`, que devuelven `403` al denegar o `503` si no están disponibles, y limitados
+por [`quotas.toml`](../configuration/quotas-and-rate-limiting.md), que devuelve `429` con
+`Retry-After` y `x-synapse-quota-policy`) con `endpoint_url` y `card_url` reescritos al propio
+origen del gateway
 (`SYNAPSE_PUBLIC_URL`, o derivado del encabezado `Host` validado y del esquema TLS del listener):
 
 ```json
@@ -345,14 +353,16 @@ con `surface = "a2a"`, que devuelven `403` al denegar o `503` si no están dispo
 
 Devuelve la agent card del agente con el campo `"url"` de nivel superior reescrito a
 `{gateway}/a2a/agents/{id}`, `403 Forbidden` cuando lo deniega `access_policy.toml` o una Extensión
-de Servicio, `503 Service Unavailable` cuando una Extensión de Servicio falla con
+de Servicio, `429 Too Many Requests` (`Retry-After`, `x-synapse-quota-policy`) cuando lo limita
+`quotas.toml`, `503 Service Unavailable` cuando una Extensión de Servicio falla con
 `on_error = "deny"`, o `404` con el cuerpo vacío cuando es desconocido o ha caducado.
 
 ### `GET /a2a/agents/{id}/resolve` {#get-a2aagentsidresolve}
 
 Devuelve `{"id", "endpoint_url", "card_url", "card"}` para el agente con `endpoint_url`,
 `card_url` y `card["url"]` reescritos a la URL de proxy del gateway, `403 Forbidden` cuando lo
-deniega `access_policy.toml` o una Extensión de Servicio, `503 Service Unavailable` cuando una
+deniega `access_policy.toml` o una Extensión de Servicio, `429 Too Many Requests` (`Retry-After`,
+`x-synapse-quota-policy`) cuando lo limita `quotas.toml`, `503 Service Unavailable` cuando una
 Extensión de Servicio falla con `on_error = "deny"`, o `404` con el cuerpo vacío cuando es
 desconocido o ha caducado.
 
@@ -380,6 +390,10 @@ stream SSE `text/event-stream` (límite de `4 MiB` por trama, tiempo máximo de 
   - `403 Forbidden` + `-32005` cuando `access_policy.toml` o una Extensión de Servicio con
     `surface = "a2a"` deniega el acceso del cliente a `{id}`.
   - `404 Not Found` + `-32004` cuando el `id` del agente es desconocido o ha caducado.
+  - `429 Too Many Requests` (`Retry-After`, `x-synapse-quota-policy`) + `-32004`
+    (`"quota exceeded: ..."`) cuando una [regla de cuota](../configuration/quotas-and-rate-limiting.md)
+    con `surface = "a2a"` rechaza la llamada (registra `status = "rate_limited"` en la fila
+    `a2a_call` del registro de costes).
   - `400 Bad Request` (`x-synapse-guard: blocked`) + `-32001` en bloqueo por política de entrada;
     `200 OK` (`x-synapse-guard: blocked`) + `-32001` en bloqueo de salida unaria; trama SSE
     terminal `-32001` en bloqueo de salida en streaming.
@@ -430,7 +444,9 @@ Elimina el registro del servidor. Devuelve `204 No Content` existiera o no `name
 Lista los servidores MCP vigentes que el cliente tiene permitido usar según `access_policy.toml`
 (tras ejecutar cualquier [Extensión de Servicio](../configuration/service-extensions.md) con
 `surface = "mcp"`, que devuelve `403 Forbidden` si deniega o `503 Service Unavailable` con
-`on_error = "deny"`), reescribiendo cada `endpoint_url` a `{gateway}/mcp/{name}`
+`on_error = "deny"`, y las [reglas de cuota](../configuration/quotas-and-rate-limiting.md) con
+`surface = "mcp"`, que devuelven `429 Too Many Requests` con `Retry-After` y
+`x-synapse-quota-policy`), reescribiendo cada `endpoint_url` a `{gateway}/mcp/{name}`
 (`SYNAPSE_PUBLIC_URL`, o `Host` validado + esquema TLS del listener) sin exponer nunca las URLs
 upstream, `policy` ni los `headers` de salida:
 
@@ -470,7 +486,10 @@ encima de `16 MiB`, `400 Bad Request` ante segmentos `{server}` mal formados o e
   - `-32003`: acceso denegado por RBAC o por una Extensión de Servicio con `surface = "mcp"` (`tools/list` o `tools/call`).
   - `-32001`: argumentos de entrada o salida de la herramienta bloqueados por `guardrails.toml` (`data.type = "content_policy_violation"`).
   - `-32002`: clasificador Jev o Google Cloud Model Armor no disponible con `on_error = "block"`, o Extensión de Servicio no disponible con `on_error = "deny"`.
-  - `-32004`: servidor MCP desconocido o caducado (`"Unknown or expired MCP server '<server>'"`).
+  - `-32004`: servidor MCP desconocido o caducado (`"Unknown or expired MCP server '<server>'"`), o
+    cuota superada en `tools/list` o `tools/call` (`"quota exceeded: ..."`; las llamadas
+    `tools/call` rechazadas también registran `status = "rate_limited"` en la fila `mcp_call` del
+    registro de costes).
   - `-32603`: servidor MCP upstream no disponible o con timeout (`"upstream MCP server unavailable"`).
 - Registra métricas `synapse_mcp_*` y `synapse_rbac_decisions_total` y escribe filas `mcp_call` en
   el [registro de costes](../guides/cost-ledger.md). Consulta
@@ -501,6 +520,7 @@ Devuelve `200 OK` con un resumen JSON `ReloadSummary` cuando el intercambio tien
   "guardrail_policies": 3,
   "access_rules": 2,
   "extensions": 1,
+  "quota_rules": 4,
   "mcp_servers": 2,
   "a2a_agents": 1
 }

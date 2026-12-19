@@ -119,6 +119,10 @@ fn test_config_in_dir(dir: &Path, openai_base_url: &str, extra_env: &[(&str, &st
             "SYNAPSE_EXTENSIONS_PATH".to_string(),
             dir.join("extensions.toml").display().to_string(),
         ),
+        (
+            "SYNAPSE_QUOTAS_PATH".to_string(),
+            dir.join("quotas.toml").display().to_string(),
+        ),
     ]);
     for (k, v) in extra_env {
         env.insert((*k).to_string(), (*v).to_string());
@@ -1449,6 +1453,7 @@ async fn k8s_crd_watch_controller_reconciles_all_five_crds_over_tls_with_token_r
             }
         })],
     );
+    k8s_state.set_list("synapsequotapolicies", "1", vec![]);
 
     let k8s_router = Router::new()
         .route(

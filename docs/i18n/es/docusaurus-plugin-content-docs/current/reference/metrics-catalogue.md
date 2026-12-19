@@ -90,12 +90,13 @@ cuentan las peticiones con éxito, y la duración cubre únicamente el tramo que
   `text/event-stream` (o fallos previos al agente en peticiones de streaming).
 - `outcome` es `ok`, `denied` (rechazada por
   [`access_policy.toml`](../configuration/access-policy.md) o
-  [`extensions.toml`](../configuration/service-extensions.md)), `rpc_error` (el agente devolvió un
-  objeto `error` JSON-RPC), `blocked` (rechazada por guardrails de entrada o salida, clasificador o
-  Model Armor no disponible, o extensión de servicio no disponible) o `upstream_error` (fallo de
-  transporte, cuerpo o trama demasiado grande o estado HTTP distinto de `2xx` del agente). En
-  streams SSE, ambas métricas se registran una sola vez cuando el stream termina, se bloquea o se
-  desconecta.
+  [`extensions.toml`](../configuration/service-extensions.md)), `rate_limited` (rechazada por
+  [`quotas.toml`](../configuration/quotas-and-rate-limiting.md) o `SynapseQuotaPolicy`),
+  `rpc_error` (el agente devolvió un objeto `error` JSON-RPC), `blocked` (rechazada por guardrails
+  de entrada o salida, clasificador o Model Armor no disponible, o extensión de servicio no
+  disponible) o `upstream_error` (fallo de transporte, cuerpo o trama demasiado grande o estado
+  HTTP distinto de `2xx` del agente). En streams SSE, ambas métricas se registran una sola vez
+  cuando el stream termina, se bloquea o se desconecta.
 
 Consulta [Descubrimiento y proxy](../synapse-family/a2a/discovery.md#post-a2aagentsid).
 
@@ -108,7 +109,8 @@ Consulta [Descubrimiento y proxy](../synapse-family/a2a/discovery.md#post-a2aage
 
 - `server` es el nombre del servidor MCP de `/mcp/{server}`, y `tool` es el nombre de la
   herramienta MCP en `tools/call` o `"_list"` en `tools/list`.
-- `outcome` es `ok`, `denied` (rechazada por `access_policy.toml` o `extensions.toml`), `blocked`
+- `outcome` es `ok`, `denied` (rechazada por `access_policy.toml` o `extensions.toml`),
+  `rate_limited` (rechazada por `quotas.toml` o `SynapseQuotaPolicy`), `blocked`
   (rechazada por guardrails de entrada o salida, o clasificador / Model Armor no disponible),
   `rpc_error` (el upstream devolvió un `ErrorData` MCP o un `CallToolResult` con `is_error = true`)
   o `upstream_error` (fallo de transporte, conexión, timeout o extensión de servicio no disponible).
@@ -136,6 +138,22 @@ Se registra siempre que [`access_policy.toml`](../configuration/access-policy.md
 - `surface` es `model`, `mcp` o `a2a`; `mode` es `webhook` o `envoy_http`.
 - `outcome` es `allow`, `deny`, `error_allow` (fallo con `on_error = "allow"`) o `error_deny`
   (fallo con `on_error = "deny"`).
+
+### Limitación de tasa y cuotas {#rate-limiting-and-quotas}
+
+| Métrica | Tipo | Unidad | Etiquetas |
+|---|---|---|---|
+| `synapse_quota_decisions_total` | Counter | decisiones | `policy`, `surface`, `dimension`, `outcome` |
+| `synapse_quota_sync_total` | Counter | sincronizaciones | `outcome` |
+
+- `synapse_quota_decisions_total` se registra siempre que
+  [`quotas.toml`](../configuration/quotas-and-rate-limiting.md) o `SynapseQuotaPolicy` está activa
+  (`is_enforcing() == true`). `surface` es `model`, `mcp` o `a2a`; cuando `outcome` es `allowed`,
+  `policy` es `"_all"` y `dimension` es `ok`; cuando `outcome` es `rejected`, `policy` es el `name`
+  de la regla que rechazó la petición y `dimension` es `rpm`, `tpm`, `concurrent`, `hourly_usd`,
+  `daily_usd` o `monthly_usd`.
+- `synapse_quota_sync_total` cuenta los intentos en segundo plano de sincronización del gasto de la
+  flota con `SpendSource` en Postgres (`SYNAPSE_QUOTA_SYNC_SECS`); `outcome` es `ok` o `error`.
 
 ### Guardrails {#guardrails}
 

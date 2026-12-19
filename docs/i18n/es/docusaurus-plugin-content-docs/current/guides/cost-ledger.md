@@ -49,13 +49,14 @@ El gateway crea la tabla `usage_events` al arrancar, en SQLite y en Postgres:
 | `id` | Id de la fila. |
 | `ts` | Cuándo terminó la petición, en UTC. SQLite lo guarda como texto RFC 3339. |
 | `tenant`, `workspace`, `user_id`, `thread_id`, `message_id` | Atribución a partir de los encabezados de la petición (o claims verificadas de autenticación, más cualquier enriquecimiento de `tenant` / `workspace` / `user` aplicado por una [Extensión de Servicio](../configuration/service-extensions.md#context-enrichment) con `allow_context_override = true` en las superficies de Modelos, MCP y A2A); consulta [Atribución por tenant](tenant-attribution.md). |
+| `agent_id` | Identidad de carga de trabajo atestiguada criptográficamente (`spiffe://...` del certificado cliente X.509-SVID mTLS o `act.sub` de tokens STS / DPoP RFC 8693; nunca se rellena desde encabezados no verificados ni la sobrescriben las Extensiones de Servicio). También la agrega `PostgresLedger` (`SpendSource`) para sincronizar cuotas móviles de gasto en USD en toda la flota (`SYNAPSE_QUOTA_SYNC_SECS`); consulta [Cuotas y limitación de tasa](../configuration/quotas-and-rate-limiting.md#postgres-fleet-spend-sync). |
 | `route` | La ruta o el alias de embeddings al que llamó el cliente, `a2a:<id>` en llamadas A2A mediante proxy, o `mcp:<server>` en llamadas gobernadas a herramientas MCP. |
 | `provider`, `model` | El tramo que sirvió la petición, `a2a` / `<id>` para llamadas A2A, `mcp` / `<server>/<tool>` para llamadas a herramientas MCP, o `guard` / `typesafe` para las filas de guardrails. |
 | `lane` | `standard`, `native`, `jev`, `embedding`, `passthrough`, `a2a`, `mcp` o `guard`. |
 | `input_tokens`, `output_tokens` | Número de tokens informado por el proveedor. |
 | `cost_usd` | Coste calculado a partir de `pricing.toml`. Consulta [Precios](../configuration/pricing.md#how-cost-is-computed). |
 | `request_id` | El id de la petición, compartido por todas las filas que escribe una misma petición. |
-| `status` | `ok`, `denied` (para peticiones `a2a_call` y `mcp_call` denegadas por RBAC o por una [Extensión de Servicio](../configuration/service-extensions.md)), `blocked` (para comprobaciones de guardrails / Model Armor, llamadas A2A y herramientas MCP bloqueadas), o `error` para streams, llamadas passthrough, extensiones de servicio o guardrails no disponibles y errores upstream o RPC de MCP/A2A. |
+| `status` | `ok`, `denied` (para peticiones `a2a_call` y `mcp_call` denegadas por RBAC o por una [Extensión de Servicio](../configuration/service-extensions.md)), `rate_limited` (para peticiones `a2a_call` y `mcp_call` rechazadas por [cuotas](../configuration/quotas-and-rate-limiting.md)), `blocked` (para comprobaciones de guardrails / Model Armor, llamadas A2A y herramientas MCP bloqueadas), o `error` para streams, llamadas passthrough, extensiones de servicio o guardrails no disponibles y errores upstream o RPC de MCP/A2A. |
 | `user_task_type`, `ai_task_type` | Clasificación de la tarea; consulta [Tipos de tarea de IA](tenant-attribution.md#ai-task-types). |
 
 ## Destinos {#sinks}
@@ -104,6 +105,7 @@ Los destinos Pub/Sub y SNS publican un evento JSON por fila, en camelCase, con e
 {
   "namespace": "my-team",
   "workspace": "onboarding",
+  "agentId": "spiffe://prod.acme.internal/ns/finance/sa/worker",
   "requestId": "0f8e5c1e-2d1b-4c7a-9a55-3f0c6f7d9b21",
   "timestamp": "2026-09-28T10:00:00Z",
   "type": "usage",
@@ -120,7 +122,7 @@ Los destinos Pub/Sub y SNS publican un evento JSON por fila, en camelCase, con e
 }
 ```
 
-`workspace`, `user`, `threadId`, `messageId` y `userTaskType` solo aparecen cuando tienen
+`workspace`, `user`, `agentId`, `threadId`, `messageId` y `userTaskType` solo aparecen cuando tienen
 valor. `op` indica qué produjo el evento: `chat` para un chat completion o una llamada
 passthrough de Gemini, `embedding`, `route_decision` para una decisión del router Jev,
 `guard_input` para un bloqueo de escáner de guardrail de entrada, `guard_classifier` para una

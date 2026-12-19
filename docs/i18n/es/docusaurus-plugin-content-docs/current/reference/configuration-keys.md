@@ -15,8 +15,8 @@ Watch de CRDs de Kubernetes (`SYNAPSE_K8S_WATCH=true`, configurado con `SYNAPSE_
 `SYNAPSE_K8S_NAMESPACE`, `SYNAPSE_K8S_TOKEN_PATH` y `SYNAPSE_K8S_CA_PATH`), y drena limpiamente al
 recibir `SIGTERM` dentro de `SYNAPSE_SHUTDOWN_TIMEOUT_SECS`; consulta
 [Kubernetes y recarga en caliente](../deployment/kubernetes-and-hot-reload.md). Salvo en
-`access_policy.toml`, `extensions.toml` y `[guardrails.<name>.model_armor]` (que usan
-`deny_unknown_fields` y rechazan claves desconocidas), las claves que el gateway no
+`access_policy.toml`, `extensions.toml`, `quotas.toml` y `[guardrails.<name>.model_armor]` (que
+usan `deny_unknown_fields` y rechazan claves desconocidas), las claves que el gateway no
 conoce se ignoran sin error, así que una clave opcional mal escrita no tiene ningún efecto sin que
 nada te avise.
 
@@ -33,6 +33,7 @@ nada te avise.
 | `mcp.toml` | `SYNAPSE_MCP_PATH` | `config/mcp.toml` | El registro MCP arranca vacío (salvo que lo pueblen CRDs `SynapseMcpServer`). |
 | `access_policy.toml` | `SYNAPSE_ACCESS_POLICY_PATH` | `config/access_policy.toml` | Permisivo con `SYNAPSE_ACCESS_POLICY_MODE=optional` (por defecto) o `disabled` salvo que exista un CRD `SynapseAccessPolicy`; se niega a arrancar con `required` si no existe ni archivo ni CRD. |
 | `extensions.toml` | `SYNAPSE_EXTENSIONS_PATH` | `config/extensions.toml` | Arranca sin extensiones con `SYNAPSE_EXTENSIONS_MODE=optional` (por defecto) o `disabled`; se niega a arrancar con `required` (y falla en cerrado ante enlaces simbólicos rotos, directorios o errores de permisos). |
+| `quotas.toml` | `SYNAPSE_QUOTAS_PATH` | `config/quotas.toml` | Arranca sin límites de tasa ni cuotas con `SYNAPSE_QUOTAS_MODE=optional` (por defecto) o `disabled` salvo que exista un CRD `SynapseQuotaPolicy`; se niega a arrancar con `required` si no existe ni archivo ni CRD (y falla en cerrado ante enlaces simbólicos rotos, directorios o errores de permisos). Consulta [Cuotas y limitación de tasa](../configuration/quotas-and-rate-limiting.md). |
 
 Un archivo que existe pero no se puede analizar, o que no supera la validación, detiene el
 gateway al arrancar (o rechaza una recarga en caliente candidata con `422 Unprocessable Entity`
@@ -314,4 +315,52 @@ timeout_ms = 1000
 on_error = "deny"
 allow_context_override = false
 headers = { Authorization = "Bearer ${OPA_TOKEN}" }
+```
+
+## `quotas.toml` {#quotastoml}
+
+Límites declarativos de tasa, topes de concurrencia activa y cuotas móviles de gasto en USD en las
+superficies de Modelos, MCP y A2A. Usa `deny_unknown_fields`, de modo que las claves desconocidas
+detienen el arranque. Consulta
+[Cuotas y limitación de tasa](../configuration/quotas-and-rate-limiting.md).
+
+### `[[quotas]]` {#quotas}
+
+Toda regla debe definir al menos un límite (`requests_per_minute`, `max_concurrent`,
+`tokens_per_minute`, `hourly_usd`, `daily_usd` o `monthly_usd`).
+
+| Clave | Tipo | Obligatoria | Por defecto | Descripción |
+|---|---|---|---|---|
+| `name` | string | Sí | — | Identificador único de la regla en `quotas.toml` y CRDs `SynapseQuotaPolicy` (`1..=128` bytes ASCII `[A-Za-z0-9._-]`, distinto de `.` y `..`). |
+| `scope_by` | string | No | `"tenant"` | `"tenant"`, `"agent"`, `"user"` o `"global"` (alias camelCase `scopeBy`). |
+| `surfaces` | array of strings | No | `["model", "mcp", "a2a"]` | Subconjunto no vacío de `["model", "mcp", "a2a"]`. |
+| `tenants` | array of strings | No | cualquier tenant | Lista no vacía de `"*"` o IDs exactos de tenant (se rechaza `[]`). |
+| `agents` | array of strings | No | cualquier cliente | Lista no vacía de patrones `"*"`, `"spiffe://<trust-domain>"` o `"spiffe://<trust-domain>/<path-glob>"` seguros por dominio de confianza comparados con `ctx.agent_id` verificado (se rechaza `[]`). |
+| `users` | array of strings | No | cualquier usuario | Lista no vacía de `"*"` o IDs exactos de usuario (se rechaza `[]`). |
+| `routes` | array of strings | No | cualquier ruta (salvo que exista otro filtro de destino) | Lista no vacía de `"*"`, nombres exactos de ruta/modelo o globs `"<prefijo>*"` en `surface = "model"` (se rechaza `[]`). |
+| `mcp_servers` | array of strings | No | cualquier servidor (salvo que exista otro filtro de destino) | Lista no vacía de `"*"`, nombres exactos de servidor o globs `"<prefijo>*"` en `surface = "mcp"` (alias camelCase `mcpServers`; se rechaza `[]`). |
+| `a2a_agents` | array of strings | No | cualquier agente (salvo que exista otro filtro de destino) | Lista no vacía de `"*"`, IDs exactos de agente o globs `"<prefijo>*"` en `surface = "a2a"` (alias camelCase `a2aAgents`; se rechaza `[]`). |
+| `requests_per_minute` | integer | No | — | Tasa sostenida de recarga de peticiones por minuto (`>= 1`; alias `requestsPerMinute`). |
+| `burst_requests` | integer | No | `requests_per_minute` | Techo de ráfaga del token bucket de peticiones (`>= 1`, requiere `requests_per_minute`; alias `burstRequests`). |
+| `max_concurrent` | integer | No | — | Máximo de peticiones o streams simultáneos en curso (`>= 1`; alias `maxConcurrent`). |
+| `tokens_per_minute` | integer | No | — | Tasa sostenida de recarga de tokens por minuto en `surface = "model"` (`>= 1`; alias `tokensPerMinute`). |
+| `burst_tokens` | integer | No | `tokens_per_minute` | Techo de ráfaga del token bucket de tokens (`>= 1`, requiere `tokens_per_minute`; alias `burstTokens`). |
+| `hourly_usd` | float | No | — | Techo móvil de gasto en USD de 1 hora (`> 0.0`, finito; alias `hourlyUsd`). |
+| `daily_usd` | float | No | — | Techo móvil de gasto en USD de 24 horas (`> 0.0`, finito; alias `dailyUsd`). |
+| `monthly_usd` | float | No | — | Techo móvil de gasto en USD de 30 días (`> 0.0`, finito; alias `monthlyUsd`). |
+
+```toml title="config/quotas.toml"
+[[quotas]]
+name = "tenant-standard"
+scope_by = "tenant"
+surfaces = ["model", "mcp", "a2a"]
+tenants = ["*"]
+requests_per_minute = 120
+burst_requests = 150
+max_concurrent = 16
+tokens_per_minute = 200000
+burst_tokens = 250000
+hourly_usd = 10.0
+daily_usd = 100.0
+monthly_usd = 1500.0
 ```

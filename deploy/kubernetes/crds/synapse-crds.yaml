@@ -598,3 +598,176 @@ spec:
                   type: object
                   description: Optional inline A2A Agent Card JSON object; when omitted, fetched from cardUrl or {endpointUrl}/.well-known/agent.json.
                   x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: synapsequotapolicies.synapse.sustentabilitas.io
+spec:
+  group: synapse.sustentabilitas.io
+  scope: Namespaced
+  names:
+    plural: synapsequotapolicies
+    singular: synapsequotapolicy
+    kind: SynapseQuotaPolicy
+    listKind: SynapseQuotaPolicyList
+    shortNames:
+      - squota
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required:
+            - spec
+          properties:
+            spec:
+              type: object
+              description: Declarative rate limiting and rolling USD spend quotas served by synapse-gateway.
+              properties:
+                rules:
+                  type: array
+                  description: Ordered quota rules appended in deterministic (namespace, metadata.name) order.
+                  items:
+                    type: object
+                    required:
+                      - name
+                    properties:
+                      name:
+                        type: string
+                        minLength: 1
+                        maxLength: 128
+                        description: Unique quota rule identifier across quotas.toml and SynapseQuotaPolicy CRDs.
+                      scopeBy:
+                        type: string
+                        enum:
+                          - tenant
+                          - agent
+                          - user
+                          - global
+                      scope_by:
+                        type: string
+                        enum:
+                          - tenant
+                          - agent
+                          - user
+                          - global
+                      surfaces:
+                        type: array
+                        minItems: 1
+                        items:
+                          type: string
+                          enum:
+                            - model
+                            - mcp
+                            - a2a
+                      tenants:
+                        type: array
+                        minItems: 1
+                        items:
+                          type: string
+                          minLength: 1
+                      agents:
+                        type: array
+                        minItems: 1
+                        items:
+                          type: string
+                          minLength: 1
+                      users:
+                        type: array
+                        minItems: 1
+                        items:
+                          type: string
+                          minLength: 1
+                      routes:
+                        type: array
+                        minItems: 1
+                        items:
+                          type: string
+                          minLength: 1
+                      mcpServers:
+                        type: array
+                        minItems: 1
+                        items:
+                          type: string
+                          minLength: 1
+                      mcp_servers:
+                        type: array
+                        minItems: 1
+                        items:
+                          type: string
+                          minLength: 1
+                      a2aAgents:
+                        type: array
+                        minItems: 1
+                        items:
+                          type: string
+                          minLength: 1
+                      a2a_agents:
+                        type: array
+                        minItems: 1
+                        items:
+                          type: string
+                          minLength: 1
+                      requestsPerMinute:
+                        type: integer
+                        minimum: 1
+                      requests_per_minute:
+                        type: integer
+                        minimum: 1
+                      burstRequests:
+                        type: integer
+                        minimum: 1
+                      burst_requests:
+                        type: integer
+                        minimum: 1
+                      maxConcurrent:
+                        type: integer
+                        minimum: 1
+                      max_concurrent:
+                        type: integer
+                        minimum: 1
+                      tokensPerMinute:
+                        type: integer
+                        minimum: 1
+                      tokens_per_minute:
+                        type: integer
+                        minimum: 1
+                      burstTokens:
+                        type: integer
+                        minimum: 1
+                      burst_tokens:
+                        type: integer
+                        minimum: 1
+                      hourlyUsd:
+                        type: number
+                        minimum: 0
+                        exclusiveMinimum: true
+                        description: Rolling 1-hour USD spend ceiling (> 0.0).
+                      hourly_usd:
+                        type: number
+                        minimum: 0
+                        exclusiveMinimum: true
+                        description: Snake-case alias for hourlyUsd (> 0.0).
+                      dailyUsd:
+                        type: number
+                        minimum: 0
+                        exclusiveMinimum: true
+                        description: Rolling 24-hour USD spend ceiling (> 0.0).
+                      daily_usd:
+                        type: number
+                        minimum: 0
+                        exclusiveMinimum: true
+                        description: Snake-case alias for dailyUsd (> 0.0).
+                      monthlyUsd:
+                        type: number
+                        minimum: 0
+                        exclusiveMinimum: true
+                        description: Rolling 30-day USD spend ceiling (> 0.0).
+                      monthly_usd:
+                        type: number
+                        minimum: 0
+                        exclusiveMinimum: true
+                        description: Snake-case alias for monthlyUsd (> 0.0).

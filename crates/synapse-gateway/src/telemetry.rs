@@ -68,6 +68,8 @@ pub struct GatewayMetrics {
     config_reloads: Counter<u64>,
     config_revision: Gauge<u64>,
     config_last_reload_timestamp: Gauge<u64>,
+    quota_decisions: Counter<u64>,
+    quota_syncs: Counter<u64>,
 }
 
 impl Default for GatewayMetrics {
@@ -145,6 +147,8 @@ impl GatewayMetrics {
             config_last_reload_timestamp: meter
                 .u64_gauge("synapse_config_last_reload_timestamp_seconds")
                 .build(),
+            quota_decisions: meter.u64_counter("synapse_quota_decisions_total").build(),
+            quota_syncs: meter.u64_counter("synapse_quota_sync_total").build(),
         }
     }
 
@@ -516,6 +520,31 @@ impl GatewayMetrics {
             }
         }
     }
+
+    /// One quota admission evaluation across Model, MCP, or A2A surfaces.
+    pub fn quota_decision(
+        &self,
+        policy: &str,
+        surface: &'static str,
+        dimension: &'static str,
+        outcome: &'static str,
+    ) {
+        self.quota_decisions.add(
+            1,
+            &[
+                KeyValue::new("policy", policy.to_string()),
+                KeyValue::new("surface", surface),
+                KeyValue::new("dimension", dimension),
+                KeyValue::new("outcome", outcome),
+            ],
+        );
+    }
+
+    /// One background fleet-spend synchronization attempt (`"ok"` or `"error"`).
+    pub fn quota_sync(&self, outcome: &'static str) {
+        self.quota_syncs
+            .add(1, &[KeyValue::new("outcome", outcome)]);
+    }
 }
 
 fn lane_label(lane: &Lane) -> &'static str {
@@ -682,6 +711,8 @@ mod tests {
         m.extension_call("opa-policy", "mcp", "webhook", "allow", 0.015);
         m.model_armor_call("enterprise", "input", "pass", 0.042);
         m.config_reload("boot", "ok", Some(1), Some(1_700_000_000));
+        m.quota_decision("_all", "model", "ok", "allowed");
+        m.quota_sync("ok");
     }
 
     #[cfg(feature = "server")]
@@ -958,6 +989,29 @@ mod tests {
             r#"synapse_config_reloads_total{outcome="error",trigger="fs_watch"} 1"#,
             "synapse_config_revision 2",
             "synapse_config_last_reload_timestamp_seconds 1700000042",
+        ] {
+            assert!(
+                text.lines().any(|l| l == expected),
+                "missing `{expected}` in:\n{text}"
+            );
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn quota_decision_and_sync_instruments_export_prometheus_names() {
+        let (m, exporter) = test_metrics();
+        m.quota_decision("_all", "model", "ok", "allowed");
+        m.quota_decision("tenant-standard", "mcp", "rpm", "rejected");
+        m.quota_sync("ok");
+        m.quota_sync("error");
+        let text = scrape(&exporter);
+
+        for expected in [
+            r#"synapse_quota_decisions_total{dimension="ok",outcome="allowed",policy="_all",surface="model"} 1"#,
+            r#"synapse_quota_decisions_total{dimension="rpm",outcome="rejected",policy="tenant-standard",surface="mcp"} 1"#,
+            r#"synapse_quota_sync_total{outcome="ok"} 1"#,
+            r#"synapse_quota_sync_total{outcome="error"} 1"#,
         ] {
             assert!(
                 text.lines().any(|l| l == expected),

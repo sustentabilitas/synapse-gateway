@@ -31,6 +31,7 @@ use crate::ledger::LedgerHandle;
 use crate::pricing::PricingTable;
 use crate::providers::vertex_auth::VertexAuth;
 use crate::providers::{unsatisfiable_providers, Catalog};
+use crate::quotas::{QuotaPolicy, QuotaRuleConfig};
 use crate::rbac::{AccessPolicy, AccessRuleConfig};
 use crate::routing::embeddings::{EmbeddingEntry, EmbeddingRouteTable};
 use crate::routing::executor::StreamTimeouts;
@@ -76,6 +77,7 @@ pub struct ReloadSummary {
     pub guardrail_policies: usize,
     pub access_rules: usize,
     pub extensions: usize,
+    pub quota_rules: usize,
     pub mcp_servers: usize,
     pub a2a_agents: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -135,6 +137,8 @@ pub struct ConfigOverlay {
     pub guardrail_policies: BTreeMap<String, Policy>,
     pub has_access_policy: bool,
     pub access_rules: Vec<AccessRuleConfig>,
+    pub has_quota_policy: bool,
+    pub quota_rules: Vec<QuotaRuleConfig>,
     pub mcp_servers: BTreeMap<String, synapse_mcp::McpRegistration>,
     pub a2a_agents: BTreeMap<String, DeclarativeA2aEntry>,
 }
@@ -193,6 +197,7 @@ struct ParsedCandidateInputs {
     harnesses: HarnessRouteTable,
     access_policy: AccessPolicy,
     extensions: ExtensionChain,
+    quota_policy: QuotaPolicy,
     mcp_registrations: Vec<synapse_mcp::McpRegistration>,
     a2a_entries: BTreeMap<String, DeclarativeA2aEntry>,
 }
@@ -279,6 +284,7 @@ impl ReloadCoordinator {
                     .embed_default_input_per_mtok(build_config.embed_default_input_per_mtok)
                     .access_policy(parsed.access_policy)
                     .extensions(parsed.extensions)
+                    .quota_policy(Arc::new(parsed.quota_policy))
                     .metrics(build_metrics);
 
                 if needs_model_armor_auth && !has_vertex_native {
@@ -344,6 +350,7 @@ impl ReloadCoordinator {
             guardrail_policies = summary.guardrail_policies,
             access_rules = summary.access_rules,
             extensions = summary.extensions,
+            quota_rules = summary.quota_rules,
             mcp_servers = summary.mcp_servers,
             a2a_agents = summary.a2a_agents,
             "initial configuration loaded"
@@ -408,6 +415,7 @@ impl ReloadCoordinator {
                     guardrail_policies = summary.guardrail_policies,
                     access_rules = summary.access_rules,
                     extensions = summary.extensions,
+                    quota_rules = summary.quota_rules,
                     mcp_servers = summary.mcp_servers,
                     a2a_agents = summary.a2a_agents,
                     "configuration reloaded"
@@ -506,6 +514,7 @@ impl ReloadCoordinator {
                     harnesses: Arc::new(parsed.harnesses),
                     access_policy: Arc::new(parsed.access_policy),
                     extensions: Arc::new(parsed.extensions),
+                    quota_policy: Arc::new(parsed.quota_policy),
                 });
 
                 let a2a_vec: Vec<DeclarativeA2aEntry> = parsed.a2a_entries.into_values().collect();
@@ -536,6 +545,7 @@ impl ReloadCoordinator {
             guardrail_policies: snap.guardrail_policies_count(),
             access_rules: snap.access_rules_count(),
             extensions: snap.extensions_count(),
+            quota_rules: snap.quota_rules_count(),
             mcp_servers: self.mcp_registry.list().len(),
             a2a_agents: self.a2a_registry.list().len(),
             last_error,
@@ -683,6 +693,11 @@ fn build_candidate_inputs(
         &config.env,
     )?;
 
+    let quota_overlay = (overlay.has_quota_policy || !overlay.quota_rules.is_empty())
+        .then_some(overlay.quota_rules);
+    let quota_policy =
+        QuotaPolicy::from_file_and_overlay(config.quotas_mode, &config.quotas_path, quota_overlay)?;
+
     let mut mcp_map: BTreeMap<String, synapse_mcp::McpRegistration> = BTreeMap::new();
     if let Some(raw) = read_optional_file(&config.mcp_path, "mcp seed file")? {
         let parsed = synapse_mcp::parse_seed_toml_with_env(&raw, &config.env)
@@ -794,6 +809,7 @@ fn build_candidate_inputs(
         harnesses,
         access_policy,
         extensions,
+        quota_policy,
         mcp_registrations,
         a2a_entries,
     })
@@ -982,9 +998,9 @@ fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-/// Compute a deterministic, length-prefixed fingerprint over all 9 reloadable
+/// Compute a deterministic, length-prefixed fingerprint over all 10 reloadable
 /// configuration file paths (`routes`, `pricing`, `harnesses`, `ai_task_types`,
-/// `guardrails`, `a2a`, `mcp`, `access_policy`, `extensions`), distinguishing
+/// `guardrails`, `a2a`, `mcp`, `access_policy`, `extensions`, `quotas`), distinguishing
 /// `truly_absent`, `present(bytes)`, and `io_error(kind, msg)`.
 ///
 /// Follows symlinks via `std::fs::read` so Kubernetes ConfigMap `..data` atomic
@@ -1000,6 +1016,7 @@ pub fn compute_files_fingerprint(config: &Config) -> Vec<u8> {
         &config.mcp_path,
         &config.access_policy_path,
         &config.extensions_path,
+        &config.quotas_path,
     ];
 
     let mut out = Vec::with_capacity(512);
@@ -1168,6 +1185,10 @@ mod tests {
             (
                 "SYNAPSE_EXTENSIONS_PATH".to_string(),
                 dir.join("extensions.toml").display().to_string(),
+            ),
+            (
+                "SYNAPSE_QUOTAS_PATH".to_string(),
+                dir.join("quotas.toml").display().to_string(),
             ),
         ]);
         for (k, v) in extra_env {
@@ -1416,11 +1437,12 @@ card_url = "{}/stale/card.json"
         assert_eq!(st_body["guardrail_policies"], 1);
         assert_eq!(st_body["access_rules"], 1);
         assert_eq!(st_body["extensions"], 1);
+        assert_eq!(st_body["quota_rules"], 0);
         assert_eq!(st_body["mcp_servers"], 3); // 2 declarative + 1 runtime
         assert_eq!(st_body["a2a_agents"], 3); // 2 declarative + 1 runtime
         assert!(st_body.get("last_error").is_none());
 
-        // Update all 9 config files on disk (including adding ModelArmor when startup had none
+        // Update all 10 config files on disk (including adding ModelArmor when startup had none
         // and VERTEX_PROJECT_ID was unset!).
         std::fs::write(
             dir.path().join("routes.toml"),
@@ -1517,6 +1539,17 @@ surfaces = ["mcp", "a2a"]
         )
         .unwrap();
         std::fs::write(
+            dir.path().join("quotas.toml"),
+            r#"
+[[quotas]]
+name = "tenant-std"
+scope_by = "tenant"
+requests_per_minute = 120
+daily_usd = 50.0
+"#,
+        )
+        .unwrap();
+        std::fs::write(
             dir.path().join("mcp.toml"),
             r#"
 [[mcp_servers]]
@@ -1553,6 +1586,7 @@ policy = "ma_pol"
         assert_eq!(reload_json["guardrail_policies"], 2);
         assert_eq!(reload_json["access_rules"], 2);
         assert_eq!(reload_json["extensions"], 2);
+        assert_eq!(reload_json["quota_rules"], 1);
         assert_eq!(reload_json["mcp_servers"], 2); // erp + runtime-mcp (legacy-crm pruned!)
         assert_eq!(reload_json["a2a_agents"], 2); // ghg + runtime-a2a (stale-agent pruned!)
         assert!(reload_json.get("last_error").is_none());
@@ -2582,5 +2616,166 @@ card_url = "{}/redirect-card.json"
                 .expect("pre-signaled sighup listener exited immediately")
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn quotas_toml_hot_reload_preserves_live_tracker_and_rolls_back_422_on_malformed_quotas()
+    {
+        use crate::gateway::RequestCtx;
+        use crate::quotas::{QuotaCheck, QuotaDimension, QuotaSurface, QuotaTarget};
+
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("routes.toml"),
+            "[routes.\"fast\"]\nlegs = [{ provider = \"qwen\", model = \"qwen-max\" }]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("pricing.toml"),
+            "[\"qwen:qwen-max\"]\ninput = 1.0\noutput = 2.0\n",
+        )
+        .unwrap();
+
+        let cfg = base_config(dir.path(), &[("SYNAPSE_GUARDRAILS", "optional")]);
+        let fp_absent = compute_files_fingerprint(&cfg);
+
+        std::fs::write(
+            dir.path().join("quotas.toml"),
+            r#"
+[[quotas]]
+name = "tenant-daily"
+scope_by = "tenant"
+daily_usd = 1.0
+"#,
+        )
+        .unwrap();
+        let fp_present = compute_files_fingerprint(&cfg);
+        assert_ne!(
+            fp_absent, fp_present,
+            "compute_files_fingerprint must watch quotas_path"
+        );
+
+        let overlay = Arc::new(MockOverlaySource {
+            state: Mutex::new(ConfigOverlay::default()),
+        });
+        let coordinator = ReloadCoordinator::bootstrap(
+            cfg.clone(),
+            test_ledger(),
+            GatewayMetrics::noop(),
+            Some(overlay.clone()),
+        )
+        .await
+        .unwrap();
+        let admin_app = reload_admin_router(coordinator.clone());
+
+        let (st_code, st_body) = send_json(&admin_app, "GET", "/internal/reload/status").await;
+        assert_eq!(st_code, StatusCode::OK);
+        assert_eq!(st_body["quota_rules"], 1);
+
+        let ctx = RequestCtx {
+            tenant: Some("acme".into()),
+            ..Default::default()
+        };
+        let check = QuotaCheck {
+            surface: QuotaSurface::Model,
+            default_tenant: "acme",
+            ctx: &ctx,
+            target: QuotaTarget {
+                route: Some("fast"),
+                ..Default::default()
+            },
+            estimated_input_tokens: 10,
+        };
+
+        // Record $1.20 spend under initial $1.00 daily_usd cap -> next call blocked!
+        {
+            let snap1 = coordinator.gateway().snapshot();
+            let mut lease = coordinator
+                .gateway()
+                .quota_tracker()
+                .acquire(snap1.quota_policy(), &check)
+                .unwrap();
+            lease.record_usage(100, 1.20);
+        }
+        let rej1 = coordinator
+            .gateway()
+            .quota_tracker()
+            .acquire(&coordinator.gateway().quota_policy(), &check)
+            .unwrap_err();
+        assert_eq!(rej1.dimension, QuotaDimension::DailyUsd);
+
+        // Hot-reload higher daily_usd = 1.80 -> unblocks without resetting prior $1.20 spend!
+        std::fs::write(
+            dir.path().join("quotas.toml"),
+            r#"
+[[quotas]]
+name = "tenant-daily"
+scope_by = "tenant"
+daily_usd = 1.80
+"#,
+        )
+        .unwrap();
+        assert_ne!(fp_present, compute_files_fingerprint(&cfg));
+
+        let (r2_code, r2_body) = send_json(&admin_app, "POST", "/internal/reload").await;
+        assert_eq!(r2_code, StatusCode::OK, "{r2_body}");
+        assert_eq!(r2_body["revision"], 2);
+        assert_eq!(r2_body["quota_rules"], 1);
+
+        {
+            let mut lease2 = coordinator
+                .gateway()
+                .quota_tracker()
+                .acquire(&coordinator.gateway().quota_policy(), &check)
+                .expect("raised daily_usd = 1.80 must unblock $1.20 tenant");
+            // Spend another $0.70 -> $1.90 > $1.80 (proving prior $1.20 was preserved!)
+            lease2.record_usage(100, 0.70);
+        }
+        let rej2 = coordinator
+            .gateway()
+            .quota_tracker()
+            .acquire(&coordinator.gateway().quota_policy(), &check)
+            .unwrap_err();
+        assert_eq!(rej2.dimension, QuotaDimension::DailyUsd);
+
+        // Malformed quotas.toml (invalid syntax + invalid limit) -> 422 rollback!
+        for bad_quotas in [
+            "[[quotas]\nname = \"broken\"\n",
+            "[[quotas]]\nname = \"tenant-daily\"\nrequests_per_minute = 0\n",
+        ] {
+            std::fs::write(dir.path().join("quotas.toml"), bad_quotas).unwrap();
+            let (bad_code, bad_body) = send_json(&admin_app, "POST", "/internal/reload").await;
+            assert_eq!(bad_code, StatusCode::UNPROCESSABLE_ENTITY, "{bad_body}");
+            assert_eq!(bad_body["error"]["type"], "invalid_config");
+            assert_eq!(bad_body["error"]["revision"], 2);
+            assert_eq!(coordinator.gateway().revision(), 2);
+            assert_eq!(coordinator.gateway().quota_policy().rules_count(), 1);
+        }
+
+        // Restore valid quotas.toml, then inject duplicate rule name via overlay -> 422!
+        std::fs::write(
+            dir.path().join("quotas.toml"),
+            "[[quotas]]\nname = \"tenant-daily\"\ndaily_usd = 2.50\n",
+        )
+        .unwrap();
+        {
+            let ov = ConfigOverlay {
+                has_quota_policy: true,
+                quota_rules: vec![serde_json::from_value(serde_json::json!({
+                    "name": "tenant-daily",
+                    "requestsPerMinute": 60
+                }))
+                .unwrap()],
+                ..Default::default()
+            };
+            *overlay.state.lock().unwrap() = ov;
+        }
+        let (dup_code, dup_body) = send_json(&admin_app, "POST", "/internal/reload").await;
+        assert_eq!(dup_code, StatusCode::UNPROCESSABLE_ENTITY, "{dup_body}");
+        assert!(dup_body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("duplicate quota rule name"));
+        assert_eq!(coordinator.gateway().revision(), 2);
     }
 }

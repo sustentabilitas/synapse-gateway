@@ -1,11 +1,11 @@
 //! Loads every titled `routes.toml`, `pricing.toml`, `guardrails.toml`,
-//! `ai_task_types.toml`, `access_policy.toml`, `extensions.toml`, and
-//! `harnesses.toml` example in the docs site through the gateway's own parsers
+//! `ai_task_types.toml`, `access_policy.toml`, `extensions.toml`, `quotas.toml`,
+//! and `harnesses.toml` example in the docs site through the gateway's own parsers
 //! and startup validation, so a published config sample that would fail to parse
 //! or validate breaks the build.
 //! Unknown keys are not caught on tables without `deny_unknown_fields`
-//! (`access_policy.toml`, `extensions.toml`, and `[guardrails.<name>.model_armor]`
-//! use `deny_unknown_fields`).
+//! (`access_policy.toml`, `extensions.toml`, `quotas.toml`, and
+//! `[guardrails.<name>.model_armor]` use `deny_unknown_fields`).
 
 use std::collections::HashMap;
 use std::fs;
@@ -140,6 +140,7 @@ fn parse(
                 .map(drop),
             )
         }
+        "quotas.toml" => Some(synapse::quotas::QuotaPolicy::from_toml_str(&snippet.body).map(drop)),
         "harnesses.toml" => {
             let file_routes = all
                 .iter()

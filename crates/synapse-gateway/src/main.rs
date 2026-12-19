@@ -97,7 +97,8 @@ async fn main() -> Result<()> {
     let tls = build_tls_server_config(&config.identity)
         .context("initializing gateway TLS / SPIFFE mTLS server config")?;
 
-    let store = synapse::ledger::connect::build_store(&config, metrics.clone()).await;
+    let (store, spend_source) =
+        synapse::ledger::connect::build_store_with_spend_source(&config, metrics.clone()).await;
     let ledger = LedgerHandle::spawn_with_metrics(store, 10_000, metrics.clone());
 
     let k8s_controller = if config.k8s_watch {
@@ -127,6 +128,9 @@ async fn main() -> Result<()> {
         access_policy_enforcing = coordinator.gateway().access_policy().is_enforcing(),
         extensions_mode = ?config.extensions_mode,
         extensions_count = coordinator.gateway().extensions().len(),
+        quotas_mode = ?config.quotas_mode,
+        quotas_enforcing = coordinator.gateway().quota_policy().is_enforcing(),
+        quota_rules_count = coordinator.gateway().snapshot().quota_rules_count(),
         passthrough_models = ?config.passthrough_models,
         config_watch = config.config_watch,
         k8s_watch = config.k8s_watch,
@@ -208,6 +212,17 @@ async fn main() -> Result<()> {
     }
     if let Some(ref ctrl) = k8s_controller {
         watcher_handles.extend(ctrl.spawn_watchers(Arc::clone(&coordinator), shutdown_rx.clone()));
+    }
+    if !config.quota_sync_interval.is_zero() {
+        if let Some(spend_source) = spend_source {
+            watcher_handles.push(synapse::quotas::spawn_quota_sync(
+                coordinator.gateway().quota_tracker().clone(),
+                spend_source,
+                config.quota_sync_interval,
+                metrics.clone(),
+                shutdown_rx.clone(),
+            ));
+        }
     }
 
     tracing::info!(

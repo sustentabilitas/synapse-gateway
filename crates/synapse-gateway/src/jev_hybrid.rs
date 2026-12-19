@@ -26,7 +26,7 @@ impl Gateway {
         legs: &[ChainLeg],
         started: std::time::Instant,
         request_id: &str,
-    ) -> Result<HybridOutcome, GatewayError> {
+    ) -> Result<(HybridOutcome, f64), GatewayError> {
         let spec = req
             .jev
             .as_ref()
@@ -73,6 +73,10 @@ impl Gateway {
             .as_ref()
             .map(|c| c.output_tokens)
             .unwrap_or(0);
+        let mut total_cost_usd = jev_completion.as_ref().map_or(0.0, |c| {
+            snap.pricing
+                .cost_usd(&c.provider, &c.model, c.input_tokens, c.output_tokens)
+        });
 
         for key in &survivor_keys {
             let Some(candidate) = spec.candidates.iter().find(|c| &c.key == key) else {
@@ -98,6 +102,12 @@ impl Gateway {
                         started,
                         "ok",
                     );
+                    total_cost_usd += snap.pricing.cost_usd(
+                        &completion.provider,
+                        &completion.model,
+                        completion.input_tokens,
+                        completion.output_tokens,
+                    );
                     input_tokens += completion.input_tokens;
                     output_tokens += completion.output_tokens;
                     extractions.insert(key.clone(), value);
@@ -108,19 +118,22 @@ impl Gateway {
 
         self.metrics.jev_extraction(&req.model, degraded);
 
-        Ok(HybridOutcome {
-            model: jev_completion
-                .as_ref()
-                .map(|c| c.model.clone())
-                .unwrap_or_else(|| crate::jev_native::DEFAULT_MODEL.to_string()),
-            answers,
-            survivors: survivor_keys,
-            degraded,
-            extraction_ran,
-            extractions,
-            input_tokens,
-            output_tokens,
-        })
+        Ok((
+            HybridOutcome {
+                model: jev_completion
+                    .as_ref()
+                    .map(|c| c.model.clone())
+                    .unwrap_or_else(|| crate::jev_native::DEFAULT_MODEL.to_string()),
+                answers,
+                survivors: survivor_keys,
+                degraded,
+                extraction_ran,
+                extractions,
+                input_tokens,
+                output_tokens,
+            },
+            total_cost_usd,
+        ))
     }
 
     /// One survivor's extraction against the route's chat legs. Lane choice

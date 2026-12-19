@@ -21,12 +21,17 @@ crítica antes de confirmarla:
   precios de tokens (`pricing.toml`), políticas de guardrails y escáneres compilados
   (`guardrails.toml`), rutas 2D de arneses UHP (`harnesses.toml`), tipos de tarea de IA
   (`ai_task_types.toml`), RBAC declarativo (`access_policy.toml`), extensiones de servicio externas
-  (`extensions.toml`), servidores declarativos de herramientas MCP (`mcp.toml`) y agentes pares A2A
-  declarativos (`a2a.toml`).
+  (`extensions.toml`), límites de tasa y cuotas móviles en USD (`quotas.toml`), servidores
+  declarativos de herramientas MCP (`mcp.toml`) y agentes pares A2A declarativos (`a2a.toml`).
 - **Conservado entre recargas**:
   - **Peticiones y streams en curso**: los chat completions SSE activos, los streams passthrough de
     Gemini/Jev, las llamadas a herramientas MCP, los streams A2A y las sesiones UHP fijadas terminan
     con la revisión de instantánea con la que empezaron.
+  - **Buckets de cuotas vivos y gasto móvil (`QuotaTracker`)**: los saldos de token buckets, los
+    leases de concurrencia `in_flight` activos y los anillos móviles de 60 ranuras en USD residen en
+    un rastreador de ciclo de vida de proceso en `Gateway` fuera de `GatewaySnapshot`, por lo que
+    elevar o reducir límites mediante recarga en caliente surte efecto de inmediato sin reiniciar el
+    uso consumido.
   - **Circuit breakers y clientes de proveedor**: `Catalog::rebuild_preserving` reutiliza las
     instancias de proveedor existentes y el estado de los circuit breakers por proveedor
     (las ventanas abiertas o semiabiertas nunca se reinician al recargar la configuración).
@@ -65,7 +70,7 @@ Los cuatro disparadores se serializan a través del mismo mutex del coordinador 
 3. **Vigilante de huella de ConfigMaps y archivos (`trigger="watch"`)**: define
    `SYNAPSE_CONFIG_WATCH=true` (intervalo de sondeo `SYNAPSE_CONFIG_WATCH_INTERVAL_SECS`, por defecto
    `5`, mínimo `1`). En cada ciclo, el gateway calcula una huella determinista del contenido de las
-   nueve rutas de configuración siguiendo enlaces simbólicos, de modo que los intercambios atómicos
+   diez rutas de configuración siguiendo enlaces simbólicos, de modo que los intercambios atómicos
    del enlace `..data` en ConfigMaps de Kubernetes disparan una única recarga agrupada en cuanto
    kubelet actualiza el volumen.
 4. **Watch de CRDs de Kubernetes (`trigger="k8s"`)**: define `SYNAPSE_K8S_WATCH=true` para observar
@@ -78,11 +83,28 @@ curl -s -X POST http://127.0.0.1:8081/internal/reload | jq .
 curl -s http://127.0.0.1:8081/internal/reload/status | jq .
 ```
 
+```json
+{
+  "status": "reloaded",
+  "revision": 2,
+  "loaded_at": "2026-12-18T10:30:00Z",
+  "routes": 14,
+  "embedding_routes": 2,
+  "harnesses": 1,
+  "guardrail_policies": 3,
+  "access_rules": 2,
+  "extensions": 1,
+  "quota_rules": 4,
+  "mcp_servers": 2,
+  "a2a_agents": 1
+}
+```
+
 ## Controlador de CRDs de Kubernetes {#kubernetes-crd-controller}
 
 Cuando `SYNAPSE_K8S_WATCH=true`, `synapse-gateway` ejecuta en el propio proceso un controlador REST
 + watch NDJSON fragmentado (`reqwest` + `rustls`, límite de `4 MiB` por línea, recuperación
-automática con relistado ante `410 Gone` y backoff exponencial acotado) para cinco CRDs con ámbito
+automática con relistado ante `410 Gone` y backoff exponencial acotado) para seis CRDs con ámbito
 de namespace en el grupo `synapse.sustentabilitas.io/v1alpha1`.
 
 ### Instalar los CRDs y el RBAC {#install-crds-and-rbac}
@@ -98,7 +120,7 @@ kubectl apply -f deploy/kubernetes/rbac.yaml
 `deploy/kubernetes/rbac.yaml` contiene dos secciones:
 
 - **Watch de un solo namespace (Sección 1)**: `ServiceAccount`, `Role` y `RoleBinding` con permisos
-  `get`, `list` y `watch` sobre los cinco recursos CRD de Synapse en un único namespace (el modo por
+  `get`, `list` y `watch` sobre los seis recursos CRD de Synapse en un único namespace (el modo por
   defecto cuando `SYNAPSE_K8S_NAMESPACE` no está definida o nombra un namespace concreto).
 - **Watch en todo el clúster (Sección 2)**: `ClusterRole` y `ClusterRoleBinding`, necesarios solo
   cuando `SYNAPSE_K8S_NAMESPACE=*`. Omite la Sección 2 en despliegues acotados a un namespace.
@@ -107,7 +129,7 @@ kubectl apply -f deploy/kubernetes/rbac.yaml
 
 | Variable | Valor por defecto | Descripción |
 |---|---|---|
-| `SYNAPSE_K8S_WATCH` | `false` | Ponla a `true` (o `1`) para ejecutar una sincronización inicial bloqueante de CRDs antes de abrir los listeners e iniciar los bucles watch en segundo plano para los cinco CRDs. Cuando está activa, los archivos base `routes.toml` y `pricing.toml` pasan a ser opcionales para poder operar el gateway únicamente desde CRDs. |
+| `SYNAPSE_K8S_WATCH` | `false` | Ponla a `true` (o `1`) para ejecutar una sincronización inicial bloqueante de CRDs antes de abrir los listeners e iniciar los bucles watch en segundo plano para los seis CRDs. Cuando está activa, los archivos base `routes.toml` y `pricing.toml` pasan a ser opcionales para poder operar el gateway únicamente desde CRDs. |
 | `SYNAPSE_K8S_NAMESPACE` | Namespace del ServiceAccount o `"default"` | Namespace a observar. Si no se define, lee `/var/run/secrets/kubernetes.io/serviceaccount/namespace` (recurriendo a `"default"`). Define `*` para observar todos los namespaces del clúster. |
 | `SYNAPSE_K8S_TOKEN_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | Archivo de token Bearer releído del disco antes de cada petición list/watch para soportar sin reinicios la rotación de tokens proyectados de ServiceAccount por kubelet. |
 | `SYNAPSE_K8S_CA_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` | Paquete CA PEM que verifica el certificado TLS del servidor de API de Kubernetes (opcional cuando `SYNAPSE_K8S_API_URL` usa `http://` en entornos de prueba locales). |
@@ -129,7 +151,7 @@ los archivos TOML montados:
      `mcp.toml` (con expansión `${ENV_VAR}` en `spec.headers` y redacción de secretos en errores).
    - `SynapseA2aAgent` (`spec.id`, por defecto `metadata.name`) sustituye un `id` coincidente en
      `a2a.toml`.
-2. **Composición determinista de RBAC (`SynapseAccessPolicy`)**:
+2. **Composición determinista de RBAC y cuotas (`SynapseAccessPolicy`, `SynapseQuotaPolicy`)**:
    - Primero se cargan las reglas de `access_policy.toml`, seguidas de `spec.rules` de cada
      `SynapseAccessPolicy` en caché ordenadas de forma determinista por
      `(metadata.namespace, metadata.name)`. Como RBAC evalúa `Deny > Allow > Default-Deny`, las
@@ -137,13 +159,18 @@ los archivos TOML montados:
    - La presencia de **cualquier** recurso `SynapseAccessPolicy` (incluso con `spec: { rules: [] }`)
      activa el modo estricto de denegación por defecto salvo con
      `SYNAPSE_ACCESS_POLICY_MODE=disabled`.
+   - Primero se cargan las reglas de `quotas.toml`, seguidas de `spec.rules` de cada
+     `SynapseQuotaPolicy` en caché ordenadas de forma determinista por
+     `(metadata.namespace, metadata.name)`. La presencia de **cualquier** recurso
+     `SynapseQuotaPolicy` activa la aplicación de cuotas salvo con `SYNAPSE_QUOTAS_MODE=disabled`.
 3. **Validación de esquemas y colisiones en cerrado**:
    - Todos los `spec` de CRD rechazan campos desconocidos (`deny_unknown_fields`).
    - Si dos CRDs reclaman el mismo `alias` de ruta, `policy` de guardrails, `name` de servidor MCP o
-     `id` de agente A2A (por ejemplo en dos namespaces distintos bajo `SYNAPSE_K8S_NAMESPACE=*`), o
-     si un CRD referencia una política de guardrails inexistente con `SYNAPSE_GUARDRAILS=required`,
-     la recarga candidata falla en cerrado y la instantánea activa sigue sirviendo tráfico hasta que
-     el CRD conflictivo se corrija o elimine.
+     `id` de agente A2A (por ejemplo en dos namespaces distintos bajo `SYNAPSE_K8S_NAMESPACE=*`), si
+     dos reglas de cuota comparten el mismo `name` entre `quotas.toml` y los CRDs
+     `SynapseQuotaPolicy`, o si un CRD referencia una política de guardrails inexistente con
+     `SYNAPSE_GUARDRAILS=required`, la recarga candidata falla en cerrado y la instantánea activa
+     sigue sirviendo tráfico hasta que el CRD conflictivo se corrija o elimine.
 
 ### Ejemplos de recursos personalizados {#custom-resource-examples}
 
@@ -267,6 +294,51 @@ spec:
   tags:
     - finance
   policy: default
+```
+
+#### `SynapseQuotaPolicy` (`squota`) {#synapsequotapolicy}
+
+Declara límites de tasa, topes de concurrencia activa y cuotas móviles de gasto en USD en las
+superficies de Modelos, MCP y A2A (consulta
+[Cuotas y limitación de tasa](../configuration/quotas-and-rate-limiting.md)):
+
+```yaml
+apiVersion: synapse.sustentabilitas.io/v1alpha1
+kind: SynapseQuotaPolicy
+metadata:
+  name: finance-quotas
+  namespace: default
+spec:
+  rules:
+    - name: tenant-standard
+      scopeBy: tenant
+      surfaces:
+        - model
+        - mcp
+        - a2a
+      tenants:
+        - "*"
+      requestsPerMinute: 120
+      burstRequests: 150
+      maxConcurrent: 16
+      tokensPerMinute: 200000
+      burstTokens: 250000
+      hourlyUsd: 10.0
+      dailyUsd: 100.0
+      monthlyUsd: 1500.0
+    - name: finance-agent-mcp-cap
+      scopeBy: agent
+      surfaces:
+        - mcp
+        - a2a
+      agents:
+        - "spiffe://prod.acme.internal/ns/finance/sa/*"
+      mcpServers:
+        - "erp*"
+      a2aAgents:
+        - "invoice-*"
+      requestsPerMinute: 60
+      maxConcurrent: 8
 ```
 
 ## Apagado ordenado y ciclo de vida del pod en Kubernetes {#graceful-shutdown}

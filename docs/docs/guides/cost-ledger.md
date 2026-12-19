@@ -45,13 +45,14 @@ The gateway creates the `usage_events` table on startup, in SQLite and in Postgr
 | `id` | Row id. |
 | `ts` | When the request finished, in UTC. SQLite stores it as RFC 3339 text. |
 | `tenant`, `workspace`, `user_id`, `thread_id`, `message_id` | Attribution from the request headers (or verified auth claims, plus any `tenant` / `workspace` / `user` enrichment applied by a [Service Extension](../configuration/service-extensions.md#context-enrichment) with `allow_context_override = true` across Model, MCP, and A2A surfaces); see [Tenant attribution](tenant-attribution.md). |
+| `agent_id` | Cryptographically attested workload identity (`spiffe://...` from peer X.509-SVID mTLS or `act.sub` from RFC 8693 STS / DPoP tokens; never populated from unverified headers or overridden by Service Extensions). Also aggregated by `PostgresLedger` (`SpendSource`) for multi-replica fleet USD quota synchronization (`SYNAPSE_QUOTA_SYNC_SECS`); see [Quotas and rate limiting](../configuration/quotas-and-rate-limiting.md#postgres-fleet-spend-sync). |
 | `route` | The route or embedding alias the client called, `a2a:<id>` for proxied A2A calls, or `mcp:<server>` for governed MCP tool calls. |
 | `provider`, `model` | The leg that served the request, `a2a` / `<id>` for A2A calls, `mcp` / `<server>/<tool>` for MCP tool calls, or `guard` / `typesafe` for guardrail rows. |
 | `lane` | `standard`, `native`, `jev`, `embedding`, `passthrough`, `a2a`, `mcp` or `guard`. |
 | `input_tokens`, `output_tokens` | Token counts reported by the provider. |
 | `cost_usd` | Cost computed from `pricing.toml`. See [Pricing](../configuration/pricing.md#how-cost-is-computed). |
 | `request_id` | The request id, shared by every row one request writes. |
-| `status` | `ok`, `denied` (for RBAC- or [Service Extension](../configuration/service-extensions.md)-denied `a2a_call` and `mcp_call` requests), `blocked` (for blocked guardrail / Model Armor checks, A2A calls, and MCP tool calls), or `error` for failed streams, passthrough calls, unavailable service extensions or guardrails, and MCP/A2A upstream or RPC errors. |
+| `status` | `ok`, `denied` (for RBAC- or [Service Extension](../configuration/service-extensions.md)-denied `a2a_call` and `mcp_call` requests), `rate_limited` (for [quota](../configuration/quotas-and-rate-limiting.md)-rejected `a2a_call` and `mcp_call` requests), `blocked` (for blocked guardrail / Model Armor checks, A2A calls, and MCP tool calls), or `error` for failed streams, passthrough calls, unavailable service extensions or guardrails, and MCP/A2A upstream or RPC errors. |
 | `user_task_type`, `ai_task_type` | Task classification; see [AI task types](tenant-attribution.md#ai-task-types). |
 
 ## Sinks
@@ -97,6 +98,7 @@ The Pub/Sub and SNS sinks publish one JSON event per row, in camelCase, with the
 {
   "namespace": "my-team",
   "workspace": "onboarding",
+  "agentId": "spiffe://prod.acme.internal/ns/finance/sa/worker",
   "requestId": "0f8e5c1e-2d1b-4c7a-9a55-3f0c6f7d9b21",
   "timestamp": "2026-09-28T10:00:00Z",
   "type": "usage",
@@ -113,7 +115,7 @@ The Pub/Sub and SNS sinks publish one JSON event per row, in camelCase, with the
 }
 ```
 
-`workspace`, `user`, `threadId`, `messageId` and `userTaskType` appear only when set. `op`
+`workspace`, `user`, `agentId`, `threadId`, `messageId` and `userTaskType` appear only when set. `op`
 says what produced the event: `chat` for a chat completion or a Gemini passthrough call,
 `embedding`, `route_decision` for a Jev router decision, `guard_input` for an input guardrail
 scanner block, `guard_classifier` for a Jev guardrail classifier check, `systemone` for a Jev

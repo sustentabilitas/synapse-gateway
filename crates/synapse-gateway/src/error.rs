@@ -55,6 +55,14 @@ pub enum GatewayError {
     },
     #[error("forbidden: {0}")]
     Forbidden(String),
+    #[error("{message}")]
+    RateLimited {
+        policy: String,
+        dimension: &'static str,
+        retry_after_secs: u64,
+        is_budget: bool,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -87,6 +95,7 @@ impl GatewayError {
             GatewayError::ModelUnavailable(_) => StatusCode::UNPROCESSABLE_ENTITY,
             GatewayError::Unauthorized { .. } => StatusCode::UNAUTHORIZED,
             GatewayError::Forbidden(_) => StatusCode::FORBIDDEN,
+            GatewayError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
         }
     }
 
@@ -109,6 +118,13 @@ impl GatewayError {
             GatewayError::HarnessUnavailable(_) => "harness_unavailable",
             GatewayError::Unauthorized { .. } => "unauthorized",
             GatewayError::Forbidden(_) => "forbidden",
+            GatewayError::RateLimited { is_budget, .. } => {
+                if *is_budget {
+                    "insufficient_quota"
+                } else {
+                    "rate_limit_exceeded"
+                }
+            }
         }
     }
 }
@@ -148,12 +164,29 @@ impl IntoResponse for GatewayError {
             } if !www_authenticate.is_empty() => Some(*www_authenticate),
             _ => None,
         };
+        let rate_limit_headers = match &self {
+            GatewayError::RateLimited {
+                policy,
+                retry_after_secs,
+                ..
+            } => Some((policy.clone(), (*retry_after_secs).max(1))),
+            _ => None,
+        };
         let mut resp = (self.status(), Json(json!({ "error": error }))).into_response();
         if let Some(www) = www_authenticate {
             resp.headers_mut().insert(
                 axum::http::header::WWW_AUTHENTICATE,
                 axum::http::HeaderValue::from_static(www),
             );
+        }
+        if let Some((policy, retry_after)) = rate_limit_headers {
+            if let Ok(val) = axum::http::HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, val);
+            }
+            if let Ok(val) = axum::http::HeaderValue::from_str(&policy) {
+                resp.headers_mut().insert("x-synapse-quota-policy", val);
+            }
         }
         if let Some(count) = legs_attempted {
             if let Ok(val) = axum::http::HeaderValue::from_str(&count.to_string()) {
@@ -317,5 +350,50 @@ mod tests {
             body["error"]["message"],
             "service extension 'opa-policy' is unavailable"
         );
+    }
+
+    #[tokio::test]
+    async fn rate_limited_maps_to_429_with_headers_and_distinguishes_budget_vs_rate() {
+        use http_body_util::BodyExt;
+
+        let rpm_err = GatewayError::RateLimited {
+            policy: "tenant-standard".into(),
+            dimension: "rpm",
+            retry_after_secs: 7,
+            is_budget: false,
+            message: "rate limit exceeded on quota policy 'tenant-standard'".into(),
+        };
+        assert_eq!(rpm_err.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(rpm_err.code(), "rate_limit_exceeded");
+        let resp = rpm_err.into_response();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "7");
+        assert_eq!(resp.headers()["x-synapse-quota-policy"], "tenant-standard");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["type"], "rate_limit_exceeded");
+        assert_eq!(body["error"]["code"], "rate_limit_exceeded");
+        assert_eq!(
+            body["error"]["message"],
+            "rate limit exceeded on quota policy 'tenant-standard'"
+        );
+
+        let budget_err = GatewayError::RateLimited {
+            policy: "daily-cap".into(),
+            dimension: "daily_usd",
+            retry_after_secs: 1440,
+            is_budget: true,
+            message: "quota exceeded on policy 'daily-cap': daily USD budget exhausted".into(),
+        };
+        assert_eq!(budget_err.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(budget_err.code(), "insufficient_quota");
+        let resp = budget_err.into_response();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "1440");
+        assert_eq!(resp.headers()["x-synapse-quota-policy"], "daily-cap");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["type"], "insufficient_quota");
+        assert_eq!(body["error"]["code"], "insufficient_quota");
     }
 }

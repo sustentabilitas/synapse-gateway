@@ -7,15 +7,6 @@ description: What the gateway and its sibling crates don't do yet, and the gaps 
 This page collects what Synapse doesn't do, so you can plan around it before you depend on it.
 Each item links to the page that covers it in detail.
 
-## Planned {#planned}
-
-These are not in the current release and are planned for future releases:
-
-- **Rate limiting and quotas.** While `synapse-gateway` supports inbound SPIFFE mTLS, STS/DPoP,
-  and OIDC authentication (`SYNAPSE_AUTH_MODE`) plus declarative RBAC (`SYNAPSE_ACCESS_POLICY_MODE`),
-  nothing in the gateway rate-limits how fast an authorized caller can spend your quota. Apply
-  rate limits and token budgets in front of the gateway.
-
 ## Request fields {#request-fields}
 
 The gateway accepts any OpenAI chat field but forwards only some of them, and drops the rest

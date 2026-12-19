@@ -21,6 +21,7 @@ pub mod mcp_gateway;
 pub mod observability;
 pub mod pricing;
 pub mod providers;
+pub mod quotas;
 pub mod rbac;
 #[cfg(feature = "server")]
 pub mod reload;

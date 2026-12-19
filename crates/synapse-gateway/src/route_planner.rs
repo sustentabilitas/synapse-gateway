@@ -37,6 +37,7 @@ impl Gateway {
         req: &mut ChatRequest,
         ctx: &RequestCtx,
         request_id: &str,
+        mut quota_lease: Option<&mut crate::quotas::QuotaLease>,
     ) -> Result<RoutePlan, GatewayError> {
         let legs = snap
             .routes
@@ -45,10 +46,12 @@ impl Gateway {
         let jev_route = snap.routes.jev_route(&req.model);
         let mode = jev_router::resolve_mode(jev_route.is_some(), req.routing_strategy.as_deref())
             .map_err(GatewayError::BadRequest)?;
-        let decision = self.guard_input(snap, req, ctx, request_id).await?;
+        let decision = self
+            .guard_input(snap, req, ctx, request_id, quota_lease.as_deref_mut())
+            .await?;
         let plan = match (mode, jev_route) {
             (RoutingMode::Jev | RoutingMode::StaticOverride, Some(route)) => {
-                self.plan_tiered(snap, &*req, ctx, request_id, route, mode)
+                self.plan_tiered(snap, &*req, ctx, request_id, route, mode, quota_lease)
                     .await?
             }
             _ => RoutePlan::static_legs(legs, client_sets_effort(&*req)),
@@ -59,6 +62,7 @@ impl Gateway {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn plan_tiered(
         &self,
         snap: &GatewaySnapshot,
@@ -67,6 +71,7 @@ impl Gateway {
         request_id: &str,
         route: &JevRoute,
         mode: RoutingMode,
+        quota_lease: Option<&mut crate::quotas::QuotaLease>,
     ) -> Result<RoutePlan, GatewayError> {
         reject_jev_block(req)?;
         let tiers = jev_router::eligible_tiers(&route.tiers, vertex_triggers(req));
@@ -80,7 +85,10 @@ impl Gateway {
                 },
                 None,
             ),
-            _ => self.decide(snap, req, ctx, request_id, route).await,
+            _ => {
+                self.decide(snap, req, ctx, request_id, route, quota_lease)
+                    .await
+            }
         };
         let start = jev_router::nearest_serving(&tiers, selection.tier)
             .ok_or_else(|| no_eligible_legs(req))?;
@@ -129,6 +137,7 @@ impl Gateway {
         ctx: &RequestCtx,
         request_id: &str,
         route: &JevRoute,
+        quota_lease: Option<&mut crate::quotas::QuotaLease>,
     ) -> (Selection, Option<Answers>) {
         let result = match &self.jev_native {
             None => Err(DecisionOutcome::Unavailable),
@@ -164,7 +173,7 @@ impl Gateway {
         let selection =
             jev_router::select(result.as_ref().map(|d| d.answers).map_err(|&e| e), route);
         if let Ok(d) = &result {
-            self.record_route_decision(
+            let (tokens, cost) = self.record_route_decision(
                 snap,
                 ctx,
                 &req.model,
@@ -174,6 +183,9 @@ impl Gateway {
                 &route.tiers[selection.tier].name,
                 selection.outcome,
             );
+            if let Some(lease) = quota_lease {
+                lease.accrue_usage(tokens, cost);
+            }
         }
         (selection, answers)
     }
@@ -190,13 +202,17 @@ impl Gateway {
         d: &Decision,
         tier: &str,
         outcome: DecisionOutcome,
-    ) {
+    ) -> (u64, f64) {
+        let cost = snap
+            .pricing
+            .cost_usd("typesafe", model, d.input_tokens, d.output_tokens);
         let attr = Self::attribution_of_snap(snap, ctx, route);
         self.ledger.enqueue(UsageEntry {
             ts: Utc::now(),
             tenant: self.tenant_of(ctx).to_string(),
             workspace: attr.workspace,
             user: attr.user,
+            agent_id: attr.agent_id,
             thread: attr.thread,
             message: attr.message,
             route: route.to_string(),
@@ -205,9 +221,7 @@ impl Gateway {
             lane: "jev".into(),
             input_tokens: d.input_tokens,
             output_tokens: d.output_tokens,
-            cost_usd: snap
-                .pricing
-                .cost_usd("typesafe", model, d.input_tokens, d.output_tokens),
+            cost_usd: cost,
             request_id: request_id.to_string(),
             status: "ok".into(),
             op: "route_decision".into(),
@@ -218,6 +232,7 @@ impl Gateway {
             tier: Some(tier.to_string()),
             outcome: Some(outcome.metric_label().to_string()),
         });
+        (d.input_tokens.saturating_add(d.output_tokens), cost)
     }
 }
 

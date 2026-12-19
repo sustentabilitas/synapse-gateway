@@ -22,6 +22,9 @@ pub struct UsageEvent {
     /// End-user attribution within the namespace (`x-synapse-user`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// Cryptographically attested workload identity (`spiffe://...` or RFC 8693 `act.sub`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     /// Conversation / agent thread (`x-synapse-thread`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
@@ -64,6 +67,7 @@ impl From<&UsageEntry> for UsageEvent {
             namespace: e.tenant.clone(),
             workspace: e.workspace.clone(),
             user: e.user.clone(),
+            agent_id: e.agent_id.clone(),
             thread_id: e.thread.clone(),
             message_id: e.message.clone(),
             request_id: e.request_id.clone(),
@@ -115,6 +119,7 @@ mod tests {
             tenant: "acme".into(),
             workspace: None,
             user: None,
+            agent_id: None,
             thread: None,
             message: None,
             route: "gemini-pro".into(),
@@ -206,6 +211,16 @@ mod tests {
         e.user = Some("user-42".into());
         let v = serde_json::to_value(UsageEvent::from(&e)).unwrap();
         assert_eq!(v["user"], "user-42");
+        assert!(v.get("agentId").is_none());
+    }
+
+    #[test]
+    fn serializes_agent_id_when_present() {
+        let mut e = entry();
+        e.agent_id = Some("spiffe://prod.acme/ns/ai/sa/bot".into());
+        let v = serde_json::to_value(UsageEvent::from(&e)).unwrap();
+        assert_eq!(v["agentId"], "spiffe://prod.acme/ns/ai/sa/bot");
+        assert!(v.get("agent_id").is_none());
     }
 
     #[test]

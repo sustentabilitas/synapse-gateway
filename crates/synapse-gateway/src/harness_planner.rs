@@ -217,7 +217,7 @@ impl Gateway {
         ctx: &RequestCtx,
         session_id: &str,
         response_id: &str,
-    ) -> Result<HarnessRoutePlan, GatewayError> {
+    ) -> Result<(HarnessRoutePlan, u64, f64), GatewayError> {
         let static_legs = snap
             .harnesses
             .static_legs(route_alias)
@@ -277,19 +277,23 @@ impl Gateway {
                         "no static legs on harness route '{route_alias}' satisfy request capabilities"
                     )));
                 }
-                Ok(HarnessRoutePlan {
-                    mode,
-                    legs,
-                    profile_names: Vec::new(),
-                    tier_names: Vec::new(),
-                    decided_profile: None,
-                    decided_tier: None,
-                    outcome: None,
-                    profile_outcome: None,
-                    client_effort: req.reasoning_effort.is_some(),
-                    step_bumped: false,
-                    guard: None,
-                })
+                Ok((
+                    HarnessRoutePlan {
+                        mode,
+                        legs,
+                        profile_names: Vec::new(),
+                        tier_names: Vec::new(),
+                        decided_profile: None,
+                        decided_tier: None,
+                        outcome: None,
+                        profile_outcome: None,
+                        client_effort: req.reasoning_effort.is_some(),
+                        step_bumped: false,
+                        guard: None,
+                    },
+                    0,
+                    0.0,
+                ))
             }
         }
     }
@@ -351,7 +355,7 @@ impl Gateway {
         response_id: &str,
         route: &HarnessJevRoute,
         mode: RoutingMode,
-    ) -> Result<HarnessRoutePlan, GatewayError> {
+    ) -> Result<(HarnessRoutePlan, u64, f64), GatewayError> {
         let grid = eligible_grid(route, snap.harnesses.bases(), reqs).ok_or_else(|| {
             if let Some(m) = &reqs.client_model {
                 GatewayError::ModelUnavailable(format!(
@@ -367,7 +371,7 @@ impl Gateway {
         let ask_profile = prior_session.is_none() && grid.active_profiles.len() >= 2;
         let ask_horizon = route.router.horizon_threshold.is_some();
 
-        let (selection, _answers) = match mode {
+        let (selection, _answers, router_tokens, router_cost_usd) = match mode {
             RoutingMode::StaticOverride => (
                 Selection2d {
                     profile: (!route.profiles.is_empty()).then(|| route.default_profile_index()),
@@ -379,6 +383,8 @@ impl Gateway {
                     bump_steps: false,
                 },
                 None,
+                0,
+                0.0,
             ),
             _ => {
                 self.decide_harness_2d(
@@ -439,19 +445,23 @@ impl Gateway {
             selection.outcome.metric_label(),
         );
 
-        Ok(HarnessRoutePlan {
-            mode,
-            legs,
-            profile_names: route.profiles.iter().map(|p| p.name.clone()).collect(),
-            tier_names: route.tiers.iter().map(|t| t.name.clone()).collect(),
-            decided_profile: chosen_profile,
-            decided_tier: Some(selection.tier),
-            outcome: Some(selection.outcome),
-            profile_outcome: selection.profile_outcome,
-            client_effort: req.reasoning_effort.is_some(),
-            step_bumped: selection.bump_steps,
-            guard: None,
-        })
+        Ok((
+            HarnessRoutePlan {
+                mode,
+                legs,
+                profile_names: route.profiles.iter().map(|p| p.name.clone()).collect(),
+                tier_names: route.tiers.iter().map(|t| t.name.clone()).collect(),
+                decided_profile: chosen_profile,
+                decided_tier: Some(selection.tier),
+                outcome: Some(selection.outcome),
+                profile_outcome: selection.profile_outcome,
+                client_effort: req.reasoning_effort.is_some(),
+                step_bumped: selection.bump_steps,
+                guard: None,
+            },
+            router_tokens,
+            router_cost_usd,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -469,7 +479,7 @@ impl Gateway {
         grid: &crate::routing::harness_jev::EligibleGrid,
         ask_profile: bool,
         ask_horizon: bool,
-    ) -> (Selection2d, Option<HarnessAnswers>) {
+    ) -> (Selection2d, Option<HarnessAnswers>, u64, f64) {
         let state_input = UhpStateInput {
             latest_user_message: req.prompt_text(),
             recent_history: prior_session.map(|s| s.history.clone()).unwrap_or_default(),
@@ -521,7 +531,16 @@ impl Gateway {
             route,
             ask_profile,
         );
+        let mut router_tokens = 0u64;
+        let mut router_cost_usd = 0.0;
         if let Ok(d) = &result {
+            router_tokens = d.input_tokens.saturating_add(d.output_tokens);
+            router_cost_usd = snap.pricing.cost_usd(
+                "typesafe",
+                &route.router.model,
+                d.input_tokens,
+                d.output_tokens,
+            );
             let prof_idx = prior_session
                 .and_then(|s| s.pinned_profile.as_deref())
                 .and_then(|name| route.profiles.iter().position(|p| p.name == name))
@@ -548,6 +567,7 @@ impl Gateway {
                 tenant: self.tenant_of(ctx).to_string(),
                 workspace: attr.workspace,
                 user: attr.user,
+                agent_id: attr.agent_id,
                 thread: Some(session_id.to_string()),
                 message: Some(response_id.to_string()),
                 route: route_alias.to_string(),
@@ -556,12 +576,7 @@ impl Gateway {
                 lane: "jev".into(),
                 input_tokens: d.input_tokens,
                 output_tokens: d.output_tokens,
-                cost_usd: snap.pricing.cost_usd(
-                    "typesafe",
-                    &route.router.model,
-                    d.input_tokens,
-                    d.output_tokens,
-                ),
+                cost_usd: router_cost_usd,
                 request_id: ctx
                     .resolved_request_id()
                     .unwrap_or_else(|| response_id.to_string()),
@@ -575,7 +590,7 @@ impl Gateway {
                 outcome: Some(selection.outcome.metric_label().to_string()),
             });
         }
-        (selection, answers)
+        (selection, answers, router_tokens, router_cost_usd)
     }
 
     /// Execute a UHP `POST /v1/responses` turn end-to-end: resolve harness and
@@ -638,6 +653,10 @@ impl Gateway {
             .unwrap_or(harness_id.as_str())
             .to_string();
 
+        if snap.harnesses.static_legs(&route_alias).is_none() {
+            return Err(GatewayError::UnknownModel(route_alias));
+        }
+
         let session_id = prior
             .as_ref()
             .map(|p| p.session.session_id.clone())
@@ -645,7 +664,23 @@ impl Gateway {
         let _busy_guard = self.uhp_sessions.try_acquire_session(&session_id)?;
         let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
 
-        let plan = self
+        let estimated_input_tokens = estimate_uhp_input_tokens(&req);
+        let mut quota_lease = self.quota_tracker.acquire_observed(
+            &snap.quota_policy,
+            &crate::quotas::QuotaCheck {
+                surface: crate::quotas::QuotaSurface::Model,
+                default_tenant: &self.default_tenant,
+                ctx,
+                target: crate::quotas::QuotaTarget {
+                    route: Some(&route_alias),
+                    ..Default::default()
+                },
+                estimated_input_tokens,
+            },
+            &self.metrics,
+        )?;
+
+        let (plan, router_tokens, router_cost_usd) = self
             .plan_harness_route(
                 snap,
                 &route_alias,
@@ -657,6 +692,9 @@ impl Gateway {
                 &response_id,
             )
             .await?;
+        if router_tokens > 0 || router_cost_usd > 0.0 {
+            quota_lease.accrue_usage(router_tokens, router_cost_usd);
+        }
 
         let runner = self.uhp_runner.as_ref().ok_or_else(|| {
             GatewayError::HarnessUnavailable("no UHP runner configured on gateway".into())
@@ -706,12 +744,15 @@ impl Gateway {
                         output.input_tokens,
                         output.output_tokens,
                     );
+                    let turn_tokens = output.input_tokens.saturating_add(output.output_tokens);
+                    quota_lease.record_usage(turn_tokens, cost);
                     let attr = Self::attribution_of_snap(snap, ctx, &route_alias);
                     self.ledger.enqueue(UsageEntry {
                         ts: Utc::now(),
                         tenant: self.tenant_of(ctx).to_string(),
                         workspace: attr.workspace,
                         user: attr.user,
+                        agent_id: attr.agent_id,
                         thread: Some(session_id.clone()),
                         message: Some(response_id.clone()),
                         route: route_alias.clone(),
@@ -822,6 +863,17 @@ impl Gateway {
     pub fn get_uhp_response(&self, response_id: &str) -> Option<Value> {
         self.uhp_sessions.get_response(response_id).map(|r| r.body)
     }
+}
+
+fn estimate_uhp_input_tokens(req: &UhpCreateRequest) -> u64 {
+    let input_chars = match &req.input {
+        Value::Null => 0,
+        Value::String(s) => s.chars().count(),
+        other => crate::quotas::json_byte_len(other),
+    };
+    let instr_chars = req.instructions.as_deref().map_or(0, |s| s.chars().count());
+    let total_chars = input_chars.saturating_add(instr_chars);
+    (total_chars / 4).max(1) as u64
 }
 
 async fn call_harness_jev(

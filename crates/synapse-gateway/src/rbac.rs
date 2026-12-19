@@ -111,7 +111,7 @@ fn is_canonical_spiffe_id(candidate: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum AgentPattern {
+pub(crate) enum AgentPattern {
     /// `"*"` — matches any non-empty `ctx.agent_id` (canonical SPIFFE ID if `spiffe:`-prefixed).
     Any,
     /// `"spiffe://<trust-domain>"` — exact SPIFFE trust-domain root match.
@@ -126,22 +126,34 @@ enum AgentPattern {
 
 impl AgentPattern {
     fn parse(raw: &str, rule_label: &str) -> anyhow::Result<Self> {
+        Self::parse_for("access policy rule", raw, rule_label)
+    }
+
+    pub(crate) fn parse_for(
+        policy_kind: &str,
+        raw: &str,
+        rule_label: &str,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !raw.chars().any(char::is_control),
+            "{policy_kind} {rule_label}: 'agents' pattern must not contain control characters"
+        );
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            anyhow::bail!("access policy rule {rule_label}: 'agents' pattern must not be empty");
+            anyhow::bail!("{policy_kind} {rule_label}: 'agents' pattern must not be empty");
         }
         if trimmed == "*" {
             return Ok(Self::Any);
         }
         if trimmed.len() > MAX_SPIFFE_ID_LEN {
             anyhow::bail!(
-                "access policy rule {rule_label}: 'agents' pattern exceeds {MAX_SPIFFE_ID_LEN} bytes"
+                "{policy_kind} {rule_label}: 'agents' pattern exceeds {MAX_SPIFFE_ID_LEN} bytes"
             );
         }
 
         let Some(rest) = trimmed.strip_prefix("spiffe://") else {
             anyhow::bail!(
-                "access policy rule {rule_label}: invalid 'agents' pattern '{trimmed}' (expected '*' or 'spiffe://<trust-domain>[/<path-glob>]')"
+                "{policy_kind} {rule_label}: invalid 'agents' pattern '{trimmed}' (expected '*' or 'spiffe://<trust-domain>[/<path-glob>]')"
             );
         };
 
@@ -149,7 +161,7 @@ impl AgentPattern {
             None => {
                 if !is_valid_spiffe_trust_domain(rest) {
                     anyhow::bail!(
-                        "access policy rule {rule_label}: invalid SPIFFE trust domain in 'agents' pattern '{trimmed}'"
+                        "{policy_kind} {rule_label}: invalid SPIFFE trust domain in 'agents' pattern '{trimmed}'"
                     );
                 }
                 Ok(Self::SpiffeExact(trimmed.to_string()))
@@ -157,12 +169,12 @@ impl AgentPattern {
             Some((td, path_glob)) => {
                 if !is_valid_spiffe_trust_domain(td) {
                     anyhow::bail!(
-                        "access policy rule {rule_label}: invalid SPIFFE trust domain in 'agents' pattern '{trimmed}'"
+                        "{policy_kind} {rule_label}: invalid SPIFFE trust domain in 'agents' pattern '{trimmed}'"
                     );
                 }
                 if !is_valid_spiffe_path_glob(path_glob) {
                     anyhow::bail!(
-                        "access policy rule {rule_label}: invalid SPIFFE workload path glob in 'agents' pattern '{trimmed}'"
+                        "{policy_kind} {rule_label}: invalid SPIFFE workload path glob in 'agents' pattern '{trimmed}'"
                     );
                 }
                 Ok(Self::SpiffePath {
@@ -173,7 +185,7 @@ impl AgentPattern {
         }
     }
 
-    fn matches(&self, candidate: &str) -> bool {
+    pub(crate) fn matches(&self, candidate: &str) -> bool {
         if candidate.is_empty() {
             return false;
         }

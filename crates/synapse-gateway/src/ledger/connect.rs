@@ -6,15 +6,15 @@ use std::sync::Arc;
 
 use crate::config::{Config, LedgerBackend};
 use crate::ledger::{FanoutLedger, LedgerError, LedgerStore, NoopLedger};
+use crate::quotas::SpendSource;
 use crate::telemetry::GatewayMetrics;
 
-async fn try_connect_backend(
-    backend: LedgerBackend,
-    config: &Config,
-) -> Option<Arc<dyn LedgerStore>> {
+type ConnectedBackend = (Arc<dyn LedgerStore>, Option<Arc<dyn SpendSource>>);
+
+async fn try_connect_backend(backend: LedgerBackend, config: &Config) -> Option<ConnectedBackend> {
     let _ = config;
     let label = backend.label();
-    let result: Result<Arc<dyn LedgerStore>, LedgerError> = match backend {
+    let result: Result<ConnectedBackend, LedgerError> = match backend {
         LedgerBackend::Sqlite => {
             #[cfg(feature = "ledger-sqlite")]
             {
@@ -26,7 +26,7 @@ async fn try_connect_backend(
                     .unwrap_or_else(|| "sqlite://synapse.db?mode=rwc".into());
                 super::sqlite::SqliteLedger::connect(&dsn)
                     .await
-                    .map(|s| Arc::new(s) as Arc<dyn LedgerStore>)
+                    .map(|s| (Arc::new(s) as Arc<dyn LedgerStore>, None))
             }
             #[cfg(not(feature = "ledger-sqlite"))]
             {
@@ -47,7 +47,13 @@ async fn try_connect_backend(
                 {
                     Some(dsn) => super::postgres::PostgresLedger::connect(dsn)
                         .await
-                        .map(|s| Arc::new(s) as Arc<dyn LedgerStore>),
+                        .map(|s| {
+                            let pg = Arc::new(s);
+                            (
+                                Arc::clone(&pg) as Arc<dyn LedgerStore>,
+                                Some(pg as Arc<dyn SpendSource>),
+                            )
+                        }),
                     None => Err(LedgerError::Backend(
                         "SYNAPSE_LEDGER_POSTGRES_DSN (or SYNAPSE_LEDGER_DSN) unset".into(),
                     )),
@@ -78,7 +84,7 @@ async fn try_connect_backend(
                     (Some(project), Some(topic)) => {
                         super::pubsub::PubsubLedger::connect(&project, topic)
                             .await
-                            .map(|s| Arc::new(s) as Arc<dyn LedgerStore>)
+                            .map(|s| (Arc::new(s) as Arc<dyn LedgerStore>, None))
                     }
                     _ => Err(LedgerError::Backend(
                         "SYNAPSE_LEDGER_PUBSUB_TOPIC and project env vars required for pubsub ledger"
@@ -109,7 +115,7 @@ async fn try_connect_backend(
                 match arn {
                     Some(arn) => super::sns::SnsLedger::connect(arn, region)
                         .await
-                        .map(|s| Arc::new(s) as Arc<dyn LedgerStore>),
+                        .map(|s| (Arc::new(s) as Arc<dyn LedgerStore>, None)),
                     None => Err(LedgerError::Backend(
                         "SYNAPSE_LEDGER_SNS_TOPIC_ARN unset".into(),
                     )),
@@ -125,9 +131,9 @@ async fn try_connect_backend(
     };
 
     match result {
-        Ok(sink) => {
+        Ok(connected) => {
             tracing::info!(backend = label, "ledger sink connected");
-            Some(sink)
+            Some(connected)
         }
         Err(e) => {
             tracing::error!(
@@ -140,24 +146,44 @@ async fn try_connect_backend(
     }
 }
 
-/// Connect every configured ledger backend. Failures are logged per sink; the
-/// gateway still starts. Returns a no-op store when nothing connects.
-/// Fan-out sink failures are counted on `metrics`.
-pub async fn build_store(config: &Config, metrics: Arc<GatewayMetrics>) -> Arc<dyn LedgerStore> {
+/// Connect every configured ledger backend alongside an optional [`SpendSource`]
+/// (populated when `LedgerBackend::Postgres` connects). Failures are logged per
+/// sink; the gateway still starts and falls back to [`NoopLedger`] when nothing connects.
+pub async fn build_store_with_spend_source(
+    config: &Config,
+    metrics: Arc<GatewayMetrics>,
+) -> (Arc<dyn LedgerStore>, Option<Arc<dyn SpendSource>>) {
     let mut sinks: Vec<(&'static str, Arc<dyn LedgerStore>)> = Vec::new();
+    let mut spend_source: Option<Arc<dyn SpendSource>> = None;
     for &backend in &config.ledger_backends {
-        if let Some(sink) = try_connect_backend(backend, config).await {
+        if let Some((sink, maybe_spend)) = try_connect_backend(backend, config).await {
+            if spend_source.is_none() {
+                spend_source = maybe_spend;
+            }
             sinks.push((backend.label(), sink));
         }
     }
     if sinks.is_empty() {
         tracing::warn!("no ledger sinks available; usage accounting disabled");
-        return Arc::new(NoopLedger);
+        return (Arc::new(NoopLedger), None);
     }
     if sinks.len() == 1 {
-        return sinks.into_iter().next().expect("one sink").1;
+        if let Some((_, single)) = sinks.into_iter().next() {
+            return (single, spend_source);
+        }
+        return (Arc::new(NoopLedger), None);
     }
-    Arc::new(FanoutLedger::new(sinks).with_metrics(metrics))
+    (
+        Arc::new(FanoutLedger::new(sinks).with_metrics(metrics)),
+        spend_source,
+    )
+}
+
+/// Connect every configured ledger backend. Failures are logged per sink; the
+/// gateway still starts. Returns a no-op store when nothing connects.
+/// Fan-out sink failures are counted on `metrics`.
+pub async fn build_store(config: &Config, metrics: Arc<GatewayMetrics>) -> Arc<dyn LedgerStore> {
+    build_store_with_spend_source(config, metrics).await.0
 }
 
 #[cfg(test)]
@@ -177,7 +203,9 @@ mod tests {
             ),
         ]))
         .unwrap();
-        let store = build_store(&config, GatewayMetrics::noop()).await;
+        let (store, spend_source) =
+            build_store_with_spend_source(&config, GatewayMetrics::noop()).await;
+        assert!(spend_source.is_none());
         // NoopLedger: record always succeeds without persisting.
         store
             .record(&crate::ledger::UsageEntry {
@@ -185,6 +213,7 @@ mod tests {
                 tenant: "t".into(),
                 workspace: None,
                 user: None,
+                agent_id: None,
                 thread: None,
                 message: None,
                 route: "r".into(),
@@ -216,12 +245,15 @@ mod tests {
             ("SYNAPSE_LEDGER_SQLITE_DSN".into(), "sqlite::memory:".into()),
         ]))
         .unwrap();
-        let store = build_store(&config, GatewayMetrics::noop()).await;
+        let (store, spend_source) =
+            build_store_with_spend_source(&config, GatewayMetrics::noop()).await;
+        assert!(spend_source.is_none());
         let entry = crate::ledger::UsageEntry {
             ts: chrono::Utc::now(),
             tenant: "t".into(),
             workspace: None,
             user: None,
+            agent_id: Some("spiffe://prod.acme/ns/ai/sa/bot".into()),
             thread: None,
             message: None,
             route: "r".into(),

@@ -32,6 +32,7 @@ use crate::guard::leaves::{a2a_request_leaves, a2a_result_leaves};
 use crate::guard::output::worse_outcome;
 use crate::guard::{GuardDecision, GuardEngine, GuardLane};
 use crate::ledger::UsageEntry;
+use crate::quotas::{QuotaCheck, QuotaLease, QuotaSurface, QuotaTarget};
 use crate::server::stamped_ctx;
 
 /// Maximum request and unary response body size (`16 MiB`).
@@ -44,6 +45,7 @@ const SSE_FEED_SLICE_BYTES: usize = 64 * 1024;
 const STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(3600);
 /// Maximum length of a JSON-RPC `method` name in bytes.
 const MAX_METHOD_LEN: usize = 128;
+const JSONRPC_QUOTA_EXCEEDED_CODE: i64 = -32004;
 
 /// JSON-RPC methods that open or resume an SSE event stream.
 const STREAMING_METHODS: &[&str] = &[
@@ -102,7 +104,8 @@ pub async fn a2a_discovery_rbac_middleware(
     let policy = &snap.access_policy;
     let extensions = &snap.extensions;
     let ext_active = extensions.is_active_for(ExtensionSurface::A2a);
-    if !policy.is_enforcing() && !ext_active {
+    let quotas_active = snap.quota_policy.is_enforcing();
+    if !policy.is_enforcing() && !ext_active && !quotas_active {
         return next.run(req).await;
     }
 
@@ -150,8 +153,25 @@ pub async fn a2a_discovery_rbac_middleware(
             }
         }
 
+        let mut quota_lease = match gateway.quota_tracker.acquire_observed(
+            &snap.quota_policy,
+            &QuotaCheck {
+                surface: QuotaSurface::A2a,
+                default_tenant: &gateway.default_tenant,
+                ctx: &ctx,
+                target: QuotaTarget::default(),
+                estimated_input_tokens: 0,
+            },
+            &gateway.metrics,
+        ) {
+            Ok(lease) => lease,
+            Err(rej) => return GatewayError::from(rej).into_response(),
+        };
+
         if !policy.is_enforcing() {
-            return next.run(req).await;
+            let resp = next.run(req).await;
+            quota_lease.record_usage(0, 0.0);
+            return resp;
         }
 
         let is_head = req.method() == Method::HEAD;
@@ -161,6 +181,7 @@ pub async fn a2a_discovery_rbac_middleware(
         }
         if is_head {
             resp.headers_mut().remove(header::CONTENT_LENGTH);
+            quota_lease.record_usage(0, 0.0);
             return resp;
         }
         let (mut parts, body) = resp.into_parts();
@@ -177,6 +198,7 @@ pub async fn a2a_discovery_rbac_middleware(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
         parts.headers.remove(header::CONTENT_LENGTH);
+        quota_lease.record_usage(0, 0.0);
         return Response::from_parts(parts, Body::from(filtered));
     }
 
@@ -206,20 +228,42 @@ pub async fn a2a_discovery_rbac_middleware(
                     path: &req_path,
                     default_tenant: &gateway.default_tenant,
                     target: ExtensionTarget {
-                        agent_id: Some(id),
+                        agent_id: Some(id.clone()),
                         ..Default::default()
                     },
                     inbound_headers: req.headers(),
                 };
                 match extensions.evaluate(ctx, &ext_req, &gateway.metrics).await {
-                    ExtensionVerdict::Allow(_) => {}
+                    ExtensionVerdict::Allow(mut updated_ctx) => {
+                        updated_ctx.tenant = updated_ctx.tenant.filter(|s| !s.is_empty());
+                        ctx = updated_ctx;
+                    }
                     ExtensionVerdict::Deny { .. } => return StatusCode::FORBIDDEN.into_response(),
                     ExtensionVerdict::Unavailable { .. } => {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response()
                     }
                 }
             }
-            return next.run(req).await;
+            let mut quota_lease = match gateway.quota_tracker.acquire_observed(
+                &snap.quota_policy,
+                &QuotaCheck {
+                    surface: QuotaSurface::A2a,
+                    default_tenant: &gateway.default_tenant,
+                    ctx: &ctx,
+                    target: QuotaTarget {
+                        a2a_agent: Some(&id),
+                        ..Default::default()
+                    },
+                    estimated_input_tokens: 0,
+                },
+                &gateway.metrics,
+            ) {
+                Ok(lease) => lease,
+                Err(rej) => return GatewayError::from(rej).into_response(),
+            };
+            let resp = next.run(req).await;
+            quota_lease.record_usage(0, 0.0);
+            return resp;
         }
     }
 
@@ -510,6 +554,43 @@ async fn proxy_a2a_agent(
         );
     };
 
+    let mut quota_lease = match state.gateway.quota_tracker.acquire_observed(
+        &snap.quota_policy,
+        &QuotaCheck {
+            surface: QuotaSurface::A2a,
+            default_tenant: &state.gateway.default_tenant,
+            ctx: &ctx,
+            target: QuotaTarget {
+                a2a_agent: Some(&agent.id),
+                ..Default::default()
+            },
+            estimated_input_tokens: 0,
+        },
+        &state.gateway.metrics,
+    ) {
+        Ok(lease) => lease,
+        Err(rej) => {
+            telemetry.record(initial_mode, "rate_limited", "rate_limited");
+            let mut resp = jsonrpc_error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                &request_id,
+                rpc_id,
+                JSONRPC_QUOTA_EXCEEDED_CODE,
+                &format!("quota exceeded: {}", rej.message),
+                None,
+                None,
+            );
+            let retry_after = rej.retry_after_secs.max(1).to_string();
+            if let Ok(hv) = HeaderValue::from_str(&retry_after) {
+                resp.headers_mut().insert(header::RETRY_AFTER, hv);
+            }
+            if let Ok(hv) = HeaderValue::from_str(&rej.policy) {
+                resp.headers_mut().insert("x-synapse-quota-policy", hv);
+            }
+            return resp;
+        }
+    };
+
     let policy = agent.policy.as_deref().unwrap_or("default");
 
     let guard_decision = {
@@ -529,6 +610,7 @@ async fn proxy_a2a_agent(
                     segments,
                     &ctx,
                     &request_id,
+                    Some(&mut quota_lease),
                 )
                 .await
         }
@@ -721,6 +803,7 @@ async fn proxy_a2a_agent(
             total_scan_secs: 0.0,
             matched_scanners: Vec::new(),
             saw_rpc_error: false,
+            quota_lease: Some(quota_lease),
             finalized: false,
         };
         let sse_stream = A2aSseStream::new(resp.bytes_stream(), rpc_id, finalizer);
@@ -743,7 +826,7 @@ async fn proxy_a2a_agent(
         return http_resp;
     }
 
-    handle_unary_response(
+    let http_resp = handle_unary_response(
         &telemetry,
         resp,
         status,
@@ -752,7 +835,11 @@ async fn proxy_a2a_agent(
         rpc_id,
         input_masked,
     )
-    .await
+    .await;
+    if status.is_success() {
+        quota_lease.record_usage(0, 0.0);
+    }
+    http_resp
 }
 
 async fn handle_unary_response(
@@ -1098,6 +1185,7 @@ fn enqueue_a2a_usage(
         tenant: tenant.to_string(),
         workspace: attr.workspace,
         user: attr.user,
+        agent_id: attr.agent_id,
         thread: attr.thread,
         message: attr.message,
         route: route.to_string(),
@@ -1156,6 +1244,7 @@ struct A2aStreamFinalizer {
     total_scan_secs: f64,
     matched_scanners: Vec<String>,
     saw_rpc_error: bool,
+    quota_lease: Option<QuotaLease>,
     finalized: bool,
 }
 
@@ -1165,6 +1254,11 @@ impl A2aStreamFinalizer {
             return;
         }
         self.finalized = true;
+        if let Some(mut lease) = self.quota_lease.take() {
+            if ledger_status == "ok" {
+                lease.record_usage(0, 0.0);
+            }
+        }
         if self.has_output {
             self.matched_scanners.sort();
             self.matched_scanners.dedup();
@@ -1880,6 +1974,7 @@ mod tests {
             total_scan_secs: 0.0,
             matched_scanners: Vec::new(),
             saw_rpc_error: false,
+            quota_lease: None,
             finalized: true,
         };
         let mut multi_sse = A2aSseStream::new(
@@ -1914,6 +2009,7 @@ mod tests {
             total_scan_secs: 0.0,
             matched_scanners: Vec::new(),
             saw_rpc_error: false,
+            quota_lease: None,
             finalized: false,
         };
         let mut trickle_sse = A2aSseStream::new(
@@ -1958,6 +2054,7 @@ mod tests {
             total_scan_secs: 0.0,
             matched_scanners: Vec::new(),
             saw_rpc_error: false,
+            quota_lease: None,
             finalized: false,
         };
 
@@ -2019,6 +2116,7 @@ mod tests {
             total_scan_secs: 0.0,
             matched_scanners: Vec::new(),
             saw_rpc_error: false,
+            quota_lease: None,
             finalized: false,
         };
         let tail_frame = format!(
@@ -2059,6 +2157,7 @@ mod tests {
                 total_scan_secs: 0.0,
                 matched_scanners: Vec::new(),
                 saw_rpc_error: false,
+                quota_lease: None,
                 finalized: false,
             };
             let pending_upstream = futures::stream::pending::<Result<Bytes, std::io::Error>>();
@@ -2079,6 +2178,303 @@ mod tests {
             prom.lines().any(|l| {
                 l == r#"synapse_a2a_requests_total{agent="drop-agent",method="message/stream",mode="stream",outcome="ok"} 1"#
             }),
+            "{prom}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a2a_surface_enforces_quotas_on_discovery_unary_and_sse_stream() {
+        use axum::routing::post as axum_post;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt as _;
+
+        // Upstream mock A2A agent supporting both unary `message/send` and gated SSE `message/stream`.
+        let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(4);
+        let sse_rx_slot = Arc::new(parking_lot::Mutex::new(Some(sse_rx)));
+        let slot_clone = Arc::clone(&sse_rx_slot);
+        let upstream_app = Router::new().route(
+            "/a2a",
+            axum_post(move |body: Bytes| {
+                let slot = Arc::clone(&slot_clone);
+                async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    if v["method"] == "message/stream" {
+                        let rx = slot.lock().take().unwrap();
+                        let stream = futures::stream::unfold(rx, |mut rx| async move {
+                            rx.recv().await.map(|item| (item, rx))
+                        });
+                        let mut resp = (StatusCode::OK, Body::from_stream(stream)).into_response();
+                        resp.headers_mut().insert(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/event-stream"),
+                        );
+                        resp
+                    } else {
+                        let payload = json!({
+                            "jsonrpc": "2.0",
+                            "id": v["id"],
+                            "result": { "parts": [{ "text": "ok" }] }
+                        });
+                        let mut resp = (StatusCode::OK, axum::Json(payload)).into_response();
+                        resp.headers_mut().insert(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/json"),
+                        );
+                        resp
+                    }
+                }
+            }),
+        );
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_app).await;
+        });
+
+        let (metrics, exporter) = test_metrics();
+        let routes = RouteTable::from_toml_str("[routes.\"dummy\"]\nlegs = []").unwrap();
+        let catalog = Catalog::build(
+            &HashMap::new(),
+            &routes.referenced_providers(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let store = Arc::new(InMemoryLedger::default());
+        let ledger = LedgerHandle::spawn_with_metrics(
+            store.clone() as Arc<dyn LedgerStore>,
+            64,
+            metrics.clone(),
+        );
+        let quota_policy = crate::quotas::QuotaPolicy::from_toml_str(
+            r#"
+            [[quotas]]
+            name = "a2a-disc-rpm"
+            scope_by = "tenant"
+            surfaces = ["a2a"]
+            tenants = ["disc-tenant"]
+            requests_per_minute = 1
+            burst_requests = 1
+
+            [[quotas]]
+            name = "a2a-agent-conc"
+            scope_by = "tenant"
+            surfaces = ["a2a"]
+            tenants = ["stream-tenant"]
+            a2a_agents = ["ghg"]
+            max_concurrent = 1
+
+            [[quotas]]
+            name = "a2a-unary-rpm"
+            scope_by = "tenant"
+            surfaces = ["a2a"]
+            tenants = ["unary-tenant"]
+            a2a_agents = ["ghg"]
+            requests_per_minute = 1
+            burst_requests = 1
+            "#,
+        )
+        .unwrap();
+        let gw = Arc::new(
+            Gateway::builder()
+                .routes(routes)
+                .catalog(catalog)
+                .pricing(PricingTable::default())
+                .ledger(ledger)
+                .quota_policy(quota_policy)
+                .metrics(metrics)
+                .build()
+                .unwrap(),
+        );
+
+        let a2a_reg = Arc::new(A2aRegistry::new());
+        let endpoint_url = format!("http://{upstream_addr}/a2a");
+        assert!(a2a_reg.try_register(synapse_a2a::A2aRegistration {
+            id: "ghg".into(),
+            name: "GHG Agent".into(),
+            description: "GHG Agent".into(),
+            endpoint_url: endpoint_url.clone(),
+            card_url: format!("{endpoint_url}/.well-known/agent-card.json"),
+            tags: Vec::new(),
+            card: json!({
+                "name": "GHG Agent",
+                "description": "GHG Agent",
+                "url": endpoint_url,
+                "version": "1.0.0",
+                "skills": []
+            }),
+            ttl: None,
+            policy: None,
+        }));
+
+        let (app, _) = crate::server::apps(gw, a2a_reg, false);
+
+        // 1. Discovery enforces `a2a-disc-rpm`: 1st 200 OK, 2nd 429 + Retry-After!
+        let d1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/.well-known/a2a-agent-catalog.json")
+                    .header("x-synapse-tenant", "disc-tenant")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(d1.status(), StatusCode::OK);
+
+        let d2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/a2a/agents/ghg/.well-known/agent-card.json")
+                    .header("x-synapse-tenant", "disc-tenant")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(d2.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(d2.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(d2.headers()["x-synapse-quota-policy"], "a2a-disc-rpm");
+
+        // 2. Unary POST /a2a/agents/ghg enforces `a2a-unary-rpm`: 2nd call -> 429 JSON-RPC -32004 + ledger `rate_limited`.
+        let u1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/a2a/agents/ghg")
+                    .header("content-type", "application/json")
+                    .header("x-synapse-tenant", "unary-tenant")
+                    .body(Body::from(
+                        json!({"jsonrpc": "2.0", "id": 7, "method": "message/send", "params": {}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(u1.status(), StatusCode::OK);
+
+        let u2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/a2a/agents/ghg")
+                    .header("content-type", "application/json")
+                    .header("x-synapse-tenant", "unary-tenant")
+                    .body(Body::from(
+                        json!({"jsonrpc": "2.0", "id": 8, "method": "message/send", "params": {}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(u2.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(u2.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(u2.headers()["x-synapse-quota-policy"], "a2a-unary-rpm");
+        let u2_bytes = u2.into_body().collect().await.unwrap().to_bytes();
+        let u2_json: Value = serde_json::from_slice(&u2_bytes).unwrap();
+        assert_eq!(u2_json["jsonrpc"], "2.0");
+        assert_eq!(u2_json["id"], 8);
+        assert_eq!(u2_json["error"]["code"], -32004);
+        assert!(u2_json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("quota exceeded: "));
+
+        // 3. Streaming SSE holds `max_concurrent = 1` inside `A2aStreamFinalizer` until stream closes!
+        let mut sse_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/a2a/agents/ghg")
+                    .header("content-type", "application/json")
+                    .header("accept", "text/event-stream")
+                    .header("x-synapse-tenant", "stream-tenant")
+                    .body(Body::from(
+                        json!({"jsonrpc": "2.0", "id": 10, "method": "message/stream", "params": {}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        sse_tx
+            .send(Ok(Bytes::from(
+                "data: {\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{}}\n\n",
+            )))
+            .await
+            .unwrap();
+        let first_frame = sse_resp.body_mut().frame().await.unwrap().unwrap();
+        assert!(first_frame.is_data());
+
+        // While `sse_resp` is still open, a concurrent request for `stream-tenant` gets 429 -32004!
+        let conc_rejected = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/a2a/agents/ghg")
+                    .header("content-type", "application/json")
+                    .header("x-synapse-tenant", "stream-tenant")
+                    .body(Body::from(
+                        json!({"jsonrpc": "2.0", "id": 11, "method": "message/send", "params": {}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conc_rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            conc_rejected.headers()["x-synapse-quota-policy"],
+            "a2a-agent-conc"
+        );
+
+        // Close SSE stream and drain -> releases `max_concurrent = 1`, allowing next call!
+        drop(sse_tx);
+        let _ = sse_resp.into_body().collect().await.unwrap();
+
+        let after_release = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/a2a/agents/ghg")
+                    .header("content-type", "application/json")
+                    .header("x-synapse-tenant", "stream-tenant")
+                    .body(Body::from(
+                        json!({"jsonrpc": "2.0", "id": 12, "method": "message/send", "params": {}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_release.status(), StatusCode::OK);
+
+        for _ in 0..100 {
+            if store.entries().len() >= 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let rows = store.entries();
+        assert!(
+            rows.iter()
+                .any(|r| r.op == "a2a_call" && r.status == "rate_limited"),
+            "expected a2a_call rate_limited ledger row in {rows:?}"
+        );
+
+        let prom = scrape(&exporter);
+        assert!(
+            prom.contains(
+                r#"synapse_a2a_requests_total{agent="ghg",method="message/send",mode="unary",outcome="rate_limited"}"#
+            ),
             "{prom}"
         );
     }

@@ -47,6 +47,7 @@ use crate::gateway::{Gateway, GatewaySnapshot, RequestCtx};
 use crate::guard::leaves::{mcp_argument_leaves, mcp_call_result_leaves};
 use crate::guard::GuardLane;
 use crate::ledger::UsageEntry;
+use crate::quotas::{QuotaCheck, QuotaSurface, QuotaTarget};
 use crate::server::stamped_ctx;
 
 /// Maximum inbound MCP HTTP request body size (`16 MiB`).
@@ -61,6 +62,7 @@ const MAX_TOOL_NAME_LEN: usize = 128;
 const MAX_SESSION_ID_LEN: usize = 256;
 
 const UPSTREAM_UNAVAILABLE_MESSAGE: &str = "upstream MCP server unavailable";
+const MCP_QUOTA_EXCEEDED_CODE: ErrorCode = ErrorCode(-32004);
 
 type UpstreamClient = RunningService<RoleClient, ClientInfo>;
 
@@ -514,7 +516,7 @@ async fn list_mcp_servers(
     headers: HeaderMap,
     uri: Uri,
     extensions: Extensions,
-) -> Result<Json<McpServerCatalog>, StatusCode> {
+) -> Response {
     let (mut ctx, request_id) = stamped_ctx(auth_ctx, &headers);
     ctx.tenant = ctx.tenant.filter(|s| !s.is_empty());
     let mut tenant = ctx
@@ -523,12 +525,15 @@ async fn list_mcp_servers(
         .unwrap_or(&state.gateway.default_tenant)
         .to_string();
 
-    let gateway_base = resolve_gateway_base_url(
+    let gateway_base = match resolve_gateway_base_url(
         state.public_base_url.as_deref(),
         &headers,
         &uri,
         &extensions,
-    )?;
+    ) {
+        Ok(base) => base,
+        Err(status) => return status.into_response(),
+    };
 
     let snap = state.gateway.snapshot();
     if snap.extensions.is_active_for(ExtensionSurface::Mcp) {
@@ -556,10 +561,27 @@ async fn list_mcp_servers(
                     .to_string();
                 ctx = updated_ctx;
             }
-            ExtensionVerdict::Deny { .. } => return Err(StatusCode::FORBIDDEN),
-            ExtensionVerdict::Unavailable { .. } => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            ExtensionVerdict::Deny { .. } => return StatusCode::FORBIDDEN.into_response(),
+            ExtensionVerdict::Unavailable { .. } => {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
         }
     }
+
+    let mut quota_lease = match state.gateway.quota_tracker.acquire_observed(
+        &snap.quota_policy,
+        &QuotaCheck {
+            surface: QuotaSurface::Mcp,
+            default_tenant: &state.gateway.default_tenant,
+            ctx: &ctx,
+            target: QuotaTarget::default(),
+            estimated_input_tokens: 0,
+        },
+        &state.gateway.metrics,
+    ) {
+        Ok(lease) => lease,
+        Err(rej) => return GatewayError::from(rej).into_response(),
+    };
 
     let policy = &snap.access_policy;
     let servers = state
@@ -573,10 +595,13 @@ async fn list_mcp_servers(
         })
         .collect();
 
-    Ok(Json(McpServerCatalog {
+    quota_lease.record_usage(0, 0.0);
+
+    Json(McpServerCatalog {
         version: "1.0".into(),
         servers,
-    }))
+    })
+    .into_response()
 }
 
 fn resolve_gateway_base_url(
@@ -987,6 +1012,7 @@ fn enqueue_mcp_usage(
         tenant: tenant.to_string(),
         workspace: attr.workspace,
         user: attr.user,
+        agent_id: attr.agent_id,
         thread: attr.thread,
         message: attr.message,
         route,
@@ -1121,6 +1147,36 @@ impl ServerHandler for GatewayMcpHandler {
             ));
         };
 
+        let mut quota_lease = match self.gateway.quota_tracker.acquire_observed(
+            &snap.quota_policy,
+            &QuotaCheck {
+                surface: QuotaSurface::Mcp,
+                default_tenant: &self.gateway.default_tenant,
+                ctx: &meta.ctx,
+                target: QuotaTarget {
+                    mcp_server: Some(&meta.server),
+                    ..Default::default()
+                },
+                estimated_input_tokens: 0,
+            },
+            &self.gateway.metrics,
+        ) {
+            Ok(lease) => lease,
+            Err(rej) => {
+                self.gateway.metrics.mcp_request(
+                    &meta.server,
+                    "_list",
+                    "rate_limited",
+                    started.elapsed().as_secs_f64(),
+                );
+                return Err(McpError::new(
+                    MCP_QUOTA_EXCEEDED_CODE,
+                    format!("quota exceeded: {}", rej.message),
+                    None,
+                ));
+            }
+        };
+
         let Ok((key, header_map)) = build_upstream_headers(&upstream, &meta.ctx, &meta.tenant)
         else {
             self.gateway.metrics.mcp_request(
@@ -1197,6 +1253,7 @@ impl ServerHandler for GatewayMcpHandler {
             });
         }
 
+        quota_lease.record_usage(0, 0.0);
         self.gateway.metrics.mcp_request(
             &meta.server,
             "_list",
@@ -1335,7 +1392,7 @@ impl ServerHandler for GatewayMcpHandler {
             }
         }
 
-        // Step 2 — Resolve server & run Input Guardrails (`GuardLane::Mcp`).
+        // Step 2 — Resolve server, enforce quotas, & run Input Guardrails (`GuardLane::Mcp`).
         let Some(upstream) = self.registry.get(&meta.server) else {
             return Err(McpError::new(
                 ErrorCode(-32004),
@@ -1343,6 +1400,47 @@ impl ServerHandler for GatewayMcpHandler {
                 None,
             ));
         };
+
+        let mut quota_lease = match self.gateway.quota_tracker.acquire_observed(
+            &snap.quota_policy,
+            &QuotaCheck {
+                surface: QuotaSurface::Mcp,
+                default_tenant: &self.gateway.default_tenant,
+                ctx: &meta.ctx,
+                target: QuotaTarget {
+                    mcp_server: Some(&meta.server),
+                    ..Default::default()
+                },
+                estimated_input_tokens: 0,
+            },
+            &self.gateway.metrics,
+        ) {
+            Ok(lease) => lease,
+            Err(rej) => {
+                self.gateway.metrics.mcp_request(
+                    &meta.server,
+                    &tool,
+                    "rate_limited",
+                    started.elapsed().as_secs_f64(),
+                );
+                enqueue_mcp_usage(
+                    &self.gateway,
+                    &snap,
+                    &meta.ctx,
+                    &meta.tenant,
+                    &meta.server,
+                    &tool,
+                    &meta.request_id,
+                    "rate_limited",
+                );
+                return Err(McpError::new(
+                    MCP_QUOTA_EXCEEDED_CODE,
+                    format!("quota exceeded: {}", rej.message),
+                    None,
+                ));
+            }
+        };
+
         let policy = upstream.policy.as_deref().unwrap_or("default");
         let route = format!("mcp:{}", meta.server);
 
@@ -1356,6 +1454,7 @@ impl ServerHandler for GatewayMcpHandler {
                 mcp_argument_leaves(&mut request.arguments),
                 &meta.ctx,
                 &meta.request_id,
+                Some(&mut quota_lease),
             )
             .await
         {
@@ -1635,6 +1734,7 @@ impl ServerHandler for GatewayMcpHandler {
         }
 
         // Step 5 — Finalize Metrics & Ledger.
+        quota_lease.record_usage(0, 0.0);
         let (outcome, status) = if result.is_error == Some(true) {
             ("rpc_error", "error")
         } else {
@@ -2099,6 +2199,7 @@ mod tests {
                 harnesses: Arc::clone(pinned_v1.harnesses()),
                 access_policy: enforcing_v2,
                 extensions: Arc::clone(pinned_v1.extensions()),
+                quota_policy: Arc::clone(pinned_v1.quota_policy()),
             },
         ));
         assert_eq!(swapped_v2.revision, 2);
@@ -2135,5 +2236,254 @@ mod tests {
         assert!(Arc::ptr_eq(&meta_unpinned.snap, &swapped_v2));
         assert_eq!(meta_unpinned.snap.revision, 2);
         assert!(meta_unpinned.snap.access_policy().is_enforcing());
+    }
+
+    #[tokio::test]
+    async fn mcp_surface_enforces_quotas_on_catalog_list_tools_and_call_tool() {
+        #[derive(Clone, Default)]
+        struct EchoMcpServer;
+        impl ServerHandler for EchoMcpServer {
+            fn get_info(&self) -> ServerInfo {
+                ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            }
+            async fn list_tools(
+                &self,
+                _req: Option<PaginatedRequestParams>,
+                _ctx: RequestContext<RoleServer>,
+            ) -> Result<ListToolsResult, McpError> {
+                Ok(ListToolsResult::with_all_items(vec![Tool::new(
+                    "ping",
+                    "ping tool",
+                    serde_json::Map::new(),
+                )]))
+            }
+            async fn call_tool(
+                &self,
+                _req: CallToolRequestParams,
+                _ctx: RequestContext<RoleServer>,
+            ) -> Result<CallToolResult, McpError> {
+                Ok(CallToolResult::success(vec![ContentBlock::text("pong")]))
+            }
+        }
+
+        let upstream_svc = StreamableHttpService::new(
+            || Ok(EchoMcpServer),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default(),
+        );
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                upstream_listener,
+                Router::new().nest_service("/mcp", upstream_svc),
+            )
+            .await;
+        });
+
+        let (metrics, exporter) = crate::telemetry::test_metrics();
+        let routes =
+            crate::routing::table::RouteTable::from_toml_str("[routes.\"d\"]\nlegs = []").unwrap();
+        let catalog = crate::providers::Catalog::build(
+            &HashMap::new(),
+            &routes.referenced_providers(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let store = Arc::new(crate::ledger::InMemoryLedger::default());
+        let ledger = crate::ledger::LedgerHandle::spawn_with_metrics(
+            store.clone() as Arc<dyn crate::ledger::LedgerStore>,
+            32,
+            metrics.clone(),
+        );
+        let quota_policy = crate::quotas::QuotaPolicy::from_toml_str(
+            r#"
+            [[quotas]]
+            name = "mcp-catalog-cap"
+            scope_by = "tenant"
+            surfaces = ["mcp"]
+            tenants = ["cat-tenant"]
+            requests_per_minute = 1
+            burst_requests = 1
+
+            [[quotas]]
+            name = "mcp-erp-cap"
+            scope_by = "tenant"
+            surfaces = ["mcp"]
+            tenants = ["rpc-tenant"]
+            requests_per_minute = 2
+            burst_requests = 2
+            "#,
+        )
+        .unwrap();
+
+        let gw = Arc::new(
+            Gateway::builder()
+                .routes(routes)
+                .catalog(catalog)
+                .pricing(crate::pricing::PricingTable::default())
+                .ledger(ledger)
+                .quota_policy(quota_policy)
+                .metrics(metrics)
+                .build()
+                .unwrap(),
+        );
+        let reg = Arc::new(McpRegistry::new());
+        reg.register("erp".into(), format!("http://{upstream_addr}/mcp"), None);
+
+        let app = mcp_public_and_proxy_router(gw.clone(), reg, None);
+
+        // 1. GET /mcp/servers enforces `mcp-catalog-cap`: 1st 200 OK, 2nd 429 + Retry-After!
+        let c1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/mcp/servers")
+                    .header("x-synapse-tenant", "cat-tenant")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(c1.status(), StatusCode::OK);
+
+        let c2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/mcp/servers")
+                    .header("x-synapse-tenant", "cat-tenant")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(c2.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(c2.headers().contains_key(axum::http::header::RETRY_AFTER));
+        assert_eq!(c2.headers()["x-synapse-quota-policy"], "mcp-catalog-cap");
+
+        // 2. Serve `app` for `rmcp` client to test `tools/list` + `tools/call` `-32004`.
+        let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, app).await;
+        });
+
+        // Calling `tools/list` on an unknown MCP server returns -32004 BEFORE debiting `mcp-erp-cap`!
+        let mut missing_headers = HashMap::new();
+        missing_headers.insert(
+            HeaderName::from_static("x-synapse-tenant"),
+            HeaderValue::from_static("rpc-tenant"),
+        );
+        let missing_transport = StreamableHttpClientTransport::from_config(
+            StreamableHttpClientTransportConfig::with_uri(format!(
+                "http://{gw_addr}/mcp/nonexistent"
+            ))
+            .custom_headers(missing_headers),
+        );
+        let missing_client = ClientInfo::new(
+            ClientCapabilities::default(),
+            Implementation::new("quota-mcp-missing", "1.0"),
+        )
+        .serve(missing_transport)
+        .await
+        .unwrap();
+        let missing_err = missing_client
+            .list_tools(None)
+            .await
+            .expect_err("unknown server must fail");
+        assert!(missing_err
+            .to_string()
+            .contains("Unknown or expired MCP server"));
+        let _ = missing_client.cancel().await;
+
+        let mut custom_headers = HashMap::new();
+        custom_headers.insert(
+            HeaderName::from_static("x-synapse-tenant"),
+            HeaderValue::from_static("rpc-tenant"),
+        );
+        let transport = StreamableHttpClientTransport::from_config(
+            StreamableHttpClientTransportConfig::with_uri(format!("http://{gw_addr}/mcp/erp"))
+                .custom_headers(custom_headers),
+        );
+        let client = ClientInfo::new(
+            ClientCapabilities::default(),
+            Implementation::new("quota-mcp-client", "1.0"),
+        )
+        .serve(transport)
+        .await
+        .unwrap();
+
+        // Burst = 2: 1st `list_tools` OK, 2nd `call_tool` OK, 3rd `list_tools` -> -32004, 4th `call_tool` -> -32004 + ledger `rate_limited`!
+        let listed = client.list_tools(None).await.unwrap();
+        assert_eq!(listed.tools.len(), 1);
+        let called = client
+            .call_tool(CallToolRequestParams::new("ping"))
+            .await
+            .unwrap();
+        assert_eq!(called.is_error, Some(false));
+
+        let list_err = client
+            .list_tools(None)
+            .await
+            .expect_err("3rd MCP call should exceed burst=2");
+        match list_err {
+            ServiceError::McpError(err) => {
+                assert_eq!(err.code, ErrorCode(-32004));
+                assert!(
+                    err.message.contains("quota exceeded:"),
+                    "unexpected message: {}",
+                    err.message
+                );
+            }
+            other => panic!("expected McpError(-32004), got {other:?}"),
+        }
+
+        let call_err = client
+            .call_tool(CallToolRequestParams::new("ping"))
+            .await
+            .expect_err("4th MCP call should exceed burst=2");
+        match call_err {
+            ServiceError::McpError(err) => {
+                assert_eq!(err.code, ErrorCode(-32004));
+                assert!(
+                    err.message.contains("quota exceeded:"),
+                    "unexpected message: {}",
+                    err.message
+                );
+            }
+            other => panic!("expected McpError(-32004), got {other:?}"),
+        }
+
+        let _ = client.cancel().await;
+
+        for _ in 0..100 {
+            if store.entries().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let rows = store.entries();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].op, "mcp_call");
+        assert_eq!(rows[0].status, "ok");
+        assert_eq!(rows[1].op, "mcp_call");
+        assert_eq!(rows[1].status, "rate_limited");
+        assert_eq!(rows[1].input_tokens, 0);
+        assert_eq!(rows[1].cost_usd, 0.0);
+
+        let prom = crate::telemetry::scrape(&exporter);
+        assert!(
+            prom.contains(
+                r#"synapse_mcp_requests_total{outcome="rate_limited",server="erp",tool="_list"} 1"#
+            ),
+            "{prom}"
+        );
+        assert!(
+            prom.contains(
+                r#"synapse_mcp_requests_total{outcome="rate_limited",server="erp",tool="ping"} 1"#
+            ),
+            "{prom}"
+        );
     }
 }

@@ -43,6 +43,9 @@ impl SqliteLedger {
         let _ = sqlx::query("ALTER TABLE usage_events ADD COLUMN user_id TEXT")
             .execute(&pool)
             .await;
+        let _ = sqlx::query("ALTER TABLE usage_events ADD COLUMN agent_id TEXT")
+            .execute(&pool)
+            .await;
         let _ = sqlx::query("ALTER TABLE usage_events ADD COLUMN thread_id TEXT")
             .execute(&pool)
             .await;
@@ -77,15 +80,16 @@ impl LedgerStore for SqliteLedger {
     async fn record(&self, e: &UsageEntry) -> Result<(), LedgerError> {
         sqlx::query(
             "INSERT INTO usage_events \
-             (ts, tenant, workspace, user_id, thread_id, message_id, route, provider, model, lane, \
+             (ts, tenant, workspace, user_id, agent_id, thread_id, message_id, route, provider, model, lane, \
               input_tokens, output_tokens, cost_usd, request_id, status, user_task_type, ai_task_type, \
               score, confidence, tier, outcome) \
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(e.ts.to_rfc3339())
         .bind(&e.tenant)
         .bind(&e.workspace)
         .bind(&e.user)
+        .bind(&e.agent_id)
         .bind(&e.thread)
         .bind(&e.message)
         .bind(&e.route)
@@ -122,6 +126,7 @@ mod tests {
             tenant: "acme".into(),
             workspace: None,
             user: None,
+            agent_id: None,
             thread: None,
             message: None,
             route: "fast".into(),
@@ -241,15 +246,20 @@ mod tests {
 
         let store = SqliteLedger::connect(&dsn).await.unwrap();
         let e = UsageEntry {
+            agent_id: Some("spiffe://prod.acme/ns/fin/sa/bot".into()),
             user_task_type: Some("summarisation".into()),
             ai_task_type: "conversation".into(),
             ..entry()
         };
         store.record(&e).await.unwrap();
-        let row = sqlx::query("SELECT user_task_type, ai_task_type FROM usage_events")
+        let row = sqlx::query("SELECT agent_id, user_task_type, ai_task_type FROM usage_events")
             .fetch_one(&store.pool)
             .await
             .unwrap();
+        assert_eq!(
+            row.get::<Option<String>, _>("agent_id"),
+            Some("spiffe://prod.acme/ns/fin/sa/bot".to_string())
+        );
         assert_eq!(
             row.get::<Option<String>, _>("user_task_type"),
             Some("summarisation".to_string())
@@ -260,5 +270,18 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn persists_agent_id_column_and_null_when_absent() {
+        let with_agent = UsageEntry {
+            agent_id: Some("spiffe://prod.acme/ns/ai/sa/worker".into()),
+            ..entry()
+        };
+        assert_eq!(
+            stored_column(&with_agent, "agent_id").await,
+            Some("spiffe://prod.acme/ns/ai/sa/worker".to_string())
+        );
+        assert_eq!(stored_column(&entry(), "agent_id").await, None);
     }
 }

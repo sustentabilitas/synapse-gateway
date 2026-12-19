@@ -34,6 +34,7 @@ Relative paths resolve against the gateway's working directory. In the Docker im
 | `SYNAPSE_MCP_PATH` | `config/mcp.toml` | Seed file for the in-memory MCP server registry (`GET /mcp/servers`, `/mcp/{server}`, and `/internal/mcp/servers`), supporting `${ENV_VAR}` outbound header credential expansion (`$${LITERAL}` escaping). Optional: without the file, the registry starts empty; if present with unset/empty `${ENV_VAR}` references, startup fails fast. See [MCP registration](../synapse-family/mcp/registration.md). |
 | `SYNAPSE_ACCESS_POLICY_PATH` | `config/access_policy.toml` | Declarative default-deny RBAC policy governing MCP servers/tools and A2A peer agents. Behavior when absent depends on `SYNAPSE_ACCESS_POLICY_MODE`. See [Access policy (RBAC)](access-policy.md). |
 | `SYNAPSE_EXTENSIONS_PATH` | `config/extensions.toml` | External synchronous Service Extensions (`webhook` and `envoy_http` policy callouts) across Model, MCP, and A2A surfaces. Behavior when absent depends on `SYNAPSE_EXTENSIONS_MODE`. See [Service extensions](service-extensions.md). |
+| `SYNAPSE_QUOTAS_PATH` | `config/quotas.toml` | Declarative rate limits, concurrency caps, and rolling USD spend quotas across Model, MCP, and A2A surfaces. Behavior when absent depends on `SYNAPSE_QUOTAS_MODE`. See [Quotas and rate limiting](quotas-and-rate-limiting.md). |
 
 ## Hot-reload, Kubernetes CRDs, and shutdown {#hot-reload-and-kubernetes-crds}
 
@@ -42,9 +43,9 @@ precedence rules, and manifests.
 
 | Variable | Default | Description |
 |---|---|---|
-| `SYNAPSE_CONFIG_WATCH` | `false` | `true` (or `1`) polls all nine configuration file paths (following Kubernetes ConfigMap `..data` symlinks) and triggers an atomic hot-reload whenever their content fingerprint changes. Unknown boolean strings fail startup. |
+| `SYNAPSE_CONFIG_WATCH` | `false` | `true` (or `1`) polls all ten configuration file paths (following Kubernetes ConfigMap `..data` symlinks) and triggers an atomic hot-reload whenever their content fingerprint changes. Unknown boolean strings fail startup. |
 | `SYNAPSE_CONFIG_WATCH_INTERVAL_SECS` | `5` | Polling interval in seconds for `SYNAPSE_CONFIG_WATCH` (`>= 1`; `0` or non-integers fail startup). |
-| `SYNAPSE_K8S_WATCH` | `false` | `true` (or `1`) performs an initial blocking list sync and starts live NDJSON watches for `synapse.sustentabilitas.io/v1alpha1` CRDs (`SynapseRoute`, `SynapseGuardrailPolicy`, `SynapseAccessPolicy`, `SynapseMcpServer`, `SynapseA2aAgent`). |
+| `SYNAPSE_K8S_WATCH` | `false` | `true` (or `1`) performs an initial blocking list sync and starts live NDJSON watches for `synapse.sustentabilitas.io/v1alpha1` CRDs (`SynapseRoute`, `SynapseGuardrailPolicy`, `SynapseAccessPolicy`, `SynapseMcpServer`, `SynapseA2aAgent`, `SynapseQuotaPolicy`). |
 | `SYNAPSE_K8S_API_URL` | `https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT` | Explicit `http://` or `https://` Kubernetes API server base URL (no userinfo, query, or fragment). Required when `SYNAPSE_K8S_WATCH=true` outside a cluster without `KUBERNETES_SERVICE_HOST`. |
 | `SYNAPSE_K8S_NAMESPACE` | ServiceAccount namespace or `default` | Single namespace to watch, or `*` for cluster-wide watches across all namespaces. When unset, reads `/var/run/secrets/kubernetes.io/serviceaccount/namespace`, falling back to `default`. |
 | `SYNAPSE_K8S_TOKEN_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | Projected ServiceAccount bearer token file re-read from disk before every Kubernetes API request. |
@@ -59,6 +60,7 @@ precedence rules, and manifests.
 | `SYNAPSE_GUARDRAILS` | `required` | `required` refuses to start when the guardrails file is missing, or when a route, embedding alias, A2A agent (`a2a.toml`), or MCP server (`mcp.toml`) names a policy the file does not define. `optional` starts with guardrails off when the file is missing, and logs a warning for each undefined policy. Any value other than `optional` means `required`. |
 | `SYNAPSE_ACCESS_POLICY_MODE` | `optional` | Controls RBAC enforcement for `SYNAPSE_ACCESS_POLICY_PATH`: `disabled` ignores the file and allows all authenticated MCP/A2A access; `optional` runs permissively when the file is absent and enforces strict default-deny when present; `required` refuses to start if the file is missing or invalid and enforces strict default-deny. An unknown value stops the gateway at startup. See [Access policy (RBAC)](access-policy.md). |
 | `SYNAPSE_EXTENSIONS_MODE` | `optional` | Controls loading of `SYNAPSE_EXTENSIONS_PATH`: `disabled` ignores the file and disables service extensions; `optional` runs without extensions when the file is genuinely absent, parses and enforces when present, and fails closed on broken symlinks, directories, or permission errors; `required` refuses to start if the file is missing or invalid. An unknown value stops the gateway at startup. See [Service extensions](service-extensions.md). |
+| `SYNAPSE_QUOTAS_MODE` | `optional` | Controls loading of `SYNAPSE_QUOTAS_PATH` and `SynapseQuotaPolicy` CRDs: `disabled` bypasses all rate limits and quotas; `optional` runs without quotas when neither file nor CRD exists, enforces when present, and fails closed on broken symlinks, directories, or permission errors; `required` refuses to start if neither file nor CRD exists. An unknown value stops the gateway at startup. See [Quotas and rate limiting](quotas-and-rate-limiting.md). |
 | `SYNAPSE_PASSTHROUGH_MODELS` | `routed` | `routed` makes the Gemini passthrough forward only a route alias or a model that is a `vertex` leg of a route; anything else gets `404`. `any` forwards unknown models as a single leg. Any value other than `any` means `routed`. |
 
 Each provider reads its own credential and endpoint variables. The table lists them; see
@@ -103,6 +105,7 @@ Vertex lane has no first-chunk or idle timeout: only the provider HTTP timeout b
 | `SYNAPSE_LEDGER_SNS_TOPIC_ARN` | — | AWS SNS topic ARN. Required for the `sns` sink. |
 | `SYNAPSE_LEDGER_SNS_REGION` | — | AWS region of the topic. Without it, the AWS SDK's default region chain applies. |
 | `SYNAPSE_EMBED_DEFAULT_INPUT_PRICE_PER_MTOK` | `0.10` | USD per 1,000,000 input tokens for embedding models without an entry in `pricing.toml`. An unparseable value means `0.10`. |
+| `SYNAPSE_QUOTA_SYNC_SECS` | `10` | Background Postgres fleet-spend synchronization interval in seconds (`0..=3600`; `0` disables database spend sync; values outside `0..=3600` or non-integers fail startup). Active when the `postgres` ledger sink connects. See [Multi-replica fleet spend sync](quotas-and-rate-limiting.md#postgres-fleet-spend-sync). |
 
 The `postgres`, `pubsub` and `sns` sinks need the Cargo features `ledger-postgres`,
 `ledger-pubsub` and `ledger-sns`; the Docker image includes all of them. A sink whose

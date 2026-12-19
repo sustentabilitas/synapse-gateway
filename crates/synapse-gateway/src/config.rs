@@ -16,6 +16,9 @@ pub struct Config {
     pub access_policy_mode: AccessPolicyMode,
     pub extensions_path: String,
     pub extensions_mode: crate::extensions::ExtensionsMode,
+    pub quotas_path: String,
+    pub quotas_mode: crate::quotas::QuotasMode,
+    pub quota_sync_interval: Duration,
     pub ai_task_types_path: String,
     pub harnesses_path: String,
     pub config_watch: bool,
@@ -533,6 +536,14 @@ impl Config {
             (1..=3600).contains(&shutdown_secs),
             "SYNAPSE_SHUTDOWN_TIMEOUT_SECS must be in 1..=3600, got {shutdown_secs}"
         );
+        let quota_sync_secs: u64 = get_or("SYNAPSE_QUOTA_SYNC_SECS", "10")
+            .trim()
+            .parse()
+            .map_err(|e| anyhow::anyhow!("SYNAPSE_QUOTA_SYNC_SECS: {e}"))?;
+        anyhow::ensure!(
+            quota_sync_secs <= 3600,
+            "SYNAPSE_QUOTA_SYNC_SECS must be in 0..=3600, got {quota_sync_secs}"
+        );
         Ok(Self {
             addr: get_or("SYNAPSE_ADDR", "0.0.0.0:8080"),
             metrics_addr: get_or("SYNAPSE_METRICS_ADDR", "0.0.0.0:9090"),
@@ -545,6 +556,9 @@ impl Config {
             access_policy_mode: AccessPolicyMode::from_env(env)?,
             extensions_path: get_or("SYNAPSE_EXTENSIONS_PATH", "config/extensions.toml"),
             extensions_mode: crate::extensions::ExtensionsMode::from_env(env)?,
+            quotas_path: get_or("SYNAPSE_QUOTAS_PATH", "config/quotas.toml"),
+            quotas_mode: crate::quotas::QuotasMode::from_env(env)?,
+            quota_sync_interval: Duration::from_secs(quota_sync_secs),
             ai_task_types_path: get_or("SYNAPSE_AI_TASK_TYPES_PATH", "config/ai_task_types.toml"),
             harnesses_path: get_or("SYNAPSE_HARNESSES_PATH", "config/harnesses.toml"),
             config_watch,
@@ -1211,5 +1225,37 @@ mod tests {
         );
         assert!(Config::from_env_map(&env(&[("SYNAPSE_SHUTDOWN_TIMEOUT_SECS", "0")])).is_err());
         assert!(Config::from_env_map(&env(&[("SYNAPSE_SHUTDOWN_TIMEOUT_SECS", "3601")])).is_err());
+    }
+
+    #[test]
+    fn quotas_env_vars_default_parse_and_validate_sync_bounds() {
+        use crate::quotas::QuotasMode;
+
+        let defaults = Config::from_env_map(&env(&[])).unwrap();
+        assert_eq!(defaults.quotas_path, "config/quotas.toml");
+        assert_eq!(defaults.quotas_mode, QuotasMode::Optional);
+        assert_eq!(defaults.quota_sync_interval, Duration::from_secs(10));
+
+        let custom = Config::from_env_map(&env(&[
+            ("SYNAPSE_QUOTAS_PATH", "/etc/synapse/quotas.toml"),
+            ("SYNAPSE_QUOTAS_MODE", " REQUIRED "),
+            ("SYNAPSE_QUOTA_SYNC_SECS", "0"),
+        ]))
+        .unwrap();
+        assert_eq!(custom.quotas_path, "/etc/synapse/quotas.toml");
+        assert_eq!(custom.quotas_mode, QuotasMode::Required);
+        assert_eq!(custom.quota_sync_interval, Duration::ZERO);
+
+        let disabled = Config::from_env_map(&env(&[
+            ("SYNAPSE_QUOTAS_MODE", "disabled"),
+            ("SYNAPSE_QUOTA_SYNC_SECS", "3600"),
+        ]))
+        .unwrap();
+        assert_eq!(disabled.quotas_mode, QuotasMode::Disabled);
+        assert_eq!(disabled.quota_sync_interval, Duration::from_secs(3600));
+
+        assert!(Config::from_env_map(&env(&[("SYNAPSE_QUOTAS_MODE", "bogus")])).is_err());
+        assert!(Config::from_env_map(&env(&[("SYNAPSE_QUOTA_SYNC_SECS", "3601")])).is_err());
+        assert!(Config::from_env_map(&env(&[("SYNAPSE_QUOTA_SYNC_SECS", "abc")])).is_err());
     }
 }

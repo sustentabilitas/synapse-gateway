@@ -7,15 +7,6 @@ description: Lo que el gateway y sus crates hermanos aún no hacen, y las carenc
 Esta página reúne lo que Synapse no hace, para que puedas planificar en consecuencia antes de
 depender de ello. Cada punto enlaza a la página que lo trata en detalle.
 
-## Planificado {#planned}
-
-Esto no está en la versión actual y está planificado para versiones futuras:
-
-- **Limitación de tasa y cuotas.** Aunque `synapse-gateway` soporta autenticación de entrada
-  SPIFFE mTLS, STS/DPoP y OIDC (`SYNAPSE_AUTH_MODE`) además de RBAC declarativo
-  (`SYNAPSE_ACCESS_POLICY_MODE`), nada dentro del gateway limita la velocidad a la que un cliente
-  autorizado puede consumir tu cuota. Aplica límites de tasa y presupuestos delante del gateway.
-
 ## Campos de la petición {#request-fields}
 
 El gateway acepta cualquier campo de chat de OpenAI, pero solo reenvía algunos y descarta el

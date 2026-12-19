@@ -20,6 +20,7 @@ rules:
       - synapseaccesspolicies
       - synapsemcpservers
       - synapsea2aagents
+      - synapsequotapolicies
     verbs:
       - get
       - list
@@ -53,6 +54,7 @@ rules:
       - synapseaccesspolicies
       - synapsemcpservers
       - synapsea2aagents
+      - synapsequotapolicies
     verbs:
       - get
       - list

@@ -50,7 +50,7 @@ pub const MAX_WATCH_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// Embedding route specification inside `SynapseRoute.spec.embedding`.
 pub type EmbeddingRouteSpec = EmbeddingEntry;
 
-/// The five Synapse Kubernetes CustomResourceDefinition kinds.
+/// The six Synapse Kubernetes CustomResourceDefinition kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CrdKind {
     Route,
@@ -58,15 +58,17 @@ pub enum CrdKind {
     AccessPolicy,
     McpServer,
     A2aAgent,
+    QuotaPolicy,
 }
 
 impl CrdKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Route,
         Self::GuardrailPolicy,
         Self::AccessPolicy,
         Self::McpServer,
         Self::A2aAgent,
+        Self::QuotaPolicy,
     ];
 
     pub const fn plural(self) -> &'static str {
@@ -76,6 +78,7 @@ impl CrdKind {
             Self::AccessPolicy => "synapseaccesspolicies",
             Self::McpServer => "synapsemcpservers",
             Self::A2aAgent => "synapsea2aagents",
+            Self::QuotaPolicy => "synapsequotapolicies",
         }
     }
 
@@ -86,6 +89,7 @@ impl CrdKind {
             Self::AccessPolicy => "SynapseAccessPolicy",
             Self::McpServer => "SynapseMcpServer",
             Self::A2aAgent => "SynapseA2aAgent",
+            Self::QuotaPolicy => "SynapseQuotaPolicy",
         }
     }
 
@@ -96,6 +100,7 @@ impl CrdKind {
             Self::AccessPolicy => 2,
             Self::McpServer => 3,
             Self::A2aAgent => 4,
+            Self::QuotaPolicy => 5,
         }
     }
 }
@@ -172,6 +177,14 @@ impl SynapseGuardrailPolicySpec {
 #[serde(deny_unknown_fields)]
 pub struct SynapseAccessPolicySpec {
     pub rules: Vec<AccessRuleConfig>,
+}
+
+/// Spec for `SynapseQuotaPolicy` (`synapsequotapolicies.synapse.sustentabilitas.io/v1alpha1`).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SynapseQuotaPolicySpec {
+    #[serde(default)]
+    pub rules: Vec<crate::quotas::QuotaRuleConfig>,
 }
 
 struct RedactedMap<'a>(&'a HashMap<String, String>);
@@ -361,7 +374,7 @@ pub type KindStoreMap = BTreeMap<(String, String), Value>;
 /// all-or-nothing and recover cleanly on `MODIFIED` or `DELETED`.
 #[derive(Default)]
 pub struct K8sResourceStore {
-    kinds: RwLock<[KindStoreMap; 5]>,
+    kinds: RwLock<[KindStoreMap; 6]>,
 }
 
 impl fmt::Debug for K8sResourceStore {
@@ -413,7 +426,7 @@ impl K8sResourceStore {
         self.kinds.read()[kind.index()].len()
     }
 
-    /// Whether all five CRD maps are empty.
+    /// Whether all six CRD maps are empty.
     pub fn is_empty(&self) -> bool {
         let guard = self.kinds.read();
         guard.iter().all(BTreeMap::is_empty)
@@ -422,7 +435,7 @@ impl K8sResourceStore {
 
 impl OverlaySource for K8sResourceStore {
     fn build_overlay(&self, env: &HashMap<String, String>) -> anyhow::Result<ConfigOverlay> {
-        let snapshot: [KindStoreMap; 5] = self.kinds.read().clone();
+        let snapshot: [KindStoreMap; 6] = self.kinds.read().clone();
         let mut overlay = ConfigOverlay::default();
 
         // 1. SynapseRoute (chat routes, ai_task_types, and embedding routes)
@@ -697,6 +710,34 @@ impl OverlaySource for K8sResourceStore {
             };
 
             overlay.a2a_agents.insert(agent_id, entry);
+        }
+
+        // 6. SynapseQuotaPolicy (deterministic (namespace, metadata.name) order)
+        let quota_policy_map = &snapshot[CrdKind::QuotaPolicy.index()];
+        overlay.has_quota_policy = !quota_policy_map.is_empty();
+        let mut seen_quota_rules: HashMap<String, String> = HashMap::new();
+        for ((ns, meta_name), raw_spec) in quota_policy_map {
+            let obj_ref = validate_stored_key(CrdKind::QuotaPolicy, ns, meta_name)?;
+            let spec: SynapseQuotaPolicySpec = serde_json::from_value(raw_spec.clone())
+                .with_context(|| format!("SynapseQuotaPolicy {obj_ref}: invalid spec"))?;
+            for rule in spec.rules {
+                crate::quotas::QuotaPolicy::from_configs(vec![rule.clone()])
+                    .with_context(|| format!("SynapseQuotaPolicy {obj_ref}"))?;
+                if let Some(prev_ref) = seen_quota_rules.insert(rule.name.clone(), obj_ref.clone())
+                {
+                    if prev_ref == obj_ref {
+                        anyhow::bail!(
+                            "SynapseQuotaPolicy {obj_ref}: duplicate quota rule name '{}'",
+                            rule.name
+                        );
+                    }
+                    anyhow::bail!(
+                        "duplicate SynapseQuotaPolicy rule '{}' claimed by both {prev_ref} and {obj_ref}",
+                        rule.name
+                    );
+                }
+                overlay.quota_rules.push(rule);
+            }
         }
 
         Ok(overlay)
@@ -1220,7 +1261,7 @@ enum WatchOutcome {
 pub struct K8sController {
     client: K8sClient,
     store: Arc<K8sResourceStore>,
-    resource_versions: RwLock<[Option<String>; 5]>,
+    resource_versions: RwLock<[Option<String>; 6]>,
     options: K8sControllerOptions,
 }
 
@@ -1275,7 +1316,7 @@ impl K8sController {
         self.resource_versions.write()[kind.index()] = rv;
     }
 
-    /// Perform an initial `LIST` across all 5 Synapse CRD kinds, populating
+    /// Perform an initial `LIST` across all 6 Synapse CRD kinds, populating
     /// [`K8sResourceStore`] and recording each kind's `metadata.resourceVersion`.
     ///
     /// A `404 Not Found` response means that CRD is not installed in the cluster yet;
@@ -1312,7 +1353,7 @@ impl K8sController {
         Ok(())
     }
 
-    /// Spawn 1 reload debouncer task and 5 per-kind watch tasks. All tasks exit
+    /// Spawn 1 reload debouncer task and 6 per-kind watch tasks. All tasks exit
     /// immediately when `shutdown_rx` transitions to `true` or its sender drops.
     pub fn spawn_watchers(
         self: &Arc<Self>,
@@ -1966,6 +2007,10 @@ mod tests {
                 "SYNAPSE_EXTENSIONS_PATH".to_string(),
                 dir.join("extensions.toml").display().to_string(),
             ),
+            (
+                "SYNAPSE_QUOTAS_PATH".to_string(),
+                dir.join("quotas.toml").display().to_string(),
+            ),
         ]);
         if let Some(ns) = namespace {
             env.insert("SYNAPSE_K8S_NAMESPACE".to_string(), ns.to_string());
@@ -2151,6 +2196,60 @@ mod tests {
             }),
         );
 
+        // 6. SynapseQuotaPolicy (camelCase + snake_case + deterministic (namespace, name) order)
+        store.upsert(
+            CrdKind::QuotaPolicy,
+            "team-b".into(),
+            "second-quota".into(),
+            json!({
+                "rules": [{
+                    "name": "quota-b",
+                    "scope_by": "agent",
+                    "surfaces": ["mcp", "a2a"],
+                    "agents": ["spiffe://prod.acme/*"],
+                    "mcp_servers": ["erp*"],
+                    "a2a_agents": ["invoice-*"],
+                    "requests_per_minute": 60,
+                    "burst_requests": 10,
+                    "max_concurrent": 4,
+                    "hourly_usd": 5.0,
+                    "daily_usd": 25.0,
+                    "monthly_usd": 500.0
+                }]
+            }),
+        );
+        store.upsert(
+            CrdKind::QuotaPolicy,
+            "team-a".into(),
+            "empty-quota".into(),
+            json!({ "rules": [] }),
+        );
+        store.upsert(
+            CrdKind::QuotaPolicy,
+            "team-a".into(),
+            "first-quota".into(),
+            json!({
+                "rules": [{
+                    "name": "quota-a",
+                    "scopeBy": "tenant",
+                    "surfaces": ["model", "mcp", "a2a"],
+                    "tenants": ["acme"],
+                    "users": ["alice"],
+                    "routes": ["fast-*"],
+                    "mcpServers": ["erp"],
+                    "a2aAgents": ["invoice-agent"],
+                    "requestsPerMinute": 120,
+                    "burstRequests": 150,
+                    "maxConcurrent": 16,
+                    "tokensPerMinute": 200000,
+                    "burstTokens": 250000,
+                    "hourlyUsd": 10.0,
+                    "dailyUsd": 100.0,
+                    "monthlyUsd": 1500.0
+                }]
+            }),
+        );
+
         let overlay = store.build_overlay(&env).unwrap();
         assert_eq!(overlay.routes.len(), 2);
         assert!(overlay.routes.contains_key("auto"));
@@ -2180,6 +2279,22 @@ mod tests {
         assert_eq!(overlay.access_rules[1].name.as_deref(), Some("rule-b"));
         assert_eq!(overlay.access_rules[1].effect, Effect::Deny);
 
+        assert!(overlay.has_quota_policy);
+        assert_eq!(overlay.quota_rules.len(), 2);
+        assert_eq!(overlay.quota_rules[0].name, "quota-a");
+        assert_eq!(overlay.quota_rules[0].requests_per_minute, Some(120));
+        assert_eq!(overlay.quota_rules[0].burst_requests, Some(150));
+        assert_eq!(overlay.quota_rules[0].max_concurrent, Some(16));
+        assert_eq!(overlay.quota_rules[0].tokens_per_minute, Some(200_000));
+        assert_eq!(overlay.quota_rules[0].burst_tokens, Some(250_000));
+        assert_eq!(overlay.quota_rules[0].daily_usd, Some(100.0));
+        assert_eq!(overlay.quota_rules[1].name, "quota-b");
+        assert_eq!(
+            overlay.quota_rules[1].scope_by,
+            crate::quotas::QuotaScope::Agent
+        );
+        assert_eq!(overlay.quota_rules[1].monthly_usd, Some(500.0));
+
         let mcp = &overlay.mcp_servers["erp"];
         assert_eq!(mcp.headers["Authorization"], "Bearer mcp-live-secret");
 
@@ -2197,7 +2312,7 @@ mod tests {
             other => panic!("expected Seed entry, got {other:?}"),
         }
 
-        // Unknown fields are strictly rejected across all 5 CRD kinds!
+        // Unknown fields are strictly rejected across all 6 CRD kinds!
         for (kind, bad_spec) in [
             (
                 CrdKind::Route,
@@ -2222,6 +2337,14 @@ mod tests {
             (
                 CrdKind::A2aAgent,
                 json!({ "name": "A", "endpointUrl": "https://a.internal", "bogusA2a": true }),
+            ),
+            (
+                CrdKind::QuotaPolicy,
+                json!({ "rules": [], "bogusQuota": true }),
+            ),
+            (
+                CrdKind::QuotaPolicy,
+                json!({ "rules": [{ "name": "q1", "requestsPerMinute": 10, "bogusRuleKey": true }] }),
             ),
         ] {
             let bad_store = K8sResourceStore::new();
@@ -2419,6 +2542,56 @@ mod tests {
         assert!(
             err.contains("ns-1/bot") && err.contains("ns-2/bot-two"),
             "got: {err}"
+        );
+
+        // 5. Duplicate SynapseQuotaPolicy rule name (both cross-namespace and intra-CRD)
+        let quota_store = K8sResourceStore::new();
+        quota_store.upsert(
+            CrdKind::QuotaPolicy,
+            "ns-alpha".into(),
+            "quota-one".into(),
+            json!({
+                "rules": [{ "name": "shared-limit", "requestsPerMinute": 60 }]
+            }),
+        );
+        quota_store.upsert(
+            CrdKind::QuotaPolicy,
+            "ns-beta".into(),
+            "quota-two".into(),
+            json!({
+                "rules": [{ "name": "shared-limit", "dailyUsd": 10.0 }]
+            }),
+        );
+        let err = format!(
+            "{:#}",
+            quota_store.build_overlay(&HashMap::new()).unwrap_err()
+        );
+        assert!(
+            err.contains("ns-alpha/quota-one") && err.contains("ns-beta/quota-two"),
+            "got: {err}"
+        );
+
+        let intra_quota_store = K8sResourceStore::new();
+        intra_quota_store.upsert(
+            CrdKind::QuotaPolicy,
+            "ns-alpha".into(),
+            "quota-dup".into(),
+            json!({
+                "rules": [
+                    { "name": "dup-rule", "requestsPerMinute": 60 },
+                    { "name": "dup-rule", "dailyUsd": 5.0 }
+                ]
+            }),
+        );
+        let intra_err = format!(
+            "{:#}",
+            intra_quota_store
+                .build_overlay(&HashMap::new())
+                .unwrap_err()
+        );
+        assert!(
+            intra_err.contains("ns-alpha/quota-dup") && intra_err.contains("dup-rule"),
+            "got: {intra_err}"
         );
     }
 
@@ -2823,7 +2996,7 @@ mod tests {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handles = controller.spawn_watchers(Arc::clone(&coordinator), shutdown_rx);
-        assert_eq!(handles.len(), 6);
+        assert_eq!(handles.len(), 7);
 
         wait_until(
             "synapseroutes watch stream connected with rotated token",
@@ -3013,7 +3186,7 @@ mod tests {
             .legs("crd-chat")
             .is_some());
 
-        // 9. Clean shutdown stops all 6 watcher tasks promptly
+        // 9. Clean shutdown stops all 7 watcher tasks promptly
         shutdown_tx.send(true).unwrap();
         for handle in handles {
             tokio::time::timeout(Duration::from_secs(2), handle)
@@ -3046,8 +3219,8 @@ mod tests {
             .collect();
         assert_eq!(
             docs.len(),
-            5,
-            "expected 5 CRD documents in synapse-crds.yaml"
+            6,
+            "expected 6 CRD documents in synapse-crds.yaml"
         );
 
         for expected_crd in [
@@ -3056,6 +3229,7 @@ mod tests {
             "name: synapseaccesspolicies.synapse.sustentabilitas.io",
             "name: synapsemcpservers.synapse.sustentabilitas.io",
             "name: synapsea2aagents.synapse.sustentabilitas.io",
+            "name: synapsequotapolicies.synapse.sustentabilitas.io",
         ] {
             assert!(
                 crds_raw.contains(expected_crd),
@@ -3093,6 +3267,7 @@ mod tests {
             "synapseaccesspolicies",
             "synapsemcpservers",
             "synapsea2aagents",
+            "synapsequotapolicies",
             "get",
             "list",
             "watch",
@@ -3146,6 +3321,7 @@ mod tests {
             "synapseaccesspolicies",
             "synapsemcpservers",
             "synapsea2aagents",
+            "synapsequotapolicies",
         ] {
             Mock::given(method("GET"))
                 .and(path(format!(
@@ -3303,6 +3479,95 @@ mod tests {
             .snapshot()
             .access_policy()
             .is_enforcing());
+    }
+
+    #[tokio::test]
+    async fn empty_synapse_quota_policy_crd_satisfies_required_mode_without_tripping_limits() {
+        init_crypto();
+        let dir = TempDir::new().unwrap();
+        let ca_path = dir.path().join("ca.crt");
+        let tok_path = dir.path().join("missing-token");
+        let caller = crate::gateway::RequestCtx {
+            tenant: Some("acme".into()),
+            ..Default::default()
+        };
+        let check = crate::quotas::QuotaCheck {
+            surface: crate::quotas::QuotaSurface::Model,
+            default_tenant: "acme",
+            ctx: &caller,
+            target: crate::quotas::QuotaTarget::default(),
+            estimated_input_tokens: 100,
+        };
+
+        // Required mode without quotas.toml succeeds when SynapseQuotaPolicy CRD with `rules: []` exists!
+        let req_store = Arc::new(K8sResourceStore::new());
+        req_store.upsert(
+            CrdKind::QuotaPolicy,
+            "default".into(),
+            "empty-quotas".into(),
+            json!({ "rules": [] }),
+        );
+        let mut req_cfg = k8s_test_config(
+            dir.path(),
+            "http://127.0.0.1:8001",
+            &ca_path,
+            &tok_path,
+            None,
+        );
+        req_cfg.quotas_mode = crate::quotas::QuotasMode::Required;
+
+        let req_coord = ReloadCoordinator::bootstrap(
+            req_cfg,
+            test_ledger(),
+            GatewayMetrics::noop(),
+            Some(req_store.clone() as Arc<dyn OverlaySource>),
+        )
+        .await
+        .unwrap();
+
+        let snap = req_coord.gateway().snapshot();
+        assert!(snap.quota_policy().is_enforcing());
+        assert_eq!(snap.quota_rules_count(), 0);
+        // Zero quota rules trips no limits.
+        assert!(req_coord
+            .gateway()
+            .quota_tracker()
+            .acquire(snap.quota_policy(), &check)
+            .is_ok());
+
+        // Removing the last CRD in Required mode when quotas.toml is absent fails candidate reload!
+        assert!(req_store.remove(CrdKind::QuotaPolicy, "default", "empty-quotas"));
+        assert!(req_coord.reload(ReloadTrigger::K8s).await.is_err());
+        assert!(req_coord.gateway().quota_policy().is_enforcing());
+
+        // In Optional mode, removing the last CRD relaxes back to non-enforcing (`is_enforcing() == false`).
+        let opt_store = Arc::new(K8sResourceStore::new());
+        opt_store.upsert(
+            CrdKind::QuotaPolicy,
+            "default".into(),
+            "empty-quotas".into(),
+            json!({}),
+        );
+        let mut opt_cfg = k8s_test_config(
+            dir.path(),
+            "http://127.0.0.1:8001",
+            &ca_path,
+            &tok_path,
+            None,
+        );
+        opt_cfg.quotas_mode = crate::quotas::QuotasMode::Optional;
+        let opt_coord = ReloadCoordinator::bootstrap(
+            opt_cfg,
+            test_ledger(),
+            GatewayMetrics::noop(),
+            Some(opt_store.clone() as Arc<dyn OverlaySource>),
+        )
+        .await
+        .unwrap();
+        assert!(opt_coord.gateway().quota_policy().is_enforcing());
+        assert!(opt_store.remove(CrdKind::QuotaPolicy, "default", "empty-quotas"));
+        opt_coord.reload(ReloadTrigger::K8s).await.unwrap();
+        assert!(!opt_coord.gateway().quota_policy().is_enforcing());
     }
 
     #[test]
@@ -3487,6 +3752,7 @@ mod tests {
             "synapseaccesspolicies",
             "synapsemcpservers",
             "synapsea2aagents",
+            "synapsequotapolicies",
         ] {
             Mock::given(method("GET"))
                 .and(path(format!(

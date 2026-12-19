@@ -87,7 +87,8 @@ successful requests are counted, and the duration covers the serving leg alone. 
 - `mode` is `unary` for buffered JSON responses and `stream` for `text/event-stream` SSE
   responses (or pre-upstream failures on streaming requests).
 - `outcome` is `ok`, `denied` (rejected by [`access_policy.toml`](../configuration/access-policy.md)
-  or [`extensions.toml`](../configuration/service-extensions.md)),
+  or [`extensions.toml`](../configuration/service-extensions.md)), `rate_limited` (rejected by
+  [`quotas.toml`](../configuration/quotas-and-rate-limiting.md) or `SynapseQuotaPolicy`),
   `rpc_error` (upstream returned a JSON-RPC `error` object), `blocked` (rejected by input or
   output guardrails, unavailable classifier / Model Armor, or unavailable service extension), or `upstream_error` (transport failure, oversized
   payload/frame, or upstream non-`2xx` HTTP status). For SSE streams, both metrics are recorded
@@ -104,7 +105,8 @@ See [Discovery and proxy](../synapse-family/a2a/discovery.md#post-a2aagentsid).
 
 - `server` is the MCP server name from `/mcp/{server}`, and `tool` is the MCP tool name on
   `tools/call` or `"_list"` on `tools/list`.
-- `outcome` is `ok`, `denied` (rejected by `access_policy.toml` or `extensions.toml`), `blocked` (rejected by input or
+- `outcome` is `ok`, `denied` (rejected by `access_policy.toml` or `extensions.toml`), `rate_limited`
+  (rejected by `quotas.toml` or `SynapseQuotaPolicy`), `blocked` (rejected by input or
   output guardrails, or unavailable classifier / Model Armor), `rpc_error` (upstream returned an MCP `ErrorData`
   or `CallToolResult` with `is_error = true`), or `upstream_error` (transport, connection,
   timeout, or unavailable service extension failure).
@@ -132,6 +134,21 @@ Recorded whenever [`access_policy.toml`](../configuration/access-policy.md) is e
 - `surface` is `model`, `mcp`, or `a2a`; `mode` is `webhook` or `envoy_http`.
 - `outcome` is `allow`, `deny`, `error_allow` (failed under `on_error = "allow"`), or `error_deny`
   (failed under `on_error = "deny"`).
+
+### Rate limiting and quotas {#rate-limiting-and-quotas}
+
+| Metric | Type | Unit | Labels |
+|---|---|---|---|
+| `synapse_quota_decisions_total` | Counter | decisions | `policy`, `surface`, `dimension`, `outcome` |
+| `synapse_quota_sync_total` | Counter | syncs | `outcome` |
+
+- `synapse_quota_decisions_total` is recorded whenever [`quotas.toml`](../configuration/quotas-and-rate-limiting.md)
+  or `SynapseQuotaPolicy` is enforcing (`is_enforcing() == true`). `surface` is `model`, `mcp`, or
+  `a2a`; when `outcome` is `allowed`, `policy` is `"_all"` and `dimension` is `ok`; when `outcome`
+  is `rejected`, `policy` is the offending rule's `name` and `dimension` is `rpm`, `tpm`,
+  `concurrent`, `hourly_usd`, `daily_usd`, or `monthly_usd`.
+- `synapse_quota_sync_total` counts background Postgres `SpendSource` fleet-spend synchronization
+  attempts (`SYNAPSE_QUOTA_SYNC_SECS`); `outcome` is `ok` or `error`.
 
 ### Guardrails
 
