@@ -830,6 +830,12 @@ pub async fn auth_middleware(
         .await
     {
         Ok(ctx) => {
+            if let Some(meta) = req
+                .extensions()
+                .get::<crate::server::SharedRequestTraceMeta>()
+            {
+                meta.record_partial_ctx(&ctx);
+            }
             req.extensions_mut().insert(AuthenticatedCtx(ctx));
             next.run(req).await
         }

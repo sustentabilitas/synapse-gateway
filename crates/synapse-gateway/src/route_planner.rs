@@ -139,18 +139,32 @@ impl Gateway {
         route: &JevRoute,
         quota_lease: Option<&mut crate::quotas::QuotaLease>,
     ) -> (Selection, Option<Answers>) {
+        let mut jev_span = None;
         let result = match &self.jev_native {
             None => Err(DecisionOutcome::Unavailable),
             Some(provider) => {
+                let (span, jev_scope) = crate::trace_ctx::start_span_or_child(
+                    &self.tracer,
+                    "synapse.router.jev",
+                    opentelemetry::trace::SpanKind::Client,
+                    vec![opentelemetry::KeyValue::new(
+                        "synapse.route",
+                        req.model.clone(),
+                    )],
+                );
+                jev_span = Some(span);
                 let started = Instant::now();
                 let body = serde_json::json!({
                     "model": route.router.model,
                     "state": jev_router::build_state(req),
                     "questions": jev_router::build_questions(&route.tiers),
                 });
-                tokio::time::timeout(
-                    Duration::from_millis(route.router.timeout_ms),
-                    call_jev(provider, body, &req.model),
+                crate::trace_ctx::with_trace_scope(
+                    jev_scope,
+                    tokio::time::timeout(
+                        Duration::from_millis(route.router.timeout_ms),
+                        call_jev(provider, body, &req.model),
+                    ),
                 )
                 .await
                 .tap_err(|_| {
@@ -172,6 +186,15 @@ impl Gateway {
         let answers = result.as_ref().ok().map(|d| d.answers);
         let selection =
             jev_router::select(result.as_ref().map(|d| d.answers).map_err(|&e| e), route);
+        if let Some(mut span) = jev_span {
+            let outcome_lbl = selection.outcome.metric_label();
+            span.set_attribute(opentelemetry::KeyValue::new("synapse.outcome", outcome_lbl));
+            if result.is_ok() {
+                span.finish_ok();
+            } else {
+                span.finish_err(outcome_lbl);
+            }
+        }
         if let Ok(d) = &result {
             let (tokens, cost) = self.record_route_decision(
                 snap,

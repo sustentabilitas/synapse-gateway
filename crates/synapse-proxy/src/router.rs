@@ -8,11 +8,14 @@ use axum::Router;
 use crate::builder::ProxyBuilder;
 use crate::health;
 use crate::proxy::{self, AppState};
+use crate::tracing_otel::ProxyTracer;
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/healthz", get(health::liveness))
         .route("/healthz/liveness", get(health::liveness))
         .route("/healthz/readiness", get(health::readiness))
+        .route("/readyz", get(health::readiness))
         .fallback(proxy::handler)
         .with_state(state)
 }
@@ -30,6 +33,8 @@ pub fn build_router_from_config(builder: ProxyBuilder) -> anyhow::Result<Router>
         metrics: Arc::new(metrics),
         dpop: built.dpop,
         spiffe_watcher,
+        tracer: ProxyTracer::noop(),
+        access_log: built.access_log,
     };
     Ok(build_router(state))
 }

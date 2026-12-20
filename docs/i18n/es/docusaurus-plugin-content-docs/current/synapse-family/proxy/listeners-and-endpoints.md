@@ -22,10 +22,11 @@ desde fuera del contenedor.
 
 ### Sondas de salud {#health-probes}
 
-- `GET /healthz/liveness` siempre devuelve `200`.
-- `GET /healthz/readiness` devuelve `200`, o `503` cuando el proxy se está apagando.
+- `GET /healthz` y `GET /healthz/liveness` siempre devuelven `200`.
+- `GET /readyz` y `GET /healthz/readiness` devuelven `200`, o `503` cuando el proxy se está apagando.
 
-El propio proxy responde a estos dos paths; nunca se reenvían.
+El propio proxy responde a estas rutas de sonda; nunca se reenvían y se omiten en las trazas y en
+los logs de acceso HTTP.
 
 ### Reenvío {#forwarding}
 
@@ -42,11 +43,16 @@ Cualquier otra petición se reenvía:
 5. **Reenviar.** La URL es `upstream` (sin `/` final) seguida del path, sin `path_prefix` si
    `strip_prefix` está activado, y de la query string original. Los encabezados del llamante se
    reenvían, salvo los encabezados hop-by-hop (`Connection`, `Keep-Alive`, `Proxy-Connection`,
-   `Transfer-Encoding`, `Upgrade`, `TE`, `Trailer`) y `Host`, que se fija para el upstream.
+   `Transfer-Encoding`, `Upgrade`, `TE`, `Trailer`) y `Host`, que se fija para el upstream. Los
+   encabezados W3C `traceparent` y `tracestate` entrantes se extraen al recibir la petición y se
+   sustituyen en cada intento de salida (incluidos los intercambios de tokens DPoP en
+   `POST /oauth/token`) por el `traceparent` de un span hijo `Client` nuevo y el `tracestate`
+   saneado; si no se envió un `traceparent` válido, el proxy genera una traza raíz nueva.
 6. **Responder.** Los `response_steps` se ejecutan sobre el estado y los encabezados del
-   upstream. Salvo que un paso haya sustituido el cuerpo, el cuerpo del upstream se devuelve en
-   streaming a medida que llega, con el estado y los encabezados del upstream menos los
-   hop-by-hop.
+   upstream, y se añade `x-trace-id` con el `TraceId` W3C de 32 caracteres hexadecimales. Salvo que
+   un paso haya sustituido el cuerpo, el cuerpo del upstream se devuelve en streaming a medida que
+   llega (`TracedProxyBody` mantiene abiertos los spans `Client` y `Server` hasta el final o la
+   desconexión), con el estado y los encabezados del upstream menos los hop-by-hop.
 
 Consulta [Configuración](./configuration.md#timeouts-and-retries) para los tiempos de espera y
 los reintentos.
@@ -94,7 +100,7 @@ arrancar. Devuelve `204`.
 
 ## Apagado {#shutdown}
 
-Al recibir `SIGTERM` o `Ctrl-C`, el proxy empieza a responder a `/healthz/readiness` con `503`
-para que los balanceadores de carga dejen de enviarle tráfico. Alrededor de un segundo después,
-los tres listeners dejan de aceptar conexiones, y el proxy termina cuando han acabado las
-peticiones en curso.
+Al recibir `SIGTERM` o `Ctrl-C`, el proxy empieza a responder a `/readyz` y `/healthz/readiness`
+con `503` para que los balanceadores de carga dejen de enviarle tráfico. Alrededor de un segundo
+después, los tres listeners dejan de aceptar conexiones, terminan las peticiones en curso y
+`tracer_handle.shutdown_async()` vacía los spans de traza de OpenTelemetry en búfer antes de salir.

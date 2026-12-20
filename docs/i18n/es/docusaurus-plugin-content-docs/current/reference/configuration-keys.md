@@ -37,8 +37,13 @@ nada te avise.
 
 Un archivo que existe pero no se puede analizar, o que no supera la validación, detiene el
 gateway al arrancar (o rechaza una recarga en caliente candidata con `422 Unprocessable Entity`
-manteniendo activa la instantánea en curso) con un mensaje que indica el problema. Las variables de
-entorno se listan en [Variables de entorno](../configuration/environment-variables.md).
+manteniendo activa la instantánea en curso) con un mensaje que indica el problema. Los logs a nivel
+de proceso y la exportación de métricas y trazas de OpenTelemetry se configuran mediante variables
+de entorno (`SYNAPSE_LOG_FORMAT`, `SYNAPSE_ACCESS_LOG`, `OTEL_EXPORTER_OTLP_ENDPOINT`,
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_SERVICE_NAME`, `OTEL_TRACES_SAMPLER` y
+`OTEL_TRACES_SAMPLER_ARG`); consulta
+[Variables de entorno](../configuration/environment-variables.md#telemetry) y
+[Trazas distribuidas](../operating/tracing.md).
 
 ## `routes.toml` {#routestoml}
 

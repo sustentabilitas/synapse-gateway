@@ -46,6 +46,122 @@ pub struct Config {
     pub admin_addr: AdminAddr,
     /// SPIFFE mTLS, built-in STS, OIDC JWKS, and DPoP authentication settings.
     pub identity: IdentitySettings,
+    /// Structured log format (`SYNAPSE_LOG_FORMAT=text|json`, default `text`).
+    pub log_format: LogFormat,
+    /// Opt-in metadata-only HTTP access logging (`SYNAPSE_ACCESS_LOG`, default `false`).
+    pub access_log: bool,
+    /// OpenTelemetry trace sampling strategy (`OTEL_TRACES_SAMPLER` + `OTEL_TRACES_SAMPLER_ARG`).
+    pub otel_traces_sampler: OtelTracesSampler,
+    /// Resolved OTLP/HTTP `/v1/traces` collector URL, if configured.
+    pub otlp_traces_endpoint: Option<String>,
+}
+
+/// Output format for process `tracing` events (`SYNAPSE_LOG_FORMAT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+impl LogFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+        }
+    }
+
+    pub fn from_env(env: &HashMap<String, String>) -> anyhow::Result<Self> {
+        let Some(raw) = env
+            .get("SYNAPSE_LOG_FORMAT")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(Self::Text);
+        };
+        match raw.to_ascii_lowercase().as_str() {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            _ => anyhow::bail!("unknown SYNAPSE_LOG_FORMAT '{raw}' (text|json)"),
+        }
+    }
+}
+
+/// OpenTelemetry trace sampling strategy (`OTEL_TRACES_SAMPLER` + `OTEL_TRACES_SAMPLER_ARG`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum OtelTracesSampler {
+    #[default]
+    AlwaysOn,
+    AlwaysOff,
+    TraceIdRatio(f64),
+    ParentBasedAlwaysOn,
+    ParentBasedAlwaysOff,
+    ParentBasedTraceIdRatio(f64),
+}
+
+impl OtelTracesSampler {
+    pub fn from_env(env: &HashMap<String, String>) -> anyhow::Result<Self> {
+        let ratio = match env
+            .get("OTEL_TRACES_SAMPLER_ARG")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            Some(arg_raw) => {
+                let parsed: f64 = arg_raw.parse().map_err(|_| {
+                    anyhow::anyhow!(
+                        "invalid OTEL_TRACES_SAMPLER_ARG '{arg_raw}': must be a finite number in 0.0..=1.0"
+                    )
+                })?;
+                if !parsed.is_finite() || !(0.0..=1.0).contains(&parsed) {
+                    anyhow::bail!(
+                        "invalid OTEL_TRACES_SAMPLER_ARG '{arg_raw}': must be in 0.0..=1.0"
+                    );
+                }
+                parsed
+            }
+            None => 1.0,
+        };
+
+        let Some(raw) = env
+            .get("OTEL_TRACES_SAMPLER")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(Self::AlwaysOn);
+        };
+
+        match raw.to_ascii_lowercase().as_str() {
+            "always_on" => Ok(Self::AlwaysOn),
+            "always_off" => Ok(Self::AlwaysOff),
+            "traceidratio" => Ok(Self::TraceIdRatio(ratio)),
+            "parentbased_always_on" => Ok(Self::ParentBasedAlwaysOn),
+            "parentbased_always_off" => Ok(Self::ParentBasedAlwaysOff),
+            "parentbased_traceidratio" => Ok(Self::ParentBasedTraceIdRatio(ratio)),
+            _ => anyhow::bail!(
+                "unknown OTEL_TRACES_SAMPLER '{raw}' (always_on|always_off|traceidratio|parentbased_always_on|parentbased_always_off|parentbased_traceidratio)"
+            ),
+        }
+    }
+}
+
+fn resolve_otlp_traces_endpoint(env: &HashMap<String, String>) -> anyhow::Result<Option<String>> {
+    if let Some(explicit) = env
+        .get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return validate_base_http_url(explicit, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").map(Some);
+    }
+    if let Some(base) = env
+        .get("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let normalized = validate_base_http_url(base, "OTEL_EXPORTER_OTLP_ENDPOINT")?;
+        return Ok(Some(format!("{normalized}/v1/traces")));
+    }
+    Ok(None)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -603,6 +719,10 @@ impl Config {
             passthrough_models: PassthroughModels::from_env(env),
             admin_addr: AdminAddr::from_env(env),
             identity: IdentitySettings::from_env(env)?,
+            log_format: LogFormat::from_env(env)?,
+            access_log: parse_bool_env(env, "SYNAPSE_ACCESS_LOG", false)?,
+            otel_traces_sampler: OtelTracesSampler::from_env(env)?,
+            otlp_traces_endpoint: resolve_otlp_traces_endpoint(env)?,
         })
     }
 }
@@ -1257,5 +1377,164 @@ mod tests {
         assert!(Config::from_env_map(&env(&[("SYNAPSE_QUOTAS_MODE", "bogus")])).is_err());
         assert!(Config::from_env_map(&env(&[("SYNAPSE_QUOTA_SYNC_SECS", "3601")])).is_err());
         assert!(Config::from_env_map(&env(&[("SYNAPSE_QUOTA_SYNC_SECS", "abc")])).is_err());
+    }
+
+    #[test]
+    fn log_format_access_log_sampler_and_otlp_traces_endpoint_parse_and_validate() {
+        let def = Config::from_env_map(&env(&[])).unwrap();
+        assert_eq!(def.log_format, LogFormat::Text);
+        assert_eq!(def.log_format.as_str(), "text");
+        assert!(!def.access_log);
+        assert_eq!(def.otel_traces_sampler, OtelTracesSampler::AlwaysOn);
+        assert_eq!(OtelTracesSampler::default(), OtelTracesSampler::AlwaysOn);
+        assert_eq!(def.otlp_traces_endpoint, None);
+
+        // LogFormat variants + fail-fast on unknown value.
+        for (raw, want, label) in [
+            ("   ", LogFormat::Text, "text"),
+            ("text", LogFormat::Text, "text"),
+            (" TEXT ", LogFormat::Text, "text"),
+            ("json", LogFormat::Json, "json"),
+            (" JSON ", LogFormat::Json, "json"),
+        ] {
+            let c = Config::from_env_map(&env(&[("SYNAPSE_LOG_FORMAT", raw)])).unwrap();
+            assert_eq!(c.log_format, want);
+            assert_eq!(c.log_format.as_str(), label);
+        }
+        let fmt_err = Config::from_env_map(&env(&[("SYNAPSE_LOG_FORMAT", "yaml")])).unwrap_err();
+        assert!(
+            fmt_err
+                .to_string()
+                .contains("unknown SYNAPSE_LOG_FORMAT 'yaml' (text|json)"),
+            "unexpected error: {fmt_err}"
+        );
+
+        // SYNAPSE_ACCESS_LOG boolean parsing + fail-fast.
+        for val in ["true", "TRUE", "1"] {
+            assert!(
+                Config::from_env_map(&env(&[("SYNAPSE_ACCESS_LOG", val)]))
+                    .unwrap()
+                    .access_log
+            );
+        }
+        for val in ["false", "FALSE", "0", "  "] {
+            assert!(
+                !Config::from_env_map(&env(&[("SYNAPSE_ACCESS_LOG", val)]))
+                    .unwrap()
+                    .access_log
+            );
+        }
+        let access_err =
+            Config::from_env_map(&env(&[("SYNAPSE_ACCESS_LOG", "yes_please")])).unwrap_err();
+        assert!(access_err
+            .to_string()
+            .contains("unknown SYNAPSE_ACCESS_LOG 'yes_please' (true|false)"));
+
+        // OTEL_TRACES_SAMPLER + OTEL_TRACES_SAMPLER_ARG variants & bounds.
+        for (pairs, want) in [
+            (
+                vec![("OTEL_TRACES_SAMPLER", "always_on")],
+                OtelTracesSampler::AlwaysOn,
+            ),
+            (
+                vec![("OTEL_TRACES_SAMPLER", " ALWAYS_OFF ")],
+                OtelTracesSampler::AlwaysOff,
+            ),
+            (
+                vec![("OTEL_TRACES_SAMPLER", "traceidratio")],
+                OtelTracesSampler::TraceIdRatio(1.0),
+            ),
+            (
+                vec![
+                    ("OTEL_TRACES_SAMPLER", "traceidratio"),
+                    ("OTEL_TRACES_SAMPLER_ARG", "0.25"),
+                ],
+                OtelTracesSampler::TraceIdRatio(0.25),
+            ),
+            (
+                vec![("OTEL_TRACES_SAMPLER", "parentbased_always_on")],
+                OtelTracesSampler::ParentBasedAlwaysOn,
+            ),
+            (
+                vec![("OTEL_TRACES_SAMPLER", "parentbased_always_off")],
+                OtelTracesSampler::ParentBasedAlwaysOff,
+            ),
+            (
+                vec![
+                    ("OTEL_TRACES_SAMPLER", "parentbased_traceidratio"),
+                    ("OTEL_TRACES_SAMPLER_ARG", "0.0"),
+                ],
+                OtelTracesSampler::ParentBasedTraceIdRatio(0.0),
+            ),
+        ] {
+            let c = Config::from_env_map(&env(&pairs)).unwrap();
+            assert_eq!(c.otel_traces_sampler, want, "for {pairs:?}");
+        }
+
+        for bad_sampler in [
+            vec![("OTEL_TRACES_SAMPLER", "bogus")],
+            vec![
+                ("OTEL_TRACES_SAMPLER", "traceidratio"),
+                ("OTEL_TRACES_SAMPLER_ARG", "1.5"),
+            ],
+            vec![
+                ("OTEL_TRACES_SAMPLER", "parentbased_traceidratio"),
+                ("OTEL_TRACES_SAMPLER_ARG", "-0.1"),
+            ],
+            vec![
+                ("OTEL_TRACES_SAMPLER", "traceidratio"),
+                ("OTEL_TRACES_SAMPLER_ARG", "NaN"),
+            ],
+            vec![
+                ("OTEL_TRACES_SAMPLER", "traceidratio"),
+                ("OTEL_TRACES_SAMPLER_ARG", "not_a_float"),
+            ],
+        ] {
+            assert!(
+                Config::from_env_map(&env(&bad_sampler)).is_err(),
+                "expected error for {bad_sampler:?}"
+            );
+        }
+
+        // OTLP endpoint derivation & explicit override precedence.
+        let from_base = Config::from_env_map(&env(&[(
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "http://collector.internal:4318/",
+        )]))
+        .unwrap();
+        assert_eq!(
+            from_base.otlp_traces_endpoint.as_deref(),
+            Some("http://collector.internal:4318/v1/traces")
+        );
+
+        let explicit_wins = Config::from_env_map(&env(&[
+            (
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                "http://collector.internal:4318",
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                "https://traces.example.com:4318/custom/v1/traces/",
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(
+            explicit_wins.otlp_traces_endpoint.as_deref(),
+            Some("https://traces.example.com:4318/custom/v1/traces")
+        );
+
+        for bad_ep in [
+            vec![(
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                "grpc://collector:4317",
+            )],
+            vec![("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "not-a-url")],
+            vec![("OTEL_EXPORTER_OTLP_ENDPOINT", "ftp://collector:4318")],
+        ] {
+            assert!(
+                Config::from_env_map(&env(&bad_ep)).is_err(),
+                "expected invalid endpoint error for {bad_ep:?}"
+            );
+        }
     }
 }

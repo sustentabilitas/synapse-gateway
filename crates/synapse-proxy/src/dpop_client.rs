@@ -357,6 +357,61 @@ impl DpopTokenManager {
         client: &reqwest::Client,
         resolved: &ResolvedTokenParams,
     ) -> Result<(String, u64), DpopClientError> {
+        let mut child_span_and_scope = crate::tracing_otel::start_client_span(
+            "oauth.token_exchange",
+            vec![opentelemetry::KeyValue::new("http.request.method", "POST")],
+        );
+        let mut trace_headers = reqwest::header::HeaderMap::new();
+        if let Some((_, ref child_scope)) = child_span_and_scope {
+            child_scope
+                .trace_context()
+                .inject_into_headers(&mut trace_headers);
+        }
+
+        let res = match child_span_and_scope.as_ref().map(|(_, s)| s.clone()) {
+            Some(scope) => {
+                crate::tracing_otel::with_proxy_trace_scope(
+                    scope,
+                    self.exchange_remote_inner(client, resolved, trace_headers),
+                )
+                .await
+            }
+            None => {
+                self.exchange_remote_inner(client, resolved, trace_headers)
+                    .await
+            }
+        };
+
+        if let Some((ref mut span, _)) = child_span_and_scope {
+            match res {
+                Ok((_, _, status_u16)) => {
+                    span.set_attribute(opentelemetry::KeyValue::new(
+                        "http.response.status_code",
+                        i64::from(status_u16),
+                    ));
+                    span.finish_ok();
+                }
+                Err(ref err) => {
+                    if let DpopClientError::TokenEndpointRejected { status, .. } = err {
+                        span.set_attribute(opentelemetry::KeyValue::new(
+                            "http.response.status_code",
+                            i64::from(*status),
+                        ));
+                    }
+                    span.finish_err(err.to_string());
+                }
+            }
+        }
+
+        res.map(|(tok, exp, _)| (tok, exp))
+    }
+
+    async fn exchange_remote_inner(
+        &self,
+        client: &reqwest::Client,
+        resolved: &ResolvedTokenParams,
+        trace_headers: reqwest::header::HeaderMap,
+    ) -> Result<(String, u64, u16), DpopClientError> {
         // `sign_proof` runs `canonical_htu` internally (stripping any `?query` from `htu`
         // per RFC 9449 §4.2), while `client.post(&self.config.token_url)` preserves `?query`.
         let proof = self
@@ -378,6 +433,7 @@ impl DpopTokenManager {
 
         let resp = client
             .post(&self.config.token_url)
+            .headers(trace_headers)
             .header("DPoP", proof)
             .form(&req_body)
             .send()
@@ -385,6 +441,7 @@ impl DpopTokenManager {
             .map_err(|e| DpopClientError::Transport(e.to_string()))?;
 
         let status = resp.status();
+        let status_u16 = status.as_u16();
         let body_bytes = read_capped_body(resp, MAX_TOKEN_RESPONSE_BYTES).await?;
 
         if !status.is_success() {
@@ -398,7 +455,7 @@ impl DpopTokenManager {
                 .and_then(|p| p.error_description.as_deref())
                 .map(|s| truncate_chars(s, MAX_OAUTH_ERROR_CHARS));
             return Err(DpopClientError::TokenEndpointRejected {
-                status: status.as_u16(),
+                status: status_u16,
                 error,
                 description,
             });
@@ -431,7 +488,7 @@ impl DpopTokenManager {
             ));
         }
 
-        Ok((token_resp.access_token, token_resp.expires_in))
+        Ok((token_resp.access_token, token_resp.expires_in, status_u16))
     }
 }
 

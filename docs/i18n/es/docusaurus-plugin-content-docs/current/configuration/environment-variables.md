@@ -50,7 +50,7 @@ arquitectura, las reglas de precedencia y los manifiestos.
 | `SYNAPSE_K8S_NAMESPACE` | Namespace del ServiceAccount o `default` | Namespace único a observar, o `*` para observar todos los namespaces del clúster. Si no se define, lee `/var/run/secrets/kubernetes.io/serviceaccount/namespace` y recurre a `default`. |
 | `SYNAPSE_K8S_TOKEN_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | Archivo de token Bearer proyectado del ServiceAccount releído del disco antes de cada petición a la API de Kubernetes. |
 | `SYNAPSE_K8S_CA_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` | Paquete CA PEM usado para verificar el certificado del servidor de API de Kubernetes en conexiones `https://`. |
-| `SYNAPSE_SHUTDOWN_TIMEOUT_SECS` | `30` | Tiempo máximo en segundos (`1..=3600`) al recibir `SIGTERM` o `SIGINT` para drenar streams HTTP/TLS en curso, detener watchers en segundo plano y vaciar las filas pendientes del registro de costes (`LedgerHandle::shutdown`). |
+| `SYNAPSE_SHUTDOWN_TIMEOUT_SECS` | `30` | Tiempo máximo en segundos (`1..=3600`) al recibir `SIGTERM` o `SIGINT` para drenar streams HTTP/TLS en curso, detener watchers en segundo plano, vaciar las filas pendientes del registro de costes (`LedgerHandle::shutdown`) y vaciar los spans en búfer de OpenTelemetry (`TracerHandle::shutdown_async`). |
 
 ## Proveedores {#providers}
 
@@ -127,12 +127,21 @@ atribución.
 
 ## Telemetría {#telemetry}
 
+Consulta [Métricas](../operating/metrics.md), [Logs](../operating/logging.md) y
+[Trazas distribuidas](../operating/tracing.md).
+
 | Variable | Valor por defecto | Descripción |
 |---|---|---|
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | — | URL base de un colector de OpenTelemetry, como `http://otel-collector:4318`. Si está definida, las métricas también se envían por OTLP/HTTP a `<endpoint>/v1/metrics`. `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` no se lee. |
-| `OTEL_SERVICE_NAME` | `synapse-gateway` | Atributo de recurso `service.name` en las métricas exportadas. |
-| `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | Intervalo de envío OTLP en milisegundos, leído por el SDK de OpenTelemetry. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | — | URL base `http://` o `https://` de un colector de OpenTelemetry, como `http://otel-collector:4318` (host no vacío; sin userinfo, query ni fragmento). Si está definida, envía métricas por OTLP/HTTP a `<endpoint>/v1/metrics` y spans de traza distribuida por OTLP/HTTP a `<endpoint>/v1/traces` (salvo que `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` la sobrescriba). `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` no se lee. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | — | URL OTLP/HTTP completa explícita para trazas (`http://` o `https://`; sin userinfo, query ni fragmento). Prevalece sobre `<OTEL_EXPORTER_OTLP_ENDPOINT>/v1/traces` para la exportación de trazas. |
+| `OTEL_SERVICE_NAME` | `synapse-gateway` | Atributo de recurso `service.name` de OpenTelemetry en las métricas y spans de traza exportados. |
+| `OTEL_TRACES_SAMPLER` | `always_on` | Estrategia de muestreo de trazas: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off` o `parentbased_traceidratio`. Los valores desconocidos detienen el gateway al arrancar. |
+| `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Razón de muestreo en `0.0..=1.0` para `traceidratio` y `parentbased_traceidratio`. Los valores no finitos o fuera de rango detienen el gateway al arrancar. |
+| `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | Intervalo de envío OTLP de métricas en milisegundos, leído por el SDK de OpenTelemetry. |
+| `SYNAPSE_LOG_FORMAT` | `text` | Formato de salida de los logs: `text` o `json` estructurado de una línea (con `span: { name: "request", trace_id, span_id, request_id }`). Los valores desconocidos detienen el gateway al arrancar. |
+| `SYNAPSE_ACCESS_LOG` | `false` | `true` (o `1`) emite una línea `INFO` de log de acceso HTTP de solo metadatos bajo el target `synapse::access` por petición (excluyendo `/health` y `/metrics`). Los valores booleanos desconocidos detienen el gateway al arrancar. |
 | `RUST_LOG` | `info` | Filtro de logs, por ejemplo `info` o `synapse=debug`. |
 
-El scraping de Prometheus en `SYNAPSE_METRICS_ADDR` funciona tanto si OTLP está configurado
-como si no.
+El scraping de Prometheus en `SYNAPSE_METRICS_ADDR`, la propagación W3C de `traceparent` /
+`tracestate` y el encabezado de respuesta `x-trace-id` funcionan tanto si la exportación OTLP está
+configurada como si no.

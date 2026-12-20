@@ -10,7 +10,10 @@ use std::time::Duration;
 use anyhow::Context as _;
 use synapse_identity::{SpiffeCredentials, SpiffeSourceConfig};
 
-use crate::config::{Config, ProxySpiffeConfig, RequestStep, ResponseStep, Route, RouteAuth};
+use crate::config::{
+    validate_otlp_http_url, Config, ProxyLogFormat, ProxyOtelTracesSampler, ProxySpiffeConfig,
+    RequestStep, ResponseStep, Route, RouteAuth,
+};
 use crate::context::ContextStore;
 use crate::dpop_client::DpopTokenManager;
 use crate::transform::error_remap::ErrorRemap;
@@ -86,6 +89,12 @@ pub struct BuiltProxy {
     pub spiffe: Option<(Arc<SpiffeCredentials>, Duration)>,
     pub client_tls: Option<rustls::ClientConfig>,
     pub dpop: Option<Arc<DpopTokenManager>>,
+    pub log_format: ProxyLogFormat,
+    pub access_log: bool,
+    pub otlp_endpoint: Option<String>,
+    pub otlp_traces_endpoint: Option<String>,
+    pub otel_service_name: String,
+    pub otel_traces_sampler: ProxyOtelTracesSampler,
     pub admin_addr: String,
     pub metrics_addr: String,
     pub addr: String,
@@ -98,6 +107,11 @@ impl std::fmt::Debug for BuiltProxy {
             .field("spiffe_enabled", &self.spiffe.is_some())
             .field("client_tls_enabled", &self.client_tls.is_some())
             .field("dpop_enabled", &self.dpop.is_some())
+            .field("log_format", &self.log_format)
+            .field("access_log", &self.access_log)
+            .field("otlp_traces_endpoint", &self.otlp_traces_endpoint)
+            .field("otel_service_name", &self.otel_service_name)
+            .field("otel_traces_sampler", &self.otel_traces_sampler)
             .field("admin_addr", &self.admin_addr)
             .field("metrics_addr", &self.metrics_addr)
             .field("addr", &self.addr)
@@ -178,12 +192,31 @@ impl ProxyBuilder {
             .map(|r| compile_route(r, &self.registry))
             .collect::<anyhow::Result<Vec<_>>>()?;
 
+        let otlp_endpoint = self
+            .config
+            .otlp_endpoint
+            .as_deref()
+            .map(|ep| validate_otlp_http_url(ep, "otlp_endpoint"))
+            .transpose()?;
+        let otlp_traces_endpoint = match self.config.otlp_traces_endpoint.as_deref() {
+            Some(ep) => Some(validate_otlp_http_url(ep, "otlp_traces_endpoint")?),
+            None => otlp_endpoint
+                .as_deref()
+                .map(|base| format!("{base}/v1/traces")),
+        };
+
         Ok(BuiltProxy {
             routes,
             context,
             spiffe,
             client_tls,
             dpop,
+            log_format: self.config.log_format,
+            access_log: self.config.access_log,
+            otlp_endpoint,
+            otlp_traces_endpoint,
+            otel_service_name: self.config.otel_service_name,
+            otel_traces_sampler: self.config.otel_traces_sampler,
             admin_addr: self.config.admin_addr.clone(),
             metrics_addr: self.config.metrics_addr.clone(),
             addr: self.config.addr.clone(),
@@ -275,7 +308,7 @@ fn compile_route(r: &Route, reg: &TransformRegistry) -> anyhow::Result<CompiledR
         });
     }
     Ok(CompiledRoute {
-        name: r.label().to_string(),
+        name: crate::proxy::sanitize_log_field(r.label()),
         path_prefix: r.path_prefix.clone(),
         upstream: r.upstream.clone(),
         strip_prefix: r.strip_prefix,
@@ -359,5 +392,15 @@ mod tests {
         assert!(err
             .to_string()
             .contains("[identity.spiffe] refresh_secs must be >= 1"));
+    }
+
+    #[test]
+    fn sanitizes_control_chars_in_compiled_route_name() {
+        let cfg = Config::from_toml_str(
+            "[[routes]]\nname = \"llm\\r\\n\\t\\u001b[31mroute\"\npath_prefix = \"/v1\"\nupstream = \"http://u\"\n",
+        )
+        .unwrap();
+        let built = ProxyBuilder::from_config(cfg).build().unwrap();
+        assert_eq!(built.routes[0].name, "llm????[31mroute");
     }
 }

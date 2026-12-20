@@ -145,6 +145,23 @@ fn to_genai_options(req: &ChatRequest, effort: Option<Effort>) -> genai::chat::C
                 None => o,
             },
         )
+        .pipe(|mut o| {
+            if let Some(w3c) = crate::trace_ctx::current_trace_context() {
+                let mut pairs = vec![(
+                    crate::trace_ctx::TRACEPARENT_HEADER.to_string(),
+                    w3c.format_traceparent(),
+                )];
+                if let Some(ts) = w3c
+                    .tracestate
+                    .as_deref()
+                    .and_then(crate::trace_ctx::sanitize_tracestate)
+                {
+                    pairs.push((crate::trace_ctx::TRACESTATE_HEADER.to_string(), ts));
+                }
+                o.extra_headers = Some(genai::Headers::from(pairs));
+            }
+            o
+        })
 }
 
 /// A client-supplied OpenAI `reasoning_effort` (captured in `passthrough`).

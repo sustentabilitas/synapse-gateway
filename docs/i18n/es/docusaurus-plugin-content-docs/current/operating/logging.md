@@ -1,29 +1,77 @@
 ---
 sidebar_position: 2
 title: Logs
-description: Qué registra en los logs el gateway de Synapse, en qué formato y cómo filtrarlo con RUST_LOG.
+description: Qué registra en los logs el gateway de Synapse, formatos de texto plano y JSON estructurado, logs opcionales de acceso HTTP y cómo filtrarlo con RUST_LOG.
 ---
 
 Lee los logs del gateway para confirmar qué cargó al arrancar, para ver por qué falló un destino
-del registro de costes o una decisión de enrutamiento de Jev, y para detectar problemas de
-configuración. Los logs son para operadores: registran los eventos propios del gateway, no una
-línea por petición, y nunca los prompts ni la salida de los modelos.
+del registro de costes o una decisión de enrutamiento de Jev, para inspeccionar logs de acceso HTTP
+de solo metadatos cuando están activados y para detectar problemas de configuración. Los prompts,
+las respuestas de los modelos, los cuerpos de petición o respuesta, las query strings y las
+credenciales nunca se registran.
 
 ## Formato {#format}
 
-El gateway escribe una línea por evento en la salida estándar, con el formato de texto plano
-del crate [`tracing`](https://docs.rs/tracing): una marca de tiempo UTC, el nivel, el target (el
-módulo de Rust que escribió el log), el mensaje y los campos que haya.
+`SYNAPSE_LOG_FORMAT` controla cómo formatea el gateway los eventos escritos en la salida estándar
+(`text` por defecto, o `json`; los valores desconocidos detienen el arranque).
+
+### Formato de texto plano (`SYNAPSE_LOG_FORMAT=text`) {#plain-text-format}
+
+Por defecto, el gateway escribe una línea por evento con el formato de texto plano del crate
+[`tracing`](https://docs.rs/tracing): una marca de tiempo UTC, el nivel, el target (el módulo de
+Rust que escribió el log), el contexto del span de petición activo si lo hay, el mensaje y los
+campos adicionales.
 
 ```text
 2026-09-28T20:12:50.594884Z  INFO synapse_gateway: synapse-gateway metrics listening addr=0.0.0.0:9090 otlp=false
 2026-09-28T20:12:50.771039Z  INFO synapse::ledger::connect: ledger sink connected backend="postgres"
-2026-09-28T20:12:50.779484Z  INFO synapse_gateway: synapse-gateway listening addr=0.0.0.0:8080
+2026-09-28T20:12:50.779484Z  INFO synapse_gateway: synapse-gateway listening addr=0.0.0.0:8080 auth_mode="disabled" tls=false
 ```
 
-Las líneas incluyen códigos de color ANSI salvo que la variable de entorno `NO_COLOR` tenga un
-valor no vacío. Define `NO_COLOR=1` en los contenedores para que tu recolector de logs reciba
-texto plano. No hay formato de salida JSON.
+Las líneas en texto plano incluyen códigos de color ANSI salvo que la variable de entorno `NO_COLOR`
+tenga un valor no vacío. Define `NO_COLOR=1` en los contenedores cuando uses
+`SYNAPSE_LOG_FORMAT=text`.
+
+### Formato JSON (`SYNAPSE_LOG_FORMAT=json`) {#json-format}
+
+Define `SYNAPSE_LOG_FORMAT=json` para emitir un objeto JSON estructurado en una sola línea por
+evento (`flatten_event` activado, con el span `request` activo incluido bajo `"span"`):
+
+```json
+{"timestamp":"2026-12-20T09:15:02.418201Z","level":"INFO","message":"route planned","mode":"jev","route":"auto","tier":"fast","outcome":"decided","span":{"name":"request","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","request_id":"msg-corr-42"},"target":"synapse::routing"}
+```
+
+Cada evento registrado dentro de una petición HTTP lleva `span.trace_id`, `span.span_id` y
+`span.request_id`, que coinciden con el encabezado de respuesta `x-trace-id`, los spans de
+OpenTelemetry y el `request_id` del registro de costes.
+
+## Logs de acceso HTTP {#http-access-logs}
+
+El log de acceso HTTP está desactivado por defecto (`SYNAPSE_ACCESS_LOG=false`) para que los
+despliegues existentes no aumenten su volumen de logs salvo que se active explícitamente. Define
+`SYNAPSE_ACCESS_LOG=true` (o `1`; los valores booleanos desconocidos detienen el arranque) para
+emitir un evento `INFO` de solo metadatos bajo el target `synapse::access` cuando termina cada
+respuesta HTTP (en respuestas SSE y en streaming, cuando concluye el stream o el cliente se
+desconecta):
+
+```json
+{"timestamp":"2026-12-20T09:15:02.812904Z","level":"INFO","message":"http access","method":"POST","path":"/v1/chat/completions","status":200,"duration_ms":394,"request_id":"msg-corr-42","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","tenant":"acme","agent_id":"spiffe://prod.acme.internal/ns/ai/sa/researcher","span":{"name":"request","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","request_id":"msg-corr-42"},"target":"synapse::access"}
+```
+
+| Campo | Descripción |
+|---|---|
+| `method` | Método HTTP de la petición (por ejemplo `POST`). |
+| `path` | Path de la URL sin ninguna cadena `?query`. |
+| `status` | Código de estado HTTP de la respuesta. |
+| `duration_ms` | Duración total de extremo a extremo de la petición o del stream en milisegundos. |
+| `request_id` | ID de correlación de la petición (`x-synapse-message` si es válido; si no, UUID generado). |
+| `trace_id` | `TraceId` W3C de 32 caracteres hexadecimales en minúsculas (también devuelto en `x-trace-id`). |
+| `tenant` | Tenant resuelto (tras verificación de token / sobrescritura de Extensión de Servicio, o `SYNAPSE_DEFAULT_TENANT`). |
+| `agent_id` | SPIFFE ID de carga de trabajo verificado / `act.sub` cuando hay autenticación; en caso contrario `""`. |
+
+`GET /health` y `GET /metrics` se omiten para que las sondas de actividad y el scraping de
+Prometheus nunca inunden el log de accesos. Los cuerpos de petición/respuesta, prompts, respuestas
+del modelo, query strings y encabezados nunca se registran.
 
 ## Filtrar con `RUST_LOG` {#filter-with-rust_log}
 
@@ -35,6 +83,7 @@ de `tracing`. El valor por defecto es `info`. Un valor no válido también equiv
 |---|---|
 | `synapse_gateway` | El binario: mensajes de arranque y de los listeners. |
 | `synapse` | La biblioteca del gateway, como `synapse::ledger::connect`, `synapse::resilience` y `synapse::routing::table`. |
+| `synapse::access` | Logs opcionales de acceso HTTP de solo metadatos cuando `SYNAPSE_ACCESS_LOG=true`. |
 | `synapse::guard` | Resultados de guardrails distintos de `pass` (`block`, `observe`, `masked`, `flag`) y fallos del clasificador Jev. |
 | `synapse::routing` | Decisiones del router Jev y conmutaciones (fallbacks) entre tramos de una ruta. |
 | `synapse_a2a` | La carga inicial del registro A2A. |
@@ -101,16 +150,18 @@ su `request_id`, para que puedas encontrar el uso afectado.
 
 ### Qué no se registra {#not-logged}
 
-- **Peticiones.** No hay log de accesos. Usa los logs de accesos del proxy o del balanceador de
-  carga que tengas delante del gateway.
-- **Contenido.** Los prompts, los mensajes, los cuerpos de error de proveedores y la salida de los modelos nunca se registran.
+- **Líneas de acceso por petición por defecto.** `SYNAPSE_ACCESS_LOG` vale `false` por defecto, y
+  `/health` y `/metrics` nunca se registran ni siquiera con `SYNAPSE_ACCESS_LOG=true`.
+- **Contenido y credenciales.** Los prompts, los mensajes, las respuestas del modelo, los cuerpos de
+  petición o respuesta, las query strings, los encabezados (`Authorization`, `DPoP`, `Cookie`) y los
+  cuerpos de error de proveedores nunca se registran.
 
 ## Trazas {#tracing}
 
-El gateway solo emite logs. No crea spans de traza de OpenTelemetry ni exporta trazas, así que
-una petición que pasa por Synapse no aparece en una traza distribuida, y `RUST_LOG` solo
-controla los logs. Para telemetría a nivel de petición, usa las [métricas](metrics.md) y el
-[registro de costes](../guides/cost-ledger.md), cuyo `request_id` puedes fijar por petición con
-el encabezado `x-synapse-message`; consulta
-[Correlacionar peticiones](../guides/tenant-attribution.md#correlate-requests). Las trazas
-figuran en [Limitaciones y hoja de ruta](../reference/limitations-roadmap.md#observability).
+El gateway emite spans de traza distribuida de OpenTelemetry por OTLP/HTTP
+(`OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`), propaga los encabezados W3C
+`traceparent` y `tracestate` de extremo a extremo entre `synapse-proxy`, las Extensiones de
+Servicio, Model Armor, los proveedores de modelos, MCP y A2A, estampa `x-trace-id` en las respuestas
+HTTP y adjunta `trace_id`, `span_id` y `request_id` a cada evento de log asociado a una petición.
+Consulta [Trazas distribuidas](./tracing.md) para ver la configuración OTLP, el muestreo, la
+jerarquía de spans `gen_ai.*` de OpenLLMetry y el comportamiento de los spans en streaming SSE.

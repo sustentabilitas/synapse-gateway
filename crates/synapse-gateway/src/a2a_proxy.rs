@@ -24,7 +24,6 @@ use futures::{Stream, StreamExt};
 use serde_json::{json, Map, Value};
 use synapse_a2a::{is_valid_agent_id, A2aRegistry};
 
-use crate::auth::AuthenticatedCtx;
 use crate::error::GatewayError;
 use crate::extensions::{ExtensionRequest, ExtensionSurface, ExtensionTarget, ExtensionVerdict};
 use crate::gateway::{Gateway, GatewaySnapshot, RequestCtx};
@@ -33,7 +32,7 @@ use crate::guard::output::worse_outcome;
 use crate::guard::{GuardDecision, GuardEngine, GuardLane};
 use crate::ledger::UsageEntry;
 use crate::quotas::{QuotaCheck, QuotaLease, QuotaSurface, QuotaTarget};
-use crate::server::stamped_ctx;
+use crate::server::{stamped_ctx_from_extensions, SharedRequestTraceMeta};
 
 /// Maximum request and unary response body size (`16 MiB`).
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -100,6 +99,8 @@ pub async fn a2a_discovery_rbac_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let (mut ctx, request_id) =
+        stamped_ctx_from_extensions(req.extensions(), req.headers(), &gateway.default_tenant);
     let snap = gateway.snapshot();
     let policy = &snap.access_policy;
     let extensions = &snap.extensions;
@@ -109,12 +110,6 @@ pub async fn a2a_discovery_rbac_middleware(
         return next.run(req).await;
     }
 
-    let auth_ctx = req
-        .extensions()
-        .get::<AuthenticatedCtx>()
-        .cloned()
-        .map(axum::Extension);
-    let (mut ctx, request_id) = stamped_ctx(auth_ctx, req.headers());
     ctx.tenant = ctx.tenant.filter(|s| !s.is_empty());
     let mut tenant = ctx
         .tenant
@@ -139,6 +134,9 @@ pub async fn a2a_discovery_rbac_middleware(
             match extensions.evaluate(ctx, &ext_req, &gateway.metrics).await {
                 ExtensionVerdict::Allow(mut updated_ctx) => {
                     updated_ctx.tenant = updated_ctx.tenant.filter(|s| !s.is_empty());
+                    if let Some(tm) = req.extensions().get::<SharedRequestTraceMeta>() {
+                        tm.record_ctx(&updated_ctx, &gateway.default_tenant);
+                    }
                     tenant = updated_ctx
                         .tenant
                         .as_deref()
@@ -236,6 +234,9 @@ pub async fn a2a_discovery_rbac_middleware(
                 match extensions.evaluate(ctx, &ext_req, &gateway.metrics).await {
                     ExtensionVerdict::Allow(mut updated_ctx) => {
                         updated_ctx.tenant = updated_ctx.tenant.filter(|s| !s.is_empty());
+                        if let Some(tm) = req.extensions().get::<SharedRequestTraceMeta>() {
+                            tm.record_ctx(&updated_ctx, &gateway.default_tenant);
+                        }
                         ctx = updated_ctx;
                     }
                     ExtensionVerdict::Deny { .. } => return StatusCode::FORBIDDEN.into_response(),
@@ -312,13 +313,14 @@ fn hex_nibble(b: &u8) -> Option<&'static u8> {
 
 async fn proxy_a2a_agent(
     State(state): State<A2aProxyState>,
-    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
+    extensions: axum::http::Extensions,
     headers: HeaderMap,
     Path(id): Path<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let started = Instant::now();
-    let (mut ctx, request_id) = stamped_ctx(auth_ctx, &headers);
+    let (mut ctx, request_id) =
+        stamped_ctx_from_extensions(&extensions, &headers, &state.gateway.default_tenant);
     ctx.tenant = ctx.tenant.filter(|s| !s.is_empty());
     let mut tenant = ctx
         .tenant
@@ -464,6 +466,9 @@ async fn proxy_a2a_agent(
         {
             ExtensionVerdict::Allow(mut updated_ctx) => {
                 updated_ctx.tenant = updated_ctx.tenant.filter(|s| !s.is_empty());
+                if let Some(tm) = extensions.get::<SharedRequestTraceMeta>() {
+                    tm.record_ctx(&updated_ctx, &state.gateway.default_tenant);
+                }
                 tenant = updated_ctx
                     .tenant
                     .as_deref()
@@ -530,6 +535,17 @@ async fn proxy_a2a_agent(
         }
     }
 
+    let (a2a_span, a2a_scope) = crate::trace_ctx::start_span_or_child(
+        state.gateway.tracer(),
+        "a2a.invoke",
+        opentelemetry::trace::SpanKind::Client,
+        vec![
+            opentelemetry::KeyValue::new("a2a.agent_id", id.clone()),
+            opentelemetry::KeyValue::new("a2a.method", method.clone()),
+            opentelemetry::KeyValue::new("synapse.tenant", tenant.clone()),
+        ],
+    );
+
     let telemetry = A2aTelemetryCtx {
         gateway: &state.gateway,
         snap: &snap,
@@ -540,9 +556,11 @@ async fn proxy_a2a_agent(
         method: &method,
         request_id: &request_id,
         started,
+        span: parking_lot::Mutex::new(Some(a2a_span)),
     };
 
     let Some(agent) = state.registry.resolve(&id) else {
+        telemetry.finish_span("not_found");
         return jsonrpc_error_response(
             StatusCode::NOT_FOUND,
             &request_id,
@@ -668,6 +686,7 @@ async fn proxy_a2a_agent(
     let outbound_bytes = match serde_json::to_vec(&Value::Object(obj)) {
         Ok(b) => b,
         Err(_) => {
+            telemetry.finish_span("error");
             return jsonrpc_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &request_id,
@@ -726,8 +745,16 @@ async fn proxy_a2a_agent(
         }
     };
 
+    let mut outbound_headers = reqwest::header::HeaderMap::new();
+    outbound_headers.remove(crate::trace_ctx::TRACEPARENT_HEADER);
+    outbound_headers.remove(crate::trace_ctx::TRACESTATE_HEADER);
+    a2a_scope
+        .trace_context()
+        .inject_into_headers(&mut outbound_headers);
+
     let mut req_builder = client
         .post(upstream_url)
+        .headers(outbound_headers)
         .header(reqwest::header::CONTENT_TYPE, "application/json");
     req_builder = insert_verified_header(req_builder, "x-request-id", &request_id);
     req_builder = insert_verified_header(req_builder, "x-synapse-tenant", &tenant);
@@ -786,6 +813,7 @@ async fn proxy_a2a_agent(
     if status.is_success() && media_type == "text/event-stream" {
         let has_output = snap.guard.has_output(policy);
         let has_output_model_armor = snap.guard.has_output_model_armor(policy);
+        let span_for_stream = telemetry.take_span();
         let finalizer = A2aStreamFinalizer {
             gateway: state.gateway.clone(),
             snap: snap.clone(),
@@ -804,6 +832,8 @@ async fn proxy_a2a_agent(
             matched_scanners: Vec::new(),
             saw_rpc_error: false,
             quota_lease: Some(quota_lease),
+            span: span_for_stream,
+            trace_scope: Some(a2a_scope),
             finalized: false,
         };
         let sse_stream = A2aSseStream::new(resp.bytes_stream(), rpc_id, finalizer);
@@ -826,14 +856,17 @@ async fn proxy_a2a_agent(
         return http_resp;
     }
 
-    let http_resp = handle_unary_response(
-        &telemetry,
-        resp,
-        status,
-        &content_type_raw,
-        policy,
-        rpc_id,
-        input_masked,
+    let http_resp = crate::trace_ctx::with_trace_scope(
+        a2a_scope,
+        handle_unary_response(
+            &telemetry,
+            resp,
+            status,
+            &content_type_raw,
+            policy,
+            rpc_id,
+            input_masked,
+        ),
     )
     .await;
     if status.is_success() {
@@ -1144,10 +1177,27 @@ struct A2aTelemetryCtx<'a> {
     method: &'a str,
     request_id: &'a str,
     started: Instant,
+    span: parking_lot::Mutex<Option<crate::trace_ctx::ActiveSpan>>,
 }
 
 impl A2aTelemetryCtx<'_> {
+    fn take_span(&self) -> Option<crate::trace_ctx::ActiveSpan> {
+        self.span.lock().take()
+    }
+
+    fn finish_span(&self, outcome: &'static str) {
+        if let Some(mut span) = self.span.lock().take() {
+            span.set_attribute(opentelemetry::KeyValue::new("synapse.outcome", outcome));
+            if outcome == "ok" {
+                span.finish_ok();
+            } else {
+                span.finish_err(outcome);
+            }
+        }
+    }
+
     fn record(&self, mode: &'static str, outcome: &'static str, ledger_status: &'static str) {
+        self.finish_span(outcome);
         self.gateway.metrics.a2a_request(
             self.agent_id,
             self.method,
@@ -1245,6 +1295,8 @@ struct A2aStreamFinalizer {
     matched_scanners: Vec<String>,
     saw_rpc_error: bool,
     quota_lease: Option<QuotaLease>,
+    span: Option<crate::trace_ctx::ActiveSpan>,
+    trace_scope: Option<crate::trace_ctx::TaskTraceScope>,
     finalized: bool,
 }
 
@@ -1254,6 +1306,14 @@ impl A2aStreamFinalizer {
             return;
         }
         self.finalized = true;
+        if let Some(mut span) = self.span.take() {
+            span.set_attribute(opentelemetry::KeyValue::new("synapse.outcome", outcome));
+            if outcome == "ok" {
+                span.finish_ok();
+            } else {
+                span.finish_err(outcome);
+            }
+        }
         if let Some(mut lease) = self.quota_lease.take() {
             if ledger_status == "ok" {
                 lease.record_usage(0, 0.0);
@@ -1822,13 +1882,15 @@ where
                         let guard = this.finalizer.snap.guard.clone();
                         let pol = this.finalizer.policy.clone();
                         let rpc_id = this.rpc_id.clone();
-                        this.in_flight = Some(Box::pin(inspect_frame_async(
-                            guard,
-                            pol,
-                            rpc_id,
-                            frame_bytes,
-                            delimiter,
-                        )));
+                        let trace_scope = this.finalizer.trace_scope.clone();
+                        this.in_flight = Some(Box::pin(async move {
+                            let fut =
+                                inspect_frame_async(guard, pol, rpc_id, frame_bytes, delimiter);
+                            match trace_scope {
+                                Some(scope) => crate::trace_ctx::with_trace_scope(scope, fut).await,
+                                None => fut.await,
+                            }
+                        }));
                         continue;
                     }
                     QueuedSseStep::FinalizeEof => {
@@ -1975,6 +2037,8 @@ mod tests {
             matched_scanners: Vec::new(),
             saw_rpc_error: false,
             quota_lease: None,
+            span: None,
+            trace_scope: None,
             finalized: true,
         };
         let mut multi_sse = A2aSseStream::new(
@@ -2010,6 +2074,8 @@ mod tests {
             matched_scanners: Vec::new(),
             saw_rpc_error: false,
             quota_lease: None,
+            span: None,
+            trace_scope: None,
             finalized: false,
         };
         let mut trickle_sse = A2aSseStream::new(
@@ -2055,6 +2121,8 @@ mod tests {
             matched_scanners: Vec::new(),
             saw_rpc_error: false,
             quota_lease: None,
+            span: None,
+            trace_scope: None,
             finalized: false,
         };
 
@@ -2117,6 +2185,8 @@ mod tests {
             matched_scanners: Vec::new(),
             saw_rpc_error: false,
             quota_lease: None,
+            span: None,
+            trace_scope: None,
             finalized: false,
         };
         let tail_frame = format!(
@@ -2158,6 +2228,8 @@ mod tests {
                 matched_scanners: Vec::new(),
                 saw_rpc_error: false,
                 quota_lease: None,
+                span: None,
+                trace_scope: None,
                 finalized: false,
             };
             let pending_upstream = futures::stream::pending::<Result<Bytes, std::io::Error>>();
@@ -2476,6 +2548,226 @@ mod tests {
                 r#"synapse_a2a_requests_total{agent="ghg",method="message/send",mode="unary",outcome="rate_limited"}"#
             ),
             "{prom}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a2a_proxy_propagates_child_w3c_headers_and_holds_sse_span_until_done() {
+        use std::collections::HashMap;
+
+        use http_body_util::BodyExt as _;
+        use opentelemetry::trace::{SpanKind, Status};
+        use opentelemetry::{KeyValue, Value as OtelValue};
+        use tower::ServiceExt as _;
+
+        use crate::ledger::{InMemoryLedger, LedgerHandle, LedgerStore};
+        use crate::pricing::PricingTable;
+        use crate::providers::Catalog;
+        use crate::routing::table::RouteTable;
+        use crate::telemetry::test_tracer;
+        use crate::trace_ctx::{TRACEPARENT_HEADER, TRACESTATE_HEADER, X_TRACE_ID_HEADER};
+
+        let captured_headers: Arc<parking_lot::Mutex<Vec<HeaderMap>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        let sse_rx_slot = Arc::new(parking_lot::Mutex::new(Some(sse_rx)));
+
+        let cap = Arc::clone(&captured_headers);
+        let slot = Arc::clone(&sse_rx_slot);
+        let upstream_app = Router::new().route(
+            "/a2a",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let cap = Arc::clone(&cap);
+                let slot = Arc::clone(&slot);
+                async move {
+                    cap.lock().push(headers);
+                    let parsed: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    if parsed["method"] == "message/stream" {
+                        let rx = slot.lock().take().unwrap();
+                        let stream = futures::stream::unfold(rx, |mut rx| async move {
+                            rx.recv().await.map(|item| (item, rx))
+                        });
+                        let mut resp = (StatusCode::OK, Body::from_stream(stream)).into_response();
+                        resp.headers_mut().insert(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("text/event-stream"),
+                        );
+                        resp
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            json!({ "jsonrpc": "2.0", "id": parsed["id"], "result": { "ok": true } })
+                                .to_string(),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_app).await;
+        });
+
+        let (tracer, collector) = test_tracer();
+        let routes = RouteTable::from_toml_str("[routes.\"d\"]\nlegs = []").unwrap();
+        let catalog = Catalog::build(
+            &HashMap::new(),
+            &routes.referenced_providers(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let store = Arc::new(InMemoryLedger::default());
+        let ledger = LedgerHandle::spawn(store as Arc<dyn LedgerStore>, 32);
+        let gw = Arc::new(
+            Gateway::builder()
+                .routes(routes)
+                .catalog(catalog)
+                .pricing(PricingTable::default())
+                .ledger(ledger)
+                .tracer(tracer)
+                .build()
+                .unwrap(),
+        );
+
+        let a2a_reg = Arc::new(A2aRegistry::new());
+        let endpoint_url = format!("http://{upstream_addr}/a2a");
+        assert!(a2a_reg.try_register(synapse_a2a::A2aRegistration {
+            id: "ghg".into(),
+            name: "GHG Agent".into(),
+            description: "GHG Agent".into(),
+            endpoint_url: endpoint_url.clone(),
+            card_url: format!("{endpoint_url}/.well-known/agent-card.json"),
+            tags: Vec::new(),
+            card: json!({
+                "name": "GHG Agent",
+                "description": "GHG Agent",
+                "url": endpoint_url,
+                "version": "1.0.0",
+                "skills": []
+            }),
+            ttl: None,
+            policy: None,
+        }));
+
+        let (app, _) = crate::server::apps(gw, a2a_reg, false);
+
+        // 1. Unary call
+        let unary_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/a2a/agents/ghg")
+                    .header("content-type", "application/json")
+                    .header("x-synapse-tenant", "acme-a2a")
+                    .header(
+                        TRACEPARENT_HEADER,
+                        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                    )
+                    .header(TRACESTATE_HEADER, "vendor=acme")
+                    .body(Body::from(
+                        json!({"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": {}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unary_resp.status(), StatusCode::OK);
+        assert_eq!(
+            unary_resp.headers()[X_TRACE_ID_HEADER],
+            "4bf92f3577b34da6a3ce929d0e0e4736"
+        );
+        let _ = unary_resp.into_body().collect().await.unwrap();
+
+        let spans_after_unary = collector.exported_spans();
+        let unary_srv = spans_after_unary
+            .iter()
+            .find(|s| s.name == "HTTP POST /a2a/agents/{id}")
+            .expect("missing HTTP Server span for unary A2A");
+        let unary_inv = spans_after_unary
+            .iter()
+            .find(|s| s.name == "a2a.invoke")
+            .expect("missing a2a.invoke span");
+        assert_eq!(unary_inv.parent_span_id, unary_srv.span_context.span_id());
+        assert_eq!(unary_inv.span_kind, SpanKind::Client);
+        assert_eq!(unary_inv.status, Status::Ok);
+        assert!(unary_inv
+            .attributes
+            .contains(&KeyValue::new("a2a.agent_id", OtelValue::from("ghg"))));
+        assert!(unary_inv.attributes.contains(&KeyValue::new(
+            "a2a.method",
+            OtelValue::from("message/send")
+        )));
+        assert!(unary_inv.attributes.contains(&KeyValue::new(
+            "synapse.tenant",
+            OtelValue::from("acme-a2a")
+        )));
+        assert_eq!(
+            captured_headers.lock()[0][TRACEPARENT_HEADER],
+            format!(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-{:016x}-01",
+                unary_inv.span_context.span_id()
+            )
+        );
+        assert_eq!(captured_headers.lock()[0][TRACESTATE_HEADER], "vendor=acme");
+
+        // 2. Streaming SSE call: both `a2a.invoke` and `HTTP POST /a2a/agents/{id}` stay open mid-stream!
+        collector.clear();
+        let mut sse_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/a2a/agents/ghg")
+                    .header("content-type", "application/json")
+                    .header("accept", "text/event-stream")
+                    .header("x-synapse-tenant", "acme-a2a")
+                    .header(
+                        TRACEPARENT_HEADER,
+                        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                    )
+                    .body(Body::from(
+                        json!({"jsonrpc": "2.0", "id": 2, "method": "message/stream", "params": {}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        assert_eq!(
+            sse_resp.headers()[X_TRACE_ID_HEADER],
+            "4bf92f3577b34da6a3ce929d0e0e4736"
+        );
+        sse_tx
+            .send(Ok(Bytes::from(
+                "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"chunk\":1}}\n\n",
+            )))
+            .await
+            .unwrap();
+        let _ = sse_resp.body_mut().frame().await.unwrap().unwrap();
+        assert!(
+            collector.exported_spans().is_empty(),
+            "SSE spans must remain open mid-stream!"
+        );
+
+        drop(sse_tx);
+        let _ = sse_resp.into_body().collect().await.unwrap();
+
+        let sse_spans = collector.exported_spans();
+        assert_eq!(
+            sse_spans.len(),
+            2,
+            "expected 2 closed SSE spans: {sse_spans:?}"
+        );
+        assert_eq!(sse_spans[0].name, "a2a.invoke");
+        assert_eq!(sse_spans[1].name, "HTTP POST /a2a/agents/{id}");
+        assert_eq!(
+            sse_spans[0].parent_span_id,
+            sse_spans[1].span_context.span_id()
         );
     }
 }

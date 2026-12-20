@@ -209,6 +209,59 @@ impl ModelArmor {
         url: &str,
         payload: Value,
     ) -> Result<ModelArmorRawResult, ModelArmorFailure> {
+        let child = crate::trace_ctx::start_child_span(
+            "synapse.guard.model_armor",
+            opentelemetry::trace::SpanKind::Client,
+            vec![
+                opentelemetry::KeyValue::new("synapse.policy", self.policy.clone()),
+                opentelemetry::KeyValue::new("synapse.direction", direction),
+            ],
+        );
+        let (mut ma_span, res) = match child {
+            Some((span, scope)) => {
+                let r = crate::trace_ctx::with_trace_scope(
+                    scope,
+                    self.sanitize_http(direction, url, payload),
+                )
+                .await;
+                (Some(span), r)
+            }
+            None => (None, self.sanitize_http(direction, url, payload).await),
+        };
+
+        if let Some(ref mut span) = ma_span {
+            match &res {
+                Ok(raw) => {
+                    let outcome = if raw.matched_filters.is_empty() {
+                        "pass"
+                    } else if raw.matched_filters.len() == 1
+                        && raw.matched_filters[0] == "model_armor.sdp"
+                        && self.sdp_action == SdpAction::Mask
+                        && raw.sdp_deidentified.is_some()
+                    {
+                        "masked"
+                    } else {
+                        "match"
+                    };
+                    span.set_attribute(opentelemetry::KeyValue::new("synapse.outcome", outcome));
+                    span.finish_ok();
+                }
+                Err(f) => {
+                    span.set_attribute(opentelemetry::KeyValue::new("synapse.outcome", "error"));
+                    span.finish_err(f.kind);
+                }
+            }
+        }
+
+        res
+    }
+
+    async fn sanitize_http(
+        &self,
+        direction: &'static str,
+        url: &str,
+        payload: Value,
+    ) -> Result<ModelArmorRawResult, ModelArmorFailure> {
         let token = match self.auth.token().await {
             Ok(t) => t,
             Err(_) => {
@@ -221,10 +274,14 @@ impl ModelArmor {
             }
         };
 
+        let mut trace_headers = reqwest::header::HeaderMap::new();
+        crate::trace_ctx::inject_current_trace_headers(&mut trace_headers);
+
         let resp = match self
             .client
             .post(url)
             .bearer_auth(token)
+            .headers(trace_headers)
             .json(&payload)
             .send()
             .await
@@ -1142,5 +1199,113 @@ mod tests {
         let r2 = ma.sanitize_input("unspec-match").await.unwrap();
         assert_eq!(r2.matched_filters, vec!["model_armor.sdp".to_string()]);
         assert_eq!(r2.sdp_deidentified, None);
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn model_armor_emits_client_spans_and_propagates_w3c_headers() {
+        use opentelemetry::trace::{SpanKind, Status};
+        use opentelemetry::{KeyValue, Value};
+        use reqwest::header::{HeaderMap, HeaderValue};
+
+        use crate::telemetry::test_tracer;
+        use crate::trace_ctx::{
+            start_server_span, with_trace_scope, TRACEPARENT_HEADER, TRACESTATE_HEADER,
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/my-proj/locations/us-central1/templates/safety-tmpl:sanitizeUserPrompt",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "NO_MATCH_FOUND",
+                    "invocationResult": "SUCCESS"
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/my-proj/locations/us-central1/templates/safety-tmpl:sanitizeModelResponse",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "rai": { "raiFilterResult": { "matchState": "MATCH_FOUND" } }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let mut cfg = base_cfg("safety-tmpl");
+        cfg.project = Some("my-proj".to_string());
+        cfg.location = Some("us-central1".to_string());
+        cfg.endpoint = Some(server.uri());
+        let ma = ModelArmor::new("enterprise", &cfg, test_auth("tok-ma"), None, None).unwrap();
+
+        let (tracer, collector) = test_tracer();
+        let mut inbound = HeaderMap::new();
+        inbound.insert(
+            TRACEPARENT_HEADER,
+            HeaderValue::from_static("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+        );
+        inbound.insert(TRACESTATE_HEADER, HeaderValue::from_static("vendor=acme"));
+
+        let (mut srv_span, srv_scope) =
+            start_server_span(&tracer, "HTTP POST /v1/chat/completions", &inbound, vec![]);
+        let srv_sid = srv_span.trace_context().span_id;
+
+        with_trace_scope(srv_scope, async {
+            let in_res = ma.sanitize_input("hello").await.unwrap();
+            assert!(in_res.matched_filters.is_empty());
+            let out_res = ma.sanitize_output("bad").await.unwrap();
+            assert_eq!(out_res.matched_filters, vec!["model_armor.rai".to_string()]);
+        })
+        .await;
+        srv_span.finish_ok();
+
+        let spans = collector.exported_spans();
+        let ma_spans: Vec<_> = spans
+            .iter()
+            .filter(|s| s.name == "synapse.guard.model_armor")
+            .collect();
+        assert_eq!(ma_spans.len(), 2, "expected 2 model_armor spans: {spans:?}");
+
+        for (i, (dir, outcome)) in [("input", "pass"), ("output", "match")]
+            .into_iter()
+            .enumerate()
+        {
+            let s = ma_spans[i];
+            assert_eq!(s.parent_span_id, srv_sid);
+            assert_eq!(s.span_kind, SpanKind::Client);
+            assert_eq!(s.status, Status::Ok);
+            assert!(s
+                .attributes
+                .contains(&KeyValue::new("synapse.policy", Value::from("enterprise"))));
+            assert!(s
+                .attributes
+                .contains(&KeyValue::new("synapse.direction", Value::from(dir))));
+            assert!(s
+                .attributes
+                .contains(&KeyValue::new("synapse.outcome", Value::from(outcome))));
+        }
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        for (i, req) in received.iter().enumerate() {
+            assert_eq!(
+                req.headers[TRACEPARENT_HEADER],
+                format!(
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-{:016x}-01",
+                    ma_spans[i].span_context.span_id()
+                )
+            );
+            assert_eq!(req.headers[TRACESTATE_HEADER], "vendor=acme");
+        }
     }
 }

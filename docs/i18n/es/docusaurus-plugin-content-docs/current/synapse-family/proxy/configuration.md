@@ -19,7 +19,13 @@ encima. Si el archivo falta o no se puede leer, el proxy se detiene al arrancar.
 | `addr` | string | `0.0.0.0:8787` | Dirección de escucha del plano de datos. `SYNAPSE_PROXY_ADDR` la sobrescribe. |
 | `admin_addr` | string | `127.0.0.1:8788` | Dirección de escucha de administración, para `/internal/bind`. |
 | `metrics_addr` | string | `0.0.0.0:9090` | Dirección de escucha de métricas, para `/metrics`. |
+| `log_format` | string | `"text"` | Formato de salida de los logs: `"text"` o `"json"` (`SYNAPSE_PROXY_LOG_FORMAT` / `SYNAPSE_LOG_FORMAT` la sobrescribe). |
+| `access_log` | bool | `false` | Emite una línea de log de solo metadatos bajo `synapse_proxy::access` por cada petición reenviada (`SYNAPSE_PROXY_ACCESS_LOG` / `SYNAPSE_ACCESS_LOG` la sobrescribe). |
+| `otlp_endpoint` | string | ninguna | URL base `http://` o `https://` de un colector OTLP; envía métricas a `<endpoint>/v1/metrics` y trazas a `<endpoint>/v1/traces` (`OTEL_EXPORTER_OTLP_ENDPOINT` la sobrescribe). |
+| `otlp_traces_endpoint` | string | `<otlp_endpoint>/v1/traces` | URL OTLP/HTTP completa explícita para trazas (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` la sobrescribe). |
+| `otel_service_name` | string | `"synapse-proxy"` | Atributo de recurso `service.name` de OpenTelemetry (`OTEL_SERVICE_NAME` la sobrescribe). |
 | `[context]` | table | vacía | De dónde sale el contexto; consulta [Fuentes de contexto](./context-and-transforms.md#context-sources). |
+| `[identity]` | table | vacía | SPIFFE X.509-SVID mTLS de salida (`[identity.spiffe]`) y firma DPoP RFC 8693 / RFC 9449 (`[identity.dpop]`); consulta [Identidad SPIFFE mTLS y DPoP](../../guides/spiffe-dpop-identity.md). |
 | `[[routes]]` | array of tables | ninguna | Las rutas, descritas más abajo. Sin rutas, todas las peticiones reciben `404`. |
 
 Las claves desconocidas se ignoran, así que una clave mal escrita no tiene ningún efecto y no
@@ -104,6 +110,13 @@ versión de API fijados. `POST /v1/integrations/call` se reenvía a
 | `SYNAPSE_PROXY_UPSTREAM_TIMEOUT_SECS` | `120` | Tiempo permitido para una petición completa al upstream, incluida la lectura de un cuerpo de respuesta en streaming. |
 | `SYNAPSE_PROXY_UPSTREAM_SEND_RETRIES` | `2` | Reintentos tras un envío fallido; `0` desactiva los reintentos. |
 | `SYNAPSE_PROXY_UPSTREAM_RETRY_BACKOFF_MS` | `200` | Espera antes del primer reintento; se duplica en cada reintento posterior. |
+| `SYNAPSE_PROXY_LOG_FORMAT` | `log_format` del archivo (si no, `SYNAPSE_LOG_FORMAT`; si no, `text`) | `text` o `json` estructurado de una línea (con `span: { name: "proxy_request", trace_id, span_id }`). Los valores desconocidos detienen el arranque. |
+| `SYNAPSE_PROXY_ACCESS_LOG` | `access_log` del archivo (si no, `SYNAPSE_ACCESS_LOG`; si no, `false`) | `true` (`1`) o `false` (`0`). Emite una línea `INFO` de solo metadatos bajo `synapse_proxy::access` con `method`, `path`, `route`, `status`, `duration_ms` y `trace_id` (omitiendo `/healthz`, `/healthz/{liveness,readiness}`, `/readyz` y `/metrics`, y sin registrar cuerpos, query strings ni encabezados). Los valores desconocidos detienen el arranque. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `otlp_endpoint` del archivo | URL base `http://` o `https://` de un colector OTLP (envía métricas a `<endpoint>/v1/metrics` y trazas a `<endpoint>/v1/traces`). Las URLs no válidas detienen el arranque. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | `otlp_traces_endpoint` del archivo | URL OTLP/HTTP completa explícita para trazas, que prevalece sobre `<OTEL_EXPORTER_OTLP_ENDPOINT>/v1/traces` en la exportación de trazas. Consulta [Trazas distribuidas](../../operating/tracing.md). |
+| `OTEL_SERVICE_NAME` | `otel_service_name` (`synapse-proxy`) | Atributo de recurso `service.name` de OpenTelemetry en métricas y spans exportados. |
+| `OTEL_TRACES_SAMPLER` | `always_on` | Estrategia de muestreo de trazas: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off` o `parentbased_traceidratio`. Los valores desconocidos detienen el arranque. |
+| `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Razón de muestreo en `0.0..=1.0` para `traceidratio` y `parentbased_traceidratio`. Los valores fuera de rango detienen el arranque. |
 | `RUST_LOG` | `info` | Filtro de logs, con la sintaxis `EnvFilter` de `tracing`. |
 
 Las variables de entorno que nombra la tabla `[context]` también se leen al arrancar; consulta

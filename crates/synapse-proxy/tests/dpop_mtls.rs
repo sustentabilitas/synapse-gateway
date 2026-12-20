@@ -295,6 +295,8 @@ async fn proxy_spiffe_mtls_dpop_token_exchange_and_context_rebind_e2e() {
         metrics: Arc::new(metrics),
         dpop: built.dpop,
         spiffe_watcher,
+        tracer: synapse_proxy::tracing_otel::ProxyTracer::noop(),
+        access_log: built.access_log,
     };
 
     let data_app = build_router(state);

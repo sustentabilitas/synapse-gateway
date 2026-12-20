@@ -9,11 +9,57 @@ use opentelemetry::metrics::{
 };
 use opentelemetry::KeyValue;
 
+use crate::config::LogFormat;
 use crate::observability::GenAiSpan;
 use crate::routing::classify::Lane;
 
 #[cfg(feature = "server")]
-pub use exporter::{install, metrics_router, scrape, test_metrics, MetricsExporter};
+pub use exporter::{
+    install, install_tracer, metrics_router, scrape, test_metrics, test_tracer,
+    InMemorySpanCollector, MetricsExporter, TracerHandle,
+};
+
+/// Initialize the process-global `tracing` subscriber in either plain-text or
+/// single-line JSON format (`SYNAPSE_LOG_FORMAT=text|json`), respecting `RUST_LOG`
+/// (defaulting to `"info"`). Safe to call more than once (`try_init`).
+pub fn init_logging(format: LogFormat) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    match format {
+        LogFormat::Text => {
+            let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+        }
+        LogFormat::Json => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .json()
+                .flatten_event(true)
+                .with_current_span(true)
+                .with_span_list(false)
+                .try_init();
+        }
+    }
+}
+
+/// Build an isolated JSON `tracing` subscriber writing to `writer` without
+/// touching the process-global subscriber (for deterministic log-capture tests).
+#[doc(hidden)]
+pub fn build_json_subscriber_with_writer<W>(
+    writer: W,
+    filter_directives: &str,
+) -> impl tracing::Subscriber + Send + Sync + 'static
+where
+    W: for<'writer> tracing_subscriber::fmt::MakeWriter<'writer> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new(filter_directives))
+        .json()
+        .flatten_event(true)
+        .with_current_span(true)
+        .with_span_list(false)
+        .with_writer(writer)
+        .finish()
+}
 
 /// Second-scaled histogram boundaries; OTel's defaults are millisecond-scaled.
 pub const SECONDS_BUCKETS: [f64; 14] = [
@@ -567,11 +613,14 @@ mod exporter {
     use opentelemetry::metrics::MeterProvider as _;
     use opentelemetry_otlp::WithExportConfig;
     use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+    use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider, SpanData, SpanExporter};
     use opentelemetry_sdk::Resource;
     use prometheus::{Registry, TextEncoder, TEXT_FORMAT};
     use tap::Pipe;
 
     use super::GatewayMetrics;
+    use crate::config::OtelTracesSampler;
+    use crate::trace_ctx::GatewayTracer;
 
     /// The Prometheus registry plus the provider feeding it. Keep it alive for
     /// the process lifetime: dropping the last provider handle shuts every
@@ -660,6 +709,137 @@ mod exporter {
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
             }
         }
+    }
+
+    /// Owns the [`SdkTracerProvider`] and exposes a cloneable [`GatewayTracer`].
+    /// Call [`TracerHandle::shutdown`] (or [`TracerHandle::shutdown_async`] inside a
+    /// Tokio runtime) on graceful exit to flush buffered spans.
+    #[derive(Clone, Debug)]
+    pub struct TracerHandle {
+        provider: SdkTracerProvider,
+        tracer: GatewayTracer,
+    }
+
+    impl TracerHandle {
+        pub fn tracer(&self) -> GatewayTracer {
+            self.tracer.clone()
+        }
+
+        pub fn force_flush(&self) -> bool {
+            self.provider.force_flush().is_ok()
+        }
+
+        /// Flush and shut down the underlying `SdkTracerProvider`.
+        pub fn shutdown(&self) -> bool {
+            self.provider.shutdown().is_ok()
+        }
+
+        /// Non-blocking wrapper around [`Self::shutdown`] safe to `.await` from
+        /// single-threaded or multi-threaded Tokio runtimes.
+        pub async fn shutdown_async(&self) -> bool {
+            let provider = self.provider.clone();
+            tokio::task::spawn_blocking(move || provider.shutdown().is_ok())
+                .await
+                .unwrap_or(false)
+        }
+    }
+
+    fn map_sampler(sampler: OtelTracesSampler) -> Sampler {
+        match sampler {
+            OtelTracesSampler::AlwaysOn => Sampler::AlwaysOn,
+            OtelTracesSampler::AlwaysOff => Sampler::AlwaysOff,
+            OtelTracesSampler::TraceIdRatio(r) => Sampler::TraceIdRatioBased(r),
+            OtelTracesSampler::ParentBasedAlwaysOn => {
+                Sampler::ParentBased(Box::new(Sampler::AlwaysOn))
+            }
+            OtelTracesSampler::ParentBasedAlwaysOff => {
+                Sampler::ParentBased(Box::new(Sampler::AlwaysOff))
+            }
+            OtelTracesSampler::ParentBasedTraceIdRatio(r) => {
+                Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(r)))
+            }
+        }
+    }
+
+    /// Build the OpenTelemetry `SdkTracerProvider` and [`GatewayTracer`].
+    ///
+    /// When `traces_endpoint` is `Some` (a full `/v1/traces` OTLP/HTTP URL),
+    /// attaches a `BatchSpanProcessor` pushing protobuf spans over HTTP. When
+    /// `None`, installs a local `SdkTracerProvider` with no exporter so W3C
+    /// `TraceId` / `SpanId` generation and sampling decisions still run with
+    /// zero network I/O.
+    pub fn install_tracer(
+        traces_endpoint: Option<&str>,
+        service_name: &str,
+        sampler: OtelTracesSampler,
+    ) -> anyhow::Result<TracerHandle> {
+        let otlp = traces_endpoint
+            .map(str::trim)
+            .filter(|ep| !ep.is_empty())
+            .map(|ep| {
+                opentelemetry_otlp::SpanExporter::builder()
+                    .with_http()
+                    .with_endpoint(ep.to_string())
+                    .build()
+            })
+            .transpose()?;
+
+        let provider = SdkTracerProvider::builder()
+            .with_sampler(map_sampler(sampler))
+            .with_resource(
+                Resource::builder()
+                    .with_service_name(service_name.to_string())
+                    .build(),
+            )
+            .pipe(|builder| match otlp {
+                Some(exporter) => builder.with_batch_exporter(exporter),
+                None => builder,
+            })
+            .build();
+        let tracer = GatewayTracer::from_provider(&provider);
+        Ok(TracerHandle { provider, tracer })
+    }
+
+    /// Synchronous in-memory [`SpanExporter`] for deterministic unit and E2E tests.
+    #[derive(Clone, Debug, Default)]
+    pub struct InMemorySpanCollector {
+        spans: Arc<parking_lot::Mutex<Vec<SpanData>>>,
+    }
+
+    impl InMemorySpanCollector {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Snapshot of all finished spans exported so far, in completion order.
+        pub fn exported_spans(&self) -> Vec<SpanData> {
+            self.spans.lock().clone()
+        }
+
+        /// Clear all recorded spans.
+        pub fn clear(&self) {
+            self.spans.lock().clear();
+        }
+    }
+
+    impl SpanExporter for InMemorySpanCollector {
+        async fn export(&self, batch: Vec<SpanData>) -> opentelemetry_sdk::error::OTelSdkResult {
+            self.spans.lock().extend(batch);
+            Ok(())
+        }
+    }
+
+    /// Build a deterministic in-memory [`GatewayTracer`] + [`InMemorySpanCollector`]
+    /// backed by `SimpleSpanProcessor` so spans appear synchronously upon end/drop.
+    #[doc(hidden)]
+    pub fn test_tracer() -> (GatewayTracer, InMemorySpanCollector) {
+        let collector = InMemorySpanCollector::new();
+        let provider = SdkTracerProvider::builder()
+            .with_sampler(Sampler::AlwaysOn)
+            .with_simple_exporter(collector.clone())
+            .build();
+        let tracer = GatewayTracer::from_provider(&provider);
+        (tracer, collector)
     }
 }
 
@@ -1018,5 +1198,253 @@ mod tests {
                 "missing `{expected}` in:\n{text}"
             );
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedBufWriter {
+        buf: Arc<parking_lot::Mutex<Vec<u8>>>,
+    }
+
+    struct SharedBufGuard {
+        buf: Arc<parking_lot::Mutex<Vec<u8>>>,
+    }
+
+    impl std::io::Write for SharedBufGuard {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.lock().extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBufWriter {
+        type Writer = SharedBufGuard;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            SharedBufGuard {
+                buf: Arc::clone(&self.buf),
+            }
+        }
+    }
+
+    #[test]
+    fn json_subscriber_emits_single_line_json_with_trace_and_request_correlation() {
+        let writer = SharedBufWriter::default();
+        let subscriber = build_json_subscriber_with_writer(writer.clone(), "info");
+
+        tracing::subscriber::with_default(subscriber, || {
+            let req_span = tracing::info_span!(
+                "request",
+                trace_id = "4bf92f3577b34da6a3ce929d0e0e4736",
+                span_id = "00f067aa0ba902b7",
+                request_id = "req-1"
+            );
+            let _enter = req_span.enter();
+            tracing::info!(
+                target: "synapse::access",
+                method = "POST",
+                path = "/v1/chat/completions",
+                status = 200u16,
+                "http access"
+            );
+        });
+
+        let raw = String::from_utf8(writer.buf.lock().clone()).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "expected single-line JSON output, got:\n{raw}"
+        );
+
+        let parsed: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(parsed["level"], "INFO");
+        assert_eq!(parsed["target"], "synapse::access");
+        assert_eq!(parsed["message"], "http access");
+        assert_eq!(parsed["method"], "POST");
+        assert_eq!(parsed["path"], "/v1/chat/completions");
+        assert_eq!(parsed["status"], 200);
+        assert!(parsed["timestamp"].as_str().is_some());
+        assert_eq!(parsed["span"]["name"], "request");
+        assert_eq!(
+            parsed["span"]["trace_id"],
+            "4bf92f3577b34da6a3ce929d0e0e4736"
+        );
+        assert_eq!(parsed["span"]["span_id"], "00f067aa0ba902b7");
+        assert_eq!(parsed["span"]["request_id"], "req-1");
+        assert!(parsed.get("spans").is_none());
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn test_tracer_captures_parent_child_hierarchy_attributes_and_deferred_stream_close() {
+        use opentelemetry::trace::{SpanKind, Status};
+        use opentelemetry::Value;
+        use reqwest::header::{HeaderMap, HeaderValue};
+
+        use crate::trace_ctx::{
+            inject_current_trace_headers, start_child_span, start_server_span, with_trace_scope,
+            TRACEPARENT_HEADER, TRACESTATE_HEADER,
+        };
+
+        let (tracer, collector) = test_tracer();
+
+        let mut inbound = HeaderMap::new();
+        inbound.insert(
+            TRACEPARENT_HEADER,
+            HeaderValue::from_static("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+        );
+        inbound.insert(TRACESTATE_HEADER, HeaderValue::from_static("vendor=acme"));
+
+        let (mut server_span, server_scope) = start_server_span(
+            &tracer,
+            "HTTP POST /v1/chat/completions",
+            &inbound,
+            vec![KeyValue::new("http.request.method", "POST")],
+        );
+        let server_sid = server_span.trace_context().span_id;
+
+        let mut outbound = HeaderMap::new();
+        let deferred_chat_span = with_trace_scope(server_scope, async {
+            let (mut ext_span, ext_scope) = start_child_span(
+                "synapse.extension",
+                SpanKind::Client,
+                vec![KeyValue::new("synapse.extension.name", "opa")],
+            )
+            .unwrap();
+            with_trace_scope(ext_scope, async {
+                inject_current_trace_headers(&mut outbound);
+            })
+            .await;
+            ext_span.finish_err("denied");
+
+            // Start a streaming `gen_ai.chat` span that outlives `server_scope`.
+            let (chat_span, _chat_scope) = start_child_span(
+                "gen_ai.chat",
+                SpanKind::Client,
+                vec![KeyValue::new("gen_ai.system", "vertexai")],
+            )
+            .unwrap();
+            chat_span
+        })
+        .await;
+
+        // Only `synapse.extension` has finished; `gen_ai.chat` and `HTTP POST` are still open!
+        assert_eq!(collector.exported_spans().len(), 1);
+
+        let mut deferred_chat_span = deferred_chat_span;
+        deferred_chat_span.set_attribute(KeyValue::new("gen_ai.usage.output_tokens", 42i64));
+        deferred_chat_span.finish_ok();
+        assert_eq!(collector.exported_spans().len(), 2);
+
+        server_span.set_attribute(KeyValue::new("http.response.status_code", 200i64));
+        server_span.finish_ok();
+
+        let spans = collector.exported_spans();
+        assert_eq!(spans.len(), 3);
+
+        let ext = spans
+            .iter()
+            .find(|s| s.name == "synapse.extension")
+            .unwrap();
+        let chat = spans.iter().find(|s| s.name == "gen_ai.chat").unwrap();
+        let srv = spans
+            .iter()
+            .find(|s| s.name == "HTTP POST /v1/chat/completions")
+            .unwrap();
+
+        assert_eq!(
+            format!("{:032x}", srv.span_context.trace_id()),
+            "4bf92f3577b34da6a3ce929d0e0e4736"
+        );
+        assert_eq!(format!("{:016x}", srv.parent_span_id), "00f067aa0ba902b7");
+        assert!(srv.parent_span_is_remote);
+        assert_eq!(srv.span_kind, SpanKind::Server);
+        assert_eq!(srv.status, Status::Ok);
+
+        assert_eq!(ext.parent_span_id, server_sid);
+        assert!(!ext.parent_span_is_remote);
+        assert_eq!(ext.span_kind, SpanKind::Client);
+        assert_eq!(ext.status, Status::error("denied"));
+        assert_eq!(
+            outbound[TRACEPARENT_HEADER],
+            format!(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-{:016x}-01",
+                ext.span_context.span_id()
+            )
+        );
+        assert_eq!(outbound[TRACESTATE_HEADER], "vendor=acme");
+
+        assert_eq!(chat.parent_span_id, server_sid);
+        assert_eq!(chat.span_kind, SpanKind::Client);
+        assert_eq!(chat.status, Status::Ok);
+        assert!(chat
+            .attributes
+            .contains(&KeyValue::new("gen_ai.usage.output_tokens", Value::I64(42))));
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn install_tracer_exports_otlp_traces_on_shutdown_and_respects_samplers() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use reqwest::header::HeaderMap;
+
+        use crate::config::OtelTracesSampler;
+        use crate::trace_ctx::start_server_span;
+
+        // 1. Live OTLP `/v1/traces` HTTP export flushed on `TracerHandle::shutdown()`.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || tx.send(serve_one_otlp_request(listener)));
+
+        let handle = install_tracer(
+            Some(&format!("http://{addr}/v1/traces")),
+            "synapse-gateway-test",
+            OtelTracesSampler::AlwaysOn,
+        )
+        .unwrap();
+        let (mut span, _scope) = start_server_span(
+            &handle.tracer(),
+            "HTTP POST /v1/chat/completions",
+            &HeaderMap::new(),
+            vec![KeyValue::new("synapse.route", "fast")],
+        );
+        span.finish_ok();
+        assert!(handle.shutdown());
+
+        let request_line = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("collector received no OTLP traces export")
+            .unwrap();
+        assert!(
+            request_line.starts_with("POST /v1/traces"),
+            "unexpected request line: {request_line}"
+        );
+
+        // 2. Local `None` endpoint with `AlwaysOff` runs cleanly with unsampled W3C flags.
+        let unsampled_handle = install_tracer(
+            None,
+            "synapse-gateway-unsampled",
+            OtelTracesSampler::AlwaysOff,
+        )
+        .unwrap();
+        let (unsampled_span, _) = start_server_span(
+            &unsampled_handle.tracer(),
+            "HTTP GET /v1/models",
+            &HeaderMap::new(),
+            vec![],
+        );
+        assert!(!unsampled_span.trace_context().trace_flags.is_sampled());
+        assert_ne!(
+            unsampled_span.trace_id_hex(),
+            "00000000000000000000000000000000"
+        );
+        assert!(unsampled_handle.shutdown());
     }
 }

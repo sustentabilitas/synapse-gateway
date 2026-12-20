@@ -67,6 +67,8 @@ explica cada uno.
 | `x-synapse-message` | Id de mensaje. En los chat completions y en los passthroughs también se convierte en el id de la petición. |
 | `x-synapse-user-task-type` | Tu propia etiqueta para el trabajo, registrada tal como se envía. |
 | `x-synapse-ai-task-type` | Sustituye el [tipo de tarea de IA](../guides/tenant-attribution.md#ai-task-types). |
+| `traceparent` | Encabezado padre entrante de [W3C Trace Context](https://www.w3.org/TR/trace-context/) (`00-<32-hex-trace-id>-<16-hex-parent-id>-<2-hex-flags>`). Los valores válidos vinculan el span `Server` del gateway y los spans `Client` salientes con la traza del llamante; los valores ausentes, duplicados o mal formados inician una traza raíz nueva sin hacer fallar la petición. Se lee en todos los endpoints que no son sondas. Consulta [Trazas distribuidas](../operating/tracing.md). |
+| `tracestate` | Estado de traza opcional de proveedor W3C (`<= 512` bytes ASCII imprimibles), conservado y reenviado junto con un `traceparent` válido. |
 
 ## Encabezados de respuesta {#response-headers}
 
@@ -83,6 +85,7 @@ Las respuestas de los chat completions llevan el informe de enrutamiento.
 | `x-synapse-guard` | `masked` cuando una política de guardrails reescribió texto de la petición. Aparece en chat completions (con o sin streaming), embeddings, el passthrough de Gemini, el passthrough de Jev y `POST /a2a/agents/{id}`. En una chat completion sin streaming o en una respuesta unaria de `POST /a2a/agents/{id}`, también `masked` cuando el escaneo de salida reescribió la respuesta, y `blocked` cuando la bloqueó (`POST /a2a/agents/{id}` también fija `blocked` en un bloqueo de entrada `400`). Consulta [Acciones y enmascaramiento](../configuration/guardrails-policy.md#actions-and-masking) y [Escaneo de salida](../configuration/guardrails-policy.md#output-scanning). |
 | `Retry-After` | Segundos (`>= 1`) que debe esperar un cliente limitado antes de reintentar, presente en todas las respuestas `429 Too Many Requests` emitidas por [`quotas.toml`](../configuration/quotas-and-rate-limiting.md#error-responses) o `SynapseQuotaPolicy`. |
 | `x-synapse-quota-policy` | Nombre de la regla de cuota que rechazó la petición en una respuesta `429 Too Many Requests`. |
+| `x-trace-id` | `TraceId` W3C de 32 caracteres hexadecimales en minúsculas de la petición, presente en todas las respuestas HTTP salvo `/health` y `/metrics`. Coincide con `trace_id` en los logs estructurados y en los spans de OpenTelemetry; consulta [Trazas distribuidas](../operating/tracing.md#response-correlation). |
 
 ## Errores {#errors}
 
@@ -374,7 +377,7 @@ stream SSE `text/event-stream` (límite de `4 MiB` por trama, tiempo máximo de 
 
 - Elimina los encabezados entrantes `Authorization`, `DPoP`, `Cookie` y `x-synapse-*` del cliente,
   y sella encabezados verificados `x-request-id`, `x-synapse-tenant`, `x-synapse-workspace`,
-  `x-synapse-user` y `x-synapse-agent-id` en la llamada al agente.
+  `x-synapse-user`, `x-synapse-agent-id` y W3C `traceparent` / `tracestate` en la llamada al agente.
 - Revisa las cargas `TextPart` y `DataPart` estructuradas de entrada y salida bajo la `policy` del
   agente (por defecto `"default"`, `lane="a2a"`), omitiendo los métodos de control de solo lectura
   (`tasks/get`, `tasks/cancel`, `tasks/resubscribe`,

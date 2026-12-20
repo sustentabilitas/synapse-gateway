@@ -8,6 +8,7 @@ pub mod health;
 pub mod http_client;
 pub mod metrics;
 pub mod proxy;
+pub mod tracing_otel;
 pub mod transform;
 
 mod router;

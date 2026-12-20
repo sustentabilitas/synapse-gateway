@@ -5,9 +5,13 @@ description: Qué exporta synapse-proxy en su listener de métricas y las consul
 ---
 
 El proxy registra métricas de OpenTelemetry y las sirve en formato Prometheus en
-`GET /metrics` sobre `metrics_addr` (por defecto `0.0.0.0:9090`). El binario no envía OTLP; una
-aplicación que embebe la biblioteca del proxy puede añadir un exportador OTLP con
-`Metrics::with_otlp`.
+`GET /metrics` sobre `metrics_addr` (por defecto `0.0.0.0:9090`). Cuando se define
+`OTEL_EXPORTER_OTLP_ENDPOINT` (u `otlp_endpoint` en `synapse-proxy.toml`), el proxy también envía
+métricas OTLP/HTTP a `<endpoint>/v1/metrics` y spans de traza distribuida a `<endpoint>/v1/traces`
+(u `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`), etiquetados con `service.name` a partir de
+`OTEL_SERVICE_NAME` (por defecto `synapse-proxy`); consulta
+[Trazas distribuidas](../../operating/tracing.md). Quienes embeben la biblioteca del proxy pueden
+pasar un endpoint OTLP mediante `Metrics::with_otlp` e `install_tracer`.
 
 ## Qué se registra {#what-is-recorded}
 
@@ -63,6 +67,10 @@ sum by (route) (rate(synapse_proxy_request_duration_seconds_sum[5m]))
 
 ## Logs {#logs}
 
-El proxy escribe logs con `tracing` en la salida estándar, filtrados por `RUST_LOG` (por
-defecto `info`). Registra sus direcciones de escucha al arrancar, un aviso por cada envío al
-upstream reintentado y por cada uno fallido, y una línea cuando empieza a drenar.
+El proxy escribe logs con `tracing` en la salida estándar, filtrados por `RUST_LOG` (por defecto
+`info`), en texto plano (`SYNAPSE_PROXY_LOG_FORMAT=text`, por defecto) o en JSON de una línea
+(`SYNAPSE_PROXY_LOG_FORMAT=json`, con `span: { name: "proxy_request", trace_id, span_id }`).
+Registra sus direcciones de escucha al arrancar, un aviso por cada envío al upstream reintentado y
+por cada uno fallido, una línea cuando empieza a drenar y, con `SYNAPSE_PROXY_ACCESS_LOG=true`, un
+evento `INFO` de solo metadatos bajo `synapse_proxy::access` por cada petición reenviada (`method`,
+`path`, `route`, `status`, `duration_ms`, `trace_id`, omitiendo sondas y `/metrics`).

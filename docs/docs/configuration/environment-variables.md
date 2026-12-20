@@ -50,7 +50,7 @@ precedence rules, and manifests.
 | `SYNAPSE_K8S_NAMESPACE` | ServiceAccount namespace or `default` | Single namespace to watch, or `*` for cluster-wide watches across all namespaces. When unset, reads `/var/run/secrets/kubernetes.io/serviceaccount/namespace`, falling back to `default`. |
 | `SYNAPSE_K8S_TOKEN_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | Projected ServiceAccount bearer token file re-read from disk before every Kubernetes API request. |
 | `SYNAPSE_K8S_CA_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` | PEM CA certificate bundle used to verify the Kubernetes API server on `https://` connections. |
-| `SYNAPSE_SHUTDOWN_TIMEOUT_SECS` | `30` | Maximum seconds (`1..=3600`) on `SIGTERM` or `SIGINT` to drain in-flight HTTP/TLS streams, stop background watchers, and flush queued cost-ledger rows (`LedgerHandle::shutdown`). |
+| `SYNAPSE_SHUTDOWN_TIMEOUT_SECS` | `30` | Maximum seconds (`1..=3600`) on `SIGTERM` or `SIGINT` to drain in-flight HTTP/TLS streams, stop background watchers, flush queued cost-ledger rows (`LedgerHandle::shutdown`), and flush buffered OpenTelemetry spans (`TracerHandle::shutdown_async`). |
 
 ## Providers
 
@@ -124,11 +124,20 @@ See [Tenant attribution](../guides/tenant-attribution.md) for the attribution he
 
 ## Telemetry
 
+See [Metrics](../operating/metrics.md), [Logging](../operating/logging.md), and
+[Tracing](../operating/tracing.md).
+
 | Variable | Default | Description |
 |---|---|---|
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | — | Base URL of an OpenTelemetry collector, such as `http://otel-collector:4318`. When set, metrics are also pushed over OTLP/HTTP to `<endpoint>/v1/metrics`. `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is not read. |
-| `OTEL_SERVICE_NAME` | `synapse-gateway` | `service.name` resource attribute on exported metrics. |
-| `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | OTLP push interval in milliseconds, read by the OpenTelemetry SDK. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | — | Base `http://` or `https://` URL of an OpenTelemetry collector, such as `http://otel-collector:4318` (non-empty host; no userinfo, query, or fragment). When set, pushes metrics over OTLP/HTTP to `<endpoint>/v1/metrics` and distributed trace spans over OTLP/HTTP to `<endpoint>/v1/traces` (unless overridden by `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`). `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is not read. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | — | Explicit full OTLP/HTTP traces URL (`http://` or `https://`; no userinfo, query, or fragment). Takes precedence over `<OTEL_EXPORTER_OTLP_ENDPOINT>/v1/traces` for trace export. |
+| `OTEL_SERVICE_NAME` | `synapse-gateway` | `service.name` OpenTelemetry resource attribute on exported metrics and trace spans. |
+| `OTEL_TRACES_SAMPLER` | `always_on` | Trace sampling strategy: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, or `parentbased_traceidratio`. Unknown values stop the gateway at startup. |
+| `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Sampling ratio in `0.0..=1.0` for `traceidratio` and `parentbased_traceidratio`. Non-finite or out-of-range values stop the gateway at startup. |
+| `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | OTLP metric push interval in milliseconds, read by the OpenTelemetry SDK. |
+| `SYNAPSE_LOG_FORMAT` | `text` | Log output format: `text` or single-line structured `json` (with `span: { name: "request", trace_id, span_id, request_id }`). Unknown values stop the gateway at startup. |
+| `SYNAPSE_ACCESS_LOG` | `false` | `true` (or `1`) emits one metadata-only `INFO` HTTP access log line under target `synapse::access` per request (excluding `/health` and `/metrics`). Unknown boolean strings stop the gateway at startup. |
 | `RUST_LOG` | `info` | Log filter, for example `info` or `synapse=debug`. |
 
-Prometheus scraping on `SYNAPSE_METRICS_ADDR` works whether or not OTLP is configured.
+Prometheus scraping on `SYNAPSE_METRICS_ADDR`, W3C `traceparent` / `tracestate` propagation, and
+`x-trace-id` response headers work whether or not OTLP export is configured.

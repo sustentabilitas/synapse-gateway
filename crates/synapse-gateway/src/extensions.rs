@@ -560,12 +560,38 @@ impl ExtensionChain {
             }
 
             let started = Instant::now();
-            let outcome = match ext.mode {
-                ExtensionMode::Webhook => call_webhook(ext, &current_ctx, req).await,
-                ExtensionMode::EnvoyHttp => call_envoy_http(ext, &current_ctx, req).await,
+            let mode_str = ext.mode.as_str();
+            let child = crate::trace_ctx::start_child_span(
+                "synapse.extension",
+                opentelemetry::trace::SpanKind::Client,
+                vec![
+                    opentelemetry::KeyValue::new("synapse.extension.name", ext.name.clone()),
+                    opentelemetry::KeyValue::new("synapse.extension.mode", mode_str),
+                    opentelemetry::KeyValue::new("synapse.surface", surface_str),
+                ],
+            );
+            let (ext_span, outcome) = match child {
+                Some((span, scope)) => {
+                    let out = crate::trace_ctx::with_trace_scope(scope, async {
+                        match ext.mode {
+                            ExtensionMode::Webhook => call_webhook(ext, &current_ctx, req).await,
+                            ExtensionMode::EnvoyHttp => {
+                                call_envoy_http(ext, &current_ctx, req).await
+                            }
+                        }
+                    })
+                    .await;
+                    (Some(span), out)
+                }
+                None => {
+                    let out = match ext.mode {
+                        ExtensionMode::Webhook => call_webhook(ext, &current_ctx, req).await,
+                        ExtensionMode::EnvoyHttp => call_envoy_http(ext, &current_ctx, req).await,
+                    };
+                    (None, out)
+                }
             };
             let elapsed = started.elapsed().as_secs_f64();
-            let mode_str = ext.mode.as_str();
 
             match outcome {
                 StepOutcome::Allow(patch) => {
@@ -574,9 +600,23 @@ impl ExtensionChain {
                             apply_context_patch(&mut current_ctx, patch);
                         }
                     }
+                    if let Some(mut s) = ext_span {
+                        s.set_attribute(opentelemetry::KeyValue::new(
+                            "synapse.extension.outcome",
+                            "allow",
+                        ));
+                        s.finish_ok();
+                    }
                     metrics.extension_call(&ext.name, surface_str, mode_str, "allow", elapsed);
                 }
                 StepOutcome::Deny(reason) => {
+                    if let Some(mut s) = ext_span {
+                        s.set_attribute(opentelemetry::KeyValue::new(
+                            "synapse.extension.outcome",
+                            "deny",
+                        ));
+                        s.finish_err(reason.clone());
+                    }
                     metrics.extension_call(&ext.name, surface_str, mode_str, "deny", elapsed);
                     return ExtensionVerdict::Deny {
                         extension: ext.name.clone(),
@@ -585,6 +625,13 @@ impl ExtensionChain {
                 }
                 StepOutcome::CalloutError(err_summary) => match ext.on_error {
                     ExtensionOnError::Deny => {
+                        if let Some(mut s) = ext_span {
+                            s.set_attribute(opentelemetry::KeyValue::new(
+                                "synapse.extension.outcome",
+                                "error_deny",
+                            ));
+                            s.finish_err(err_summary.clone());
+                        }
                         tracing::warn!(
                             target: "synapse::extensions",
                             extension = %ext.name,
@@ -606,6 +653,13 @@ impl ExtensionChain {
                         };
                     }
                     ExtensionOnError::Allow => {
+                        if let Some(mut s) = ext_span {
+                            s.set_attribute(opentelemetry::KeyValue::new(
+                                "synapse.extension.outcome",
+                                "error_allow",
+                            ));
+                            s.finish_err(err_summary.clone());
+                        }
                         tracing::warn!(
                             target: "synapse::extensions",
                             extension = %ext.name,
@@ -686,12 +740,20 @@ async fn call_webhook(
         headers: &forwarded_headers,
     };
 
-    let mut builder = ext.client.post(&ext.url);
+    let mut outbound_headers = HeaderMap::new();
     for (name, val) in &ext.headers {
-        builder = builder.header(name, val);
+        outbound_headers.insert(name.clone(), val.clone());
     }
+    crate::trace_ctx::inject_current_trace_headers(&mut outbound_headers);
 
-    let resp = match builder.json(&payload).send().await {
+    let resp = match ext
+        .client
+        .post(&ext.url)
+        .headers(outbound_headers)
+        .json(&payload)
+        .send()
+        .await
+    {
         Ok(r) => r,
         Err(err) => return StepOutcome::CalloutError(describe_reqwest_error(&err)),
     };
@@ -763,9 +825,12 @@ async fn call_envoy_http(
         "x-synapse-target-server",
         "x-synapse-target-tool",
         "x-synapse-target-agent",
+        crate::trace_ctx::TRACEPARENT_HEADER,
+        crate::trace_ctx::TRACESTATE_HEADER,
     ] {
         outbound.remove(reserved);
     }
+    crate::trace_ctx::inject_current_trace_headers(&mut outbound);
 
     insert_header_if_valid(
         &mut outbound,
@@ -2568,5 +2633,145 @@ mod tests {
                 "missing `{expected}` in:\n{text}"
             );
         }
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn extension_chain_emits_client_spans_and_propagates_w3c_headers() {
+        use opentelemetry::trace::{SpanKind, Status};
+        use opentelemetry::{KeyValue, Value};
+
+        use crate::telemetry::test_tracer;
+        use crate::trace_ctx::{
+            start_server_span, with_trace_scope, TRACEPARENT_HEADER, TRACESTATE_HEADER,
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/webhook"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "allow": true })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/envoy"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("blocked by envoy"))
+            .mount(&server)
+            .await;
+
+        let chain = ExtensionChain::from_toml_str_with_env(
+            &format!(
+                r#"
+                [[extensions]]
+                name = "opa-webhook"
+                mode = "webhook"
+                url = "{0}/webhook"
+                surfaces = ["model"]
+
+                [[extensions]]
+                name = "envoy-authz"
+                mode = "envoy_http"
+                url = "{0}/envoy"
+                surfaces = ["model"]
+                forward_headers = ["x-client-meta"]
+                "#,
+                server.uri()
+            ),
+            &HashMap::new(),
+        )
+        .unwrap();
+
+        let (tracer, collector) = test_tracer();
+        let mut inbound = HeaderMap::new();
+        inbound.insert(
+            TRACEPARENT_HEADER,
+            HeaderValue::from_static("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+        );
+        inbound.insert(TRACESTATE_HEADER, HeaderValue::from_static("vendor=acme"));
+        inbound.insert("x-client-meta", HeaderValue::from_static("meta-1"));
+
+        let (mut srv_span, srv_scope) =
+            start_server_span(&tracer, "HTTP POST /v1/chat/completions", &inbound, vec![]);
+        let srv_sid = srv_span.trace_context().span_id;
+
+        let req = ExtensionRequest {
+            request_id: "req-ext-1",
+            surface: ExtensionSurface::Model,
+            operation: "chat_completions",
+            method: "POST",
+            path: "/v1/chat/completions",
+            default_tenant: "acme",
+            target: ExtensionTarget {
+                route: Some("fast".into()),
+                ..Default::default()
+            },
+            inbound_headers: &inbound,
+        };
+
+        let verdict = with_trace_scope(
+            srv_scope,
+            chain.evaluate(sample_ctx(), &req, &GatewayMetrics::noop()),
+        )
+        .await;
+        assert!(matches!(verdict, ExtensionVerdict::Deny { .. }));
+        srv_span.finish_ok();
+
+        let spans = collector.exported_spans();
+        let ext_spans: Vec<_> = spans
+            .iter()
+            .filter(|s| s.name == "synapse.extension")
+            .collect();
+        assert_eq!(ext_spans.len(), 2, "expected 2 extension spans: {spans:?}");
+
+        let wh_span = ext_spans[0];
+        let env_span = ext_spans[1];
+        for s in [wh_span, env_span] {
+            assert_eq!(
+                format!("{:032x}", s.span_context.trace_id()),
+                "4bf92f3577b34da6a3ce929d0e0e4736"
+            );
+            assert_eq!(s.parent_span_id, srv_sid);
+            assert_eq!(s.span_kind, SpanKind::Client);
+        }
+        assert_eq!(wh_span.status, Status::Ok);
+        assert!(wh_span.attributes.contains(&KeyValue::new(
+            "synapse.extension.name",
+            Value::from("opa-webhook")
+        )));
+        assert!(wh_span.attributes.contains(&KeyValue::new(
+            "synapse.extension.mode",
+            Value::from("webhook")
+        )));
+        assert!(wh_span
+            .attributes
+            .contains(&KeyValue::new("synapse.surface", Value::from("model"))));
+        assert!(wh_span.attributes.contains(&KeyValue::new(
+            "synapse.extension.outcome",
+            Value::from("allow")
+        )));
+
+        assert!(matches!(env_span.status, Status::Error { .. }));
+        assert!(env_span.attributes.contains(&KeyValue::new(
+            "synapse.extension.outcome",
+            Value::from("deny")
+        )));
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        assert_eq!(
+            received[0].headers[TRACEPARENT_HEADER],
+            format!(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-{:016x}-01",
+                wh_span.span_context.span_id()
+            )
+        );
+        assert_eq!(received[0].headers[TRACESTATE_HEADER], "vendor=acme");
+        assert_eq!(
+            received[1].headers[TRACEPARENT_HEADER],
+            format!(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-{:016x}-01",
+                env_span.span_context.span_id()
+            )
+        );
+        assert_eq!(received[1].headers[TRACESTATE_HEADER], "vendor=acme");
     }
 }
