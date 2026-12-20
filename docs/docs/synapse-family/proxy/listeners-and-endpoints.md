@@ -21,10 +21,11 @@ port `8788` from Docker doesn't reach it. The Docker image declares only port `8
 
 ### Health probes
 
-- `GET /healthz/liveness` always returns `200`.
-- `GET /healthz/readiness` returns `200`, or `503` once the proxy is shutting down.
+- `GET /healthz` and `GET /healthz/liveness` always return `200`.
+- `GET /readyz` and `GET /healthz/readiness` return `200`, or `503` once the proxy is shutting down.
 
-These two paths are answered by the proxy itself, never forwarded.
+These probe paths are answered by the proxy itself, never forwarded, and skipped by tracing and
+HTTP access logs.
 
 ### Forwarding
 
@@ -42,10 +43,14 @@ Every other request is forwarded:
    `path_prefix` when `strip_prefix` is set, and the original query string. The caller's
    headers are forwarded, except hop-by-hop headers (`Connection`, `Keep-Alive`,
    `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`, `TE`, `Trailer`) and `Host`, which
-   is set for the upstream.
-6. **Respond.** `response_steps` run on the upstream's status and headers. Unless a step
-   replaced the body, the upstream body is streamed back as it arrives, with the upstream's
-   status and headers minus the hop-by-hop ones.
+   is set for the upstream. Inbound W3C `traceparent` and `tracestate` headers are extracted
+   at request entry and replaced on each outbound attempt (including `POST /oauth/token` DPoP
+   token exchanges) with a fresh child `Client` span's `traceparent` and sanitized `tracestate`;
+   when no valid `traceparent` was sent, the proxy mints a new root trace.
+6. **Respond.** `response_steps` run on the upstream's status and headers, and `x-trace-id` is
+   stamped with the 32-hex W3C `TraceId`. Unless a step replaced the body, the upstream body is
+   streamed back as it arrives (`TracedProxyBody` keeps both `Client` and `Server` spans open
+   until EOF or disconnect), with the upstream's status and headers minus the hop-by-hop ones.
 
 See [Configuration](./configuration.md#timeouts-and-retries) for timeouts and retries.
 
@@ -91,6 +96,7 @@ Removes the overlay, so the context reverts to the values built at startup. Retu
 
 ## Shutdown
 
-On `SIGTERM` or `Ctrl-C`, the proxy starts answering `/healthz/readiness` with `503` so load
-balancers stop sending it traffic. About a second later all three listeners stop accepting
-connections, and the proxy exits once in-flight requests have finished.
+On `SIGTERM` or `Ctrl-C`, the proxy starts answering `/readyz` and `/healthz/readiness` with `503`
+so load balancers stop sending it traffic. About a second later all three listeners stop accepting
+connections, in-flight requests finish, and `tracer_handle.shutdown_async()` flushes any buffered
+OpenTelemetry trace spans before exit.

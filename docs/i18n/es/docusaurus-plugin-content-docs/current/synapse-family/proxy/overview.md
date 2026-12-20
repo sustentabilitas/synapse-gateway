@@ -7,9 +7,10 @@ description: synapse-proxy es un sidecar de proxy inverso guiado por configuraci
 `synapse-proxy` es un sidecar de proxy inverso guiado por configuración. Reenvía cada petición
 al upstream elegido por el prefijo de path coincidente más largo, puede eliminar ese prefijo,
 inyecta encabezados y campos del cuerpo JSON a partir de un **contexto** por proceso (como el
-tenant para el que se ejecuta un sandbox), aplica transformaciones a la petición y a la
-respuesta, y devuelve la respuesta del upstream en streaming. Es un binario y una imagen de
-Docker distintos del gateway, y ninguno de los dos depende del otro.
+tenant para el que se ejecuta un sandbox), propaga de extremo a extremo los encabezados de traza
+W3C `traceparent` / `tracestate`, aplica transformaciones a la petición y a la respuesta, y
+devuelve la respuesta del upstream en streaming. Es un binario y una imagen de Docker distintos del
+gateway, y ninguno de los dos depende del otro.
 
 ## Cuándo usarlo {#when-to-use-it}
 
@@ -99,3 +100,5 @@ Para ejecutar la imagen de Docker, consulta
 - [Listeners y endpoints](./listeners-and-endpoints.md): qué sirve cada listener y todos los
   errores que devuelve el proxy.
 - [Métricas](./metrics.md): qué recoger y sobre qué alertar.
+- [Trazas distribuidas](../../operating/tracing.md): propagación W3C `traceparent`, correlación con
+  `x-trace-id` y exportación de spans por OTLP/HTTP.

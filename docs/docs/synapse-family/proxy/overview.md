@@ -7,8 +7,9 @@ description: synapse-proxy is a config-driven reverse-proxy sidecar that routes 
 `synapse-proxy` is a config-driven reverse-proxy sidecar. It forwards each request to an
 upstream chosen by the longest matching path prefix, can strip that prefix, injects headers
 and JSON body fields from a per-process **context** (such as the tenant a sandbox runs for),
-runs request and response transforms, and streams the upstream response back. It is a
-separate binary and Docker image from the gateway, and the two don't depend on each other.
+propagates W3C `traceparent` / `tracestate` trace headers end-to-end, runs request and response
+transforms, and streams the upstream response back. It is a separate binary and Docker image from
+the gateway, and the two don't depend on each other.
 
 ## When to use it
 
@@ -92,3 +93,5 @@ To run the Docker image instead, see [Run the proxy](../../deployment/docker.md#
 - [Listeners and endpoints](./listeners-and-endpoints.md): what each listener serves, and
   every error the proxy returns.
 - [Metrics](./metrics.md): what to scrape and alert on.
+- [Tracing](../../operating/tracing.md): W3C `traceparent` propagation, `x-trace-id` correlation,
+  and OTLP/HTTP span export.

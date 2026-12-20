@@ -5,9 +5,12 @@ description: What synapse-proxy exports on its metrics listener, and the queries
 ---
 
 The proxy records OpenTelemetry metrics and serves them in Prometheus format at
-`GET /metrics` on `metrics_addr` (default `0.0.0.0:9090`). The binary doesn't push OTLP; an
-application that embeds the proxy library can add an OTLP exporter with
-`Metrics::with_otlp`.
+`GET /metrics` on `metrics_addr` (default `0.0.0.0:9090`). When `OTEL_EXPORTER_OTLP_ENDPOINT` (or
+`otlp_endpoint` in `synapse-proxy.toml`) is set, the proxy also pushes OTLP/HTTP metrics to
+`<endpoint>/v1/metrics` and distributed trace spans to `<endpoint>/v1/traces` (or
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`), tagged with `service.name` from `OTEL_SERVICE_NAME`
+(default `synapse-proxy`); see [Tracing](../../operating/tracing.md). Library embedders can pass an
+OTLP endpoint via `Metrics::with_otlp` and `install_tracer`.
 
 ## What is recorded
 
@@ -62,6 +65,10 @@ sum by (route) (rate(synapse_proxy_request_duration_seconds_sum[5m]))
 
 ## Logs
 
-The proxy logs with `tracing` to standard output, filtered by `RUST_LOG` (default `info`). It
-logs its listen addresses at startup, a warning for each retried and each failed upstream
-send, and a line when it starts draining.
+The proxy logs with `tracing` to standard output, filtered by `RUST_LOG` (default `info`), in
+plain-text (`SYNAPSE_PROXY_LOG_FORMAT=text`, default) or single-line JSON
+(`SYNAPSE_PROXY_LOG_FORMAT=json`, carrying `span: { name: "proxy_request", trace_id, span_id }`). It
+logs its listen addresses at startup, a warning for each retried and each failed upstream send, a
+line when it starts draining, and—when `SYNAPSE_PROXY_ACCESS_LOG=true`—one metadata-only `INFO`
+event under `synapse_proxy::access` per forwarded request (`method`, `path`, `route`, `status`,
+`duration_ms`, `trace_id`, skipping probe and `/metrics` paths).

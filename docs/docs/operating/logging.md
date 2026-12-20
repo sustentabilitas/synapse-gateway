@@ -1,29 +1,74 @@
 ---
 sidebar_position: 2
 title: Logging
-description: What the Synapse gateway logs, in what format, and how to filter it with RUST_LOG.
+description: What the Synapse gateway logs, plain-text and structured JSON formats, opt-in HTTP access logs, and how to filter with RUST_LOG.
 ---
 
 Read the gateway's logs to confirm what it loaded at startup, to see why a ledger sink or
-Jev routing decision failed, and to spot configuration problems. The logs are for operators:
-they record the gateway's own events, not a line per request, and never prompts or model
-output.
+Jev routing decision failed, to inspect metadata-only HTTP access logs when opted in, and to spot
+configuration problems. Prompts, completions, request/response bodies, query strings, and
+credentials are never logged.
 
 ## Format
 
-The gateway writes one line per event to standard output, using the
+`SYNAPSE_LOG_FORMAT` controls how the gateway formats events written to standard output (`text` by
+default, or `json`; unknown values stop startup).
+
+### Plain-text format (`SYNAPSE_LOG_FORMAT=text`) {#plain-text-format}
+
+By default, the gateway writes one line per event using the
 [`tracing`](https://docs.rs/tracing) crate's plain-text format: a UTC timestamp, the level,
-the target (the Rust module that logged it), the message and any fields.
+the target (the Rust module that logged it), any active request span context, the message and any
+fields.
 
 ```text
 2026-09-28T20:12:50.594884Z  INFO synapse_gateway: synapse-gateway metrics listening addr=0.0.0.0:9090 otlp=false
 2026-09-28T20:12:50.771039Z  INFO synapse::ledger::connect: ledger sink connected backend="postgres"
-2026-09-28T20:12:50.779484Z  INFO synapse_gateway: synapse-gateway listening addr=0.0.0.0:8080
+2026-09-28T20:12:50.779484Z  INFO synapse_gateway: synapse-gateway listening addr=0.0.0.0:8080 auth_mode="disabled" tls=false
 ```
 
-Lines include ANSI colour codes unless the `NO_COLOR` environment variable is set to a
-non-empty value. Set `NO_COLOR=1` in containers so your log collector receives plain text.
-There is no JSON output format.
+Plain-text lines include ANSI colour codes unless the `NO_COLOR` environment variable is set to a
+non-empty value. Set `NO_COLOR=1` in containers when using `SYNAPSE_LOG_FORMAT=text`.
+
+### JSON format (`SYNAPSE_LOG_FORMAT=json`) {#json-format}
+
+Set `SYNAPSE_LOG_FORMAT=json` to emit one single-line structured JSON object per event (`flatten_event`
+enabled, with the active `request` span attached under `"span"`):
+
+```json
+{"timestamp":"2026-12-20T09:15:02.418201Z","level":"INFO","message":"route planned","mode":"jev","route":"auto","tier":"fast","outcome":"decided","span":{"name":"request","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","request_id":"msg-corr-42"},"target":"synapse::routing"}
+```
+
+Every event logged inside an HTTP request carries `span.trace_id`, `span.span_id`, and
+`span.request_id`, matching the `x-trace-id` response header, OpenTelemetry spans, and the cost
+ledger's `request_id`.
+
+## HTTP access logs {#http-access-logs}
+
+HTTP access logging is off by default (`SYNAPSE_ACCESS_LOG=false`) so existing deployments see no
+per-request log volume unless opted in. Set `SYNAPSE_ACCESS_LOG=true` (or `1`; unknown boolean
+strings stop startup) to emit one metadata-only `INFO` event under target `synapse::access` when
+each HTTP response finishes (for SSE and streaming responses, when the stream completes or the
+client disconnects):
+
+```json
+{"timestamp":"2026-12-20T09:15:02.812904Z","level":"INFO","message":"http access","method":"POST","path":"/v1/chat/completions","status":200,"duration_ms":394,"request_id":"msg-corr-42","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","tenant":"acme","agent_id":"spiffe://prod.acme.internal/ns/ai/sa/researcher","span":{"name":"request","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","request_id":"msg-corr-42"},"target":"synapse::access"}
+```
+
+| Field | Description |
+|---|---|
+| `method` | HTTP request method (for example `POST`). |
+| `path` | Request URL path without any `?query` string. |
+| `status` | HTTP response status code. |
+| `duration_ms` | End-to-end request or stream duration in milliseconds. |
+| `request_id` | Request correlation ID (`x-synapse-message` when valid, else generated UUID). |
+| `trace_id` | 32-character lowercase hex W3C `TraceId` (also returned in `x-trace-id`). |
+| `tenant` | Resolved tenant (after token verification / Service Extension override, or `SYNAPSE_DEFAULT_TENANT`). |
+| `agent_id` | Verified workload SPIFFE ID / `act.sub` when authenticated, else `""`. |
+
+`GET /health` and `GET /metrics` are skipped so liveness probes and Prometheus scrapes never flood
+the access log. Request/response bodies, prompts, completions, query strings, and headers are never
+logged.
 
 ## Filter with `RUST_LOG`
 
@@ -35,6 +80,7 @@ The default is `info`. An invalid value also means `info`.
 |---|---|
 | `synapse_gateway` | The binary: startup and listener messages. |
 | `synapse` | The gateway library, such as `synapse::ledger::connect`, `synapse::resilience` and `synapse::routing::table`. |
+| `synapse::access` | Opt-in metadata-only HTTP access logs when `SYNAPSE_ACCESS_LOG=true`. |
 | `synapse::guard` | Guardrail non-pass outcomes (`block`, `observe`, `masked`, `flag`) and Jev classifier failures. |
 | `synapse::routing` | Jev router decisions and route leg fallbacks. |
 | `synapse_a2a` | The A2A registry seed. |
@@ -101,16 +147,17 @@ Ledger failure lines carry the row's `tenant`, and `ledger write failed` also it
 
 ### Not logged
 
-- **Requests.** There is no access log. Use the access logs of the proxy or load balancer in
-  front of the gateway.
-- **Content.** Prompts, messages, upstream error bodies and model output are never logged.
+- **Per-request access lines by default.** `SYNAPSE_ACCESS_LOG` defaults to `false`, and `/health`
+  and `/metrics` are never logged even when `SYNAPSE_ACCESS_LOG=true`.
+- **Content and credentials.** Prompts, messages, completions, request/response bodies, query
+  strings, headers (`Authorization`, `DPoP`, `Cookie`), and upstream error bodies are never logged.
 
-## Tracing
+## Tracing {#tracing}
 
-The gateway emits logs only. It does not create OpenTelemetry trace spans or export traces,
-so a request through Synapse does not appear in a distributed trace, and `RUST_LOG` only
-controls logs. For request-level telemetry, use the [metrics](metrics.md) and the
-[cost ledger](../guides/cost-ledger.md), whose `request_id` you can set per request with the
-`x-synapse-message` header; see
-[Correlate requests](../guides/tenant-attribution.md#correlate-requests). Tracing is listed
-under [Limitations and roadmap](../reference/limitations-roadmap.md#observability).
+The gateway emits OpenTelemetry distributed trace spans over OTLP/HTTP
+(`OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`), propagates W3C `traceparent`
+and `tracestate` headers end-to-end across `synapse-proxy`, Service Extensions, Model Armor, model
+providers, MCP, and A2A, stamps `x-trace-id` on HTTP responses, and attaches `trace_id`, `span_id`,
+and `request_id` to every request-scoped log event. See [Tracing](./tracing.md) for OTLP
+configuration, sampling, the OpenLLMetry `gen_ai.*` span hierarchy, and streaming SSE span
+behavior.

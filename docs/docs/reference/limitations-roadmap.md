@@ -46,14 +46,14 @@ without an error:
 
 ## Observability {#observability}
 
-- **No tracing.** The gateway records OpenTelemetry metrics only; it emits no OpenTelemetry
-  spans and doesn't propagate trace context to providers. See
-  [Logging](../operating/logging.md#tracing).
 - **No metric for failed chat completions.** The chat request metrics count only requests that
   produced a response. Measure chat error rates in front of the gateway; see
   [What the request metrics count](../operating/metrics.md#what-the-request-metrics-count).
-- **Plain-text logs only.** There is no JSON log format and no access log. See
-  [Logging](../operating/logging.md).
+- **Prompts and bodies are never logged or recorded in spans.** Structured logs, opt-in HTTP access
+  logs (`SYNAPSE_ACCESS_LOG=true`), and OpenTelemetry trace spans intentionally capture metadata,
+  identifiers, routing decisions, and token counts only—never prompts, completions, request/response
+  bodies, query strings, or credentials. See [Logging](../operating/logging.md) and
+  [Tracing](../operating/tracing.md).
 - **`synapse-proxy` exposition quirks.** The proxy's counters have a doubled `_total` suffix
   and its duration histogram has millisecond-sized buckets. See
   [synapse-proxy metrics](./metrics-catalogue.md#synapse-proxy).

@@ -19,7 +19,13 @@ or unreadable file stops the proxy at startup.
 | `addr` | string | `0.0.0.0:8787` | Data-plane listen address. `SYNAPSE_PROXY_ADDR` overrides it. |
 | `admin_addr` | string | `127.0.0.1:8788` | Admin listen address, for `/internal/bind`. |
 | `metrics_addr` | string | `0.0.0.0:9090` | Metrics listen address, for `/metrics`. |
+| `log_format` | string | `"text"` | Log output format: `"text"` or `"json"` (`SYNAPSE_PROXY_LOG_FORMAT` / `SYNAPSE_LOG_FORMAT` overrides it). |
+| `access_log` | bool | `false` | Emit one metadata-only `synapse_proxy::access` log line per forwarded request (`SYNAPSE_PROXY_ACCESS_LOG` / `SYNAPSE_ACCESS_LOG` overrides it). |
+| `otlp_endpoint` | string | none | Base `http://` or `https://` OTLP collector URL; pushes metrics to `<endpoint>/v1/metrics` and traces to `<endpoint>/v1/traces` (`OTEL_EXPORTER_OTLP_ENDPOINT` overrides it). |
+| `otlp_traces_endpoint` | string | `<otlp_endpoint>/v1/traces` | Explicit full OTLP/HTTP traces URL (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` overrides it). |
+| `otel_service_name` | string | `"synapse-proxy"` | `service.name` OpenTelemetry resource attribute (`OTEL_SERVICE_NAME` overrides it). |
 | `[context]` | table | empty | Where the context comes from; see [Context sources](./context-and-transforms.md#context-sources). |
+| `[identity]` | table | empty | Outbound SPIFFE X.509-SVID mTLS (`[identity.spiffe]`) and RFC 8693 / RFC 9449 DPoP signing (`[identity.dpop]`); see [SPIFFE mTLS and DPoP identity](../../guides/spiffe-dpop-identity.md). |
 | `[[routes]]` | array of tables | none | The routes, described below. With no routes, every request gets `404`. |
 
 Unknown keys are ignored, so a misspelt key silently has no effect. Check a new file against
@@ -103,6 +109,13 @@ JSON body wrapped as `{"request": <original body>, "org": "...", "workspace": ".
 | `SYNAPSE_PROXY_UPSTREAM_TIMEOUT_SECS` | `120` | Time allowed for a whole upstream request, including reading a streamed response body. |
 | `SYNAPSE_PROXY_UPSTREAM_SEND_RETRIES` | `2` | Retries after a failed send; `0` disables retries. |
 | `SYNAPSE_PROXY_UPSTREAM_RETRY_BACKOFF_MS` | `200` | Delay before the first retry; it doubles for each further retry. |
+| `SYNAPSE_PROXY_LOG_FORMAT` | `log_format` from the file (else `SYNAPSE_LOG_FORMAT`, else `text`) | `text` or single-line structured `json` (carrying `span: { name: "proxy_request", trace_id, span_id }`). Unknown values fail startup. |
+| `SYNAPSE_PROXY_ACCESS_LOG` | `access_log` from the file (else `SYNAPSE_ACCESS_LOG`, else `false`) | `true` (`1`) or `false` (`0`). Emits one metadata-only `INFO` line under `synapse_proxy::access` with `method`, `path`, `route`, `status`, `duration_ms`, and `trace_id` (skipping `/healthz`, `/healthz/{liveness,readiness}`, `/readyz`, and `/metrics`; never logging bodies, query strings, or headers). Unknown values fail startup. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `otlp_endpoint` from the file | Base `http://` or `https://` OTLP collector URL (pushes metrics to `<endpoint>/v1/metrics` and traces to `<endpoint>/v1/traces`). Invalid URLs fail startup. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | `otlp_traces_endpoint` from the file | Explicit full OTLP/HTTP traces URL, overriding `<OTEL_EXPORTER_OTLP_ENDPOINT>/v1/traces` for trace export. See [Tracing](../../operating/tracing.md). |
+| `OTEL_SERVICE_NAME` | `otel_service_name` (`synapse-proxy`) | `service.name` OpenTelemetry resource attribute on exported metrics and spans. |
+| `OTEL_TRACES_SAMPLER` | `always_on` | Trace sampling strategy: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, or `parentbased_traceidratio`. Unknown values fail startup. |
+| `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Sampling ratio in `0.0..=1.0` for `traceidratio` and `parentbased_traceidratio`. Out-of-range values fail startup. |
 | `RUST_LOG` | `info` | Log filter, in `tracing` `EnvFilter` syntax. |
 
 The environment variables that the `[context]` table names are read at startup too; see

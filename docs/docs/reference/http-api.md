@@ -65,6 +65,8 @@ and records them on the request's [cost ledger](../guides/cost-ledger.md) rows.
 | `x-synapse-message` | Message id. On chat completions and the passthroughs it also becomes the request id. |
 | `x-synapse-user-task-type` | Your own label for the work, recorded as sent. |
 | `x-synapse-ai-task-type` | Overrides the [AI task type](../guides/tenant-attribution.md#ai-task-types). |
+| `traceparent` | Inbound [W3C Trace Context](https://www.w3.org/TR/trace-context/) parent header (`00-<32-hex-trace-id>-<16-hex-parent-id>-<2-hex-flags>`). Valid values link the gateway's `Server` and outbound `Client` spans to the caller's trace; missing, duplicate, or malformed values start a fresh root trace without failing the request. Read on every non-probe endpoint. See [Tracing](../operating/tracing.md). |
+| `tracestate` | Optional W3C vendor trace state (`<= 512` printable ASCII bytes), preserved and forwarded alongside a valid `traceparent`. |
 
 ## Response headers
 
@@ -81,6 +83,7 @@ Chat completion responses carry the routing report.
 | `x-synapse-guard` | `masked` when a guardrail policy rewrote text in the request. Present on chat completions (streaming or not), embeddings, the Gemini passthrough, the Jev passthrough, and `POST /a2a/agents/{id}`. On a non-streaming chat completion or unary `POST /a2a/agents/{id}` response, also `masked` when output scanning rewrote the reply, and `blocked` when it blocked the reply (`POST /a2a/agents/{id}` also sets `blocked` on a `400` input block). See [Actions and masking](../configuration/guardrails-policy.md#actions-and-masking) and [Output scanning](../configuration/guardrails-policy.md#output-scanning). |
 | `Retry-After` | Seconds (`>= 1`) until a throttled caller can retry, stamped on every `429 Too Many Requests` response produced by [`quotas.toml`](../configuration/quotas-and-rate-limiting.md#error-responses) or `SynapseQuotaPolicy`. |
 | `x-synapse-quota-policy` | Name of the quota rule that rejected the request on a `429 Too Many Requests` response. |
+| `x-trace-id` | 32-character lowercase hex W3C `TraceId` of the request, stamped on every HTTP response except `/health` and `/metrics`. Matches `trace_id` in structured logs and OpenTelemetry spans; see [Tracing](../operating/tracing.md#response-correlation). |
 
 ## Errors
 
@@ -363,8 +366,8 @@ body limit, HTTP redirects disabled) and returns either a unary JSON response or
 `text/event-stream` SSE stream (`4 MiB` per-frame cap, `3600s` stream timeout).
 
 - Strips inbound `Authorization`, `DPoP`, `Cookie`, and caller `x-synapse-*` headers, and stamps
-  verified `x-request-id`, `x-synapse-tenant`, `x-synapse-workspace`, `x-synapse-user`, and
-  `x-synapse-agent-id` headers on the upstream call.
+  verified `x-request-id`, `x-synapse-tenant`, `x-synapse-workspace`, `x-synapse-user`,
+  `x-synapse-agent-id`, and W3C `traceparent` / `tracestate` headers on the upstream call.
 - Screens inbound and outbound `TextPart` and structured `DataPart` payloads under the agent's
   `policy` (default `"default"`, `lane="a2a"`), skipping read-only control methods (`tasks/get`,
   `tasks/cancel`, `tasks/resubscribe`, `tasks/pushNotificationConfig/{get,list,delete}`,

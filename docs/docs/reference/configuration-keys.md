@@ -36,8 +36,12 @@ ignored without an error, so a misspelled optional key silently has no effect.
 
 A file that exists but doesn't parse, or fails validation, stops the gateway at startup (or rejects
 a candidate hot-reload with `422 Unprocessable Entity` while keeping the active snapshot serving)
-with a message naming the problem. Environment variables are listed in
-[Environment variables](../configuration/environment-variables.md).
+with a message naming the problem. Process-level logging and OpenTelemetry trace/metric export are
+configured via environment variables (`SYNAPSE_LOG_FORMAT`, `SYNAPSE_ACCESS_LOG`,
+`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_SERVICE_NAME`,
+`OTEL_TRACES_SAMPLER`, and `OTEL_TRACES_SAMPLER_ARG`); see
+[Environment variables](../configuration/environment-variables.md#telemetry) and
+[Tracing](../operating/tracing.md).
 
 ## `routes.toml`
 
