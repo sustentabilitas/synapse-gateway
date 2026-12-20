@@ -50,4 +50,5 @@ tower = { workspace = true, features = ["util"] }
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"
 synapse = { path = "../synapse-gateway", package = "synapse-gateway" }
+synapse-a2a = { workspace = true }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
