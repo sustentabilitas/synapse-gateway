@@ -210,38 +210,49 @@ impl TaskStore for SqliteTaskStore {
 
         let mut tx = self.pool.begin().await.map_err(db_err)?;
 
-        let row = sqlx::query(
+        // Allocate the seq from `a2a_tasks.last_seq`, not from `MAX(seq)` over the
+        // events table: `UPDATE ... RETURNING` takes a row-level write lock on the
+        // task row, so a competing allocator for the same task blocks until this
+        // transaction commits and then reads the updated value — strictly
+        // increasing, gapless, no reuse, across connections. An `INSERT ... SELECT
+        // MAX(seq)` does not have this property: two concurrent transactions can
+        // both read the same `MAX(seq)` before either commits, and only the
+        // PRIMARY KEY (task_id, seq) constraint saves the second one from
+        // duplicating a seq — by failing it outright, which is worse than
+        // allocating correctly in the first place.
+        let allocated = sqlx::query(
+            "UPDATE a2a_tasks SET last_seq = last_seq + 1, updated_at = ? WHERE task_id = ? \
+             RETURNING last_seq",
+        )
+        .bind(to_text(Utc::now()))
+        .bind(task_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let seq: i64 = match allocated {
+            None => {
+                tx.rollback().await.map_err(db_err)?;
+                return Err(TaskStoreError::NotFound);
+            }
+            Some(row) => row.try_get("last_seq").map_err(db_err)?,
+        };
+
+        sqlx::query(
             "INSERT INTO a2a_task_events (task_id, seq, timestamp, event_type, details) \
-             SELECT ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ? FROM a2a_task_events WHERE task_id = ? \
-             RETURNING seq",
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(task_id)
+        .bind(seq)
         .bind(to_text(event.timestamp))
         .bind(&event.event_type)
         .bind(&details)
-        .bind(task_id)
-        .fetch_one(&mut *tx)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        let seq: i64 = row.try_get("seq").map_err(db_err)?;
 
-        let updated = sqlx::query("UPDATE a2a_tasks SET last_seq = ? WHERE task_id = ?")
-            .bind(seq)
-            .bind(task_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-
-        match updated.rows_affected() {
-            0 => {
-                tx.rollback().await.map_err(db_err)?;
-                Err(TaskStoreError::NotFound)
-            }
-            _ => {
-                tx.commit().await.map_err(db_err)?;
-                Ok(seq as u64)
-            }
-        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(seq as u64)
     }
 
     async fn read_events(
