@@ -235,6 +235,25 @@ impl TaskStore for PostgresTaskStore {
         }
     }
 
+    async fn mark_degraded(&self, task_id: &str) -> Result<TaskRecord, TaskStoreError> {
+        // No `WHERE state NOT IN (...)` gate here, unlike `transition`: marking
+        // degraded is diagnostic metadata about frame handling, not a lifecycle
+        // move, so it must succeed even once the task is terminal.
+        let updated = sqlx::query(
+            "UPDATE a2a_tasks SET degraded = TRUE, updated_at = $1 WHERE task_id = $2 RETURNING *",
+        )
+        .bind(Utc::now())
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        match updated {
+            Some(row) => row_to_record(&row),
+            None => Err(TaskStoreError::NotFound),
+        }
+    }
+
     async fn append_event(
         &self,
         task_id: &str,

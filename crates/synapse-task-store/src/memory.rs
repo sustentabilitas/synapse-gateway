@@ -108,6 +108,14 @@ impl TaskStore for MemoryTaskStore {
         }
     }
 
+    async fn mark_degraded(&self, task_id: &str) -> Result<TaskRecord, TaskStoreError> {
+        let mut tasks = self.tasks.write();
+        let entry = tasks.get_mut(task_id).ok_or(TaskStoreError::NotFound)?;
+        entry.record.degraded = true;
+        entry.record.updated_at = Utc::now();
+        Ok(entry.record.clone())
+    }
+
     async fn append_event(
         &self,
         task_id: &str,

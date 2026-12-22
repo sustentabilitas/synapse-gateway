@@ -54,6 +54,16 @@ pub trait TaskStore: Send + Sync {
         reason: Option<&str>,
     ) -> Result<TaskRecord, TaskStoreError>;
 
+    /// Mark a task `degraded` without changing its `state`.
+    ///
+    /// Unlike [`TaskStore::transition`], this is not a lifecycle move and is
+    /// **not refused on a terminal task**: `degraded` is diagnostic metadata
+    /// about frame handling (spec §5.13 — an upstream frame whose state could
+    /// not be derived), not part of the state DAG, so a late uninterpretable
+    /// frame on an already-terminal task must still be able to record that it
+    /// happened. Returns the updated record, same contract as `transition`.
+    async fn mark_degraded(&self, task_id: &str) -> Result<TaskRecord, TaskStoreError>;
+
     /// Append an event to a task's audit log.
     ///
     /// The store allocates the sequence number; this method is called with the event

@@ -45,7 +45,7 @@ bytes = { workspace = true }
 base64 = "0.22"
 llm-guard = "0.2"
 tap = "1"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v7"] }
 chrono = { version = "0.4", features = ["serde"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

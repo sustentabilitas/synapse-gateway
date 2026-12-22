@@ -1,0 +1,424 @@
+//! `TaskBroker` — the A2A task state machine and its core, axum-free API.
+//!
+//! `TaskBroker::create` is the core API named by spec §5.2: it must be callable
+//! with `--no-default-features`, because a task must be creatable before any
+//! upstream call exists — that is the condition an external impulse creates, and
+//! the reason this project keys tasks on a Synapse-minted id rather than the
+//! upstream agent's own id. Nothing in this module depends on `axum`, `tasks-
+//! sqlite`, or `tasks-postgres`; it depends only on `synapse_task_store`'s trait
+//! and types, `uuid`, `chrono`, and `crate::trace_ctx` — all unconditional
+//! dependencies of this crate.
+//!
+//! `next_state` is one total `match` on `(TaskState, &UpstreamEvent)`. It never
+//! matches on specific terminal `TaskState` variants to decide terminality —
+//! `TaskState::is_terminal()` is the single authority, enforced here by a match
+//! guard — and it carries no catch-all arm: every arm names a specific
+//! `UpstreamEvent` variant, so adding a new variant (a later task's new
+//! broker-owned transition) makes this match non-exhaustive at compile time
+//! until the new case is handled, rather than silently falling through a
+//! wildcard.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use chrono::Utc;
+use serde_json::Value;
+use thiserror::Error;
+use uuid::Uuid;
+
+use synapse_task_store::{TaskRecord, TaskState, TaskStore, TaskStoreError};
+
+use super::{TaskLimits, TasksMode};
+
+/// An event the broker applies to a task's state machine.
+///
+/// Deliberately minimal: only the broker-owned conditions Task 5 is responsible
+/// for (spec §5.3's guard/quota/upstream-unavailable rows) plus the two §5.13
+/// outcomes of deriving state from an upstream frame. Cancel, lease expiry, and
+/// the human-in-the-loop `approve` verdict are later tasks' own broker-owned
+/// transitions (Tasks 14, 17, 18 respectively) and will extend this enum —
+/// which, by construction (see the module docs on `next_state`), forces every
+/// arm of `next_state` to be revisited when they do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamEvent {
+    /// Guard verdict `block`.
+    GuardBlocked,
+    /// Quota admission denied.
+    QuotaDenied,
+    /// Upstream unreachable after the retry budget is exhausted.
+    UpstreamUnavailable,
+    /// An upstream frame whose state was successfully derived (spec §5.13).
+    Frame(TaskState),
+    /// An upstream frame whose state could not be derived (spec §5.13) — never
+    /// blocks the data plane; absorbed by `apply` as a degraded-marking, not a
+    /// state transition.
+    Unparseable,
+}
+
+impl UpstreamEvent {
+    /// One representative of each variant, for the totality test. The specific
+    /// `TaskState` carried by `Frame` does not affect which match arm of
+    /// `next_state` fires (the arm only inspects the variant tag), so any value
+    /// is representative.
+    pub const ALL: [Self; 5] = [
+        Self::GuardBlocked,
+        Self::QuotaDenied,
+        Self::UpstreamUnavailable,
+        Self::Frame(TaskState::Working),
+        Self::Unparseable,
+    ];
+}
+
+/// Why `next_state` refused a transition. Deliberately a single named variant
+/// today — `next_state`'s totality means a new failure mode adds a new named
+/// variant here, never a catch-all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum TransitionError {
+    /// The task is already in a terminal state (`TaskState::is_terminal()`).
+    /// `apply` maps this to "count as a late frame and return the existing
+    /// record" rather than surfacing it as an error — upstream agents race
+    /// cancellation routinely, and a late frame must not resurrect a task.
+    #[error("task is in a terminal state and cannot transition")]
+    Terminal,
+}
+
+/// The total state-transition function. See the module docs for the shape
+/// constraints this satisfies.
+pub fn next_state(from: TaskState, ev: &UpstreamEvent) -> Result<TaskState, TransitionError> {
+    match (from, ev) {
+        // An uninterpretable frame is never an attempted transition — it never
+        // blocks the data plane (spec §5.13), even on an already-terminal task,
+        // so it bypasses the terminal check below entirely.
+        (_, UpstreamEvent::Unparseable) => Ok(from),
+
+        (state, _) if state.is_terminal() => Err(TransitionError::Terminal),
+
+        (_, UpstreamEvent::GuardBlocked) => Ok(TaskState::Rejected),
+        (_, UpstreamEvent::QuotaDenied) => Ok(TaskState::Rejected),
+        (_, UpstreamEvent::UpstreamUnavailable) => Ok(TaskState::Failed),
+        (_, UpstreamEvent::Frame(to)) => Ok(*to),
+    }
+}
+
+/// The `failure_reason` string stored alongside a broker-owned transition, or
+/// `None` for events that do not fail the task. Exact strings are pinned by
+/// spec §5.3.
+fn failure_reason_for(ev: &UpstreamEvent) -> Option<&'static str> {
+    match ev {
+        UpstreamEvent::GuardBlocked => Some("content_policy"),
+        UpstreamEvent::QuotaDenied => Some("quota"),
+        UpstreamEvent::UpstreamUnavailable => Some("upstream_unavailable"),
+        UpstreamEvent::Frame(_) | UpstreamEvent::Unparseable => None,
+    }
+}
+
+/// Derives the `UpstreamEvent` implied by a single brokered A2A result or SSE
+/// frame, independent of which JSON-RPC method produced it.
+///
+/// This function never inspects a method name at all, which is what satisfies
+/// spec §5.13's requirement that the non-standard `STREAMING_METHODS` aliases
+/// (`SendStreamingMessage`, `SubscribeToTask`) are "treated as their standard
+/// equivalents for state derivation": an aliased frame and its canonical
+/// counterpart are parsed identically by construction, because there is no
+/// method-name branch to diverge on.
+///
+/// Handles the v0.3 flat `Task` / `TaskStatusUpdateEvent` shape (`status.state`
+/// at the top level) and the v1.0 `statusUpdate` / `status_update` wrapper (the
+/// same `status.state` one level down, matching the camelCase/snake_case split
+/// `guard/leaves.rs` already handles for the same envelopes). A flat
+/// `TaskArtifactUpdateEvent` and a v1.0 `artifactUpdate` / `artifact_update`
+/// wrapper carry no task state by design, so they — and anything else with no
+/// `status` object at all — derive no event (`None`): the caller simply does
+/// not call `apply` for a frame that was never going to change the state.
+///
+/// Returns `Some(UpstreamEvent::Unparseable)` only when a `status` object *is*
+/// present but its `state` is missing or not one of the eight known A2A
+/// states — a frame that asserts task state and fails to say what it is, which
+/// is the "frame whose state cannot be derived" spec §5.13 requires to mark the
+/// task `degraded` rather than being silently dropped or mistaken for a routine
+/// non-state frame.
+pub fn derive_event_from_envelope(value: &Value) -> Option<UpstreamEvent> {
+    let unwrapped = ["statusUpdate", "status_update"]
+        .iter()
+        .find_map(|key| value.get(key))
+        .unwrap_or(value);
+
+    let status = unwrapped.get("status")?;
+    let state = status
+        .get("state")
+        .and_then(|s| serde_json::from_value::<TaskState>(s.clone()).ok());
+
+    Some(state.map_or(UpstreamEvent::Unparseable, UpstreamEvent::Frame))
+}
+
+/// The caller-supplied fields of a new task. Everything else on `TaskRecord` —
+/// the minted id, `Submitted` state, timestamps, captured `traceparent`, lease,
+/// seq, usage, `degraded` and `failure_reason` — is broker- or store-owned and
+/// not settable at creation.
+#[derive(Debug, Clone)]
+pub struct NewTask {
+    pub agent_id: String,
+    pub tenant: String,
+    pub workspace: Option<String>,
+    pub user: Option<String>,
+    pub context_id: Option<String>,
+}
+
+/// Mints task ids, owns the state machine, and is the entry point every later
+/// task calls (spec §5.2). Generic over `Arc<dyn TaskStore>`, so it works
+/// against any backend — including, under `--no-default-features`, none of the
+/// compiled-in ones, as long as the caller supplies some `TaskStore`
+/// implementation reachable from that build.
+pub struct TaskBroker {
+    store: Arc<dyn TaskStore>,
+    mode: TasksMode,
+    limits: TaskLimits,
+    late_frames: AtomicU64,
+    unparseable_frames: AtomicU64,
+}
+
+impl TaskBroker {
+    pub fn new(store: Arc<dyn TaskStore>, mode: TasksMode, limits: TaskLimits) -> Self {
+        Self {
+            store,
+            mode,
+            limits,
+            late_frames: AtomicU64::new(0),
+            unparseable_frames: AtomicU64::new(0),
+        }
+    }
+
+    pub fn mode(&self) -> TasksMode {
+        self.mode
+    }
+
+    pub fn limits(&self) -> TaskLimits {
+        self.limits
+    }
+
+    /// Frames absorbed because they arrived after the task reached a terminal
+    /// state (spec §5.3). A plain local counter, not a metric: Task 7 owns
+    /// registering `synapse_a2a_task_late_frames_total` and reads this (or
+    /// diffs successive reads of it) to feed that counter, so this broker has
+    /// no dependency on `GatewayMetrics`.
+    pub fn late_frame_count(&self) -> u64 {
+        self.late_frames.load(Ordering::Relaxed)
+    }
+
+    /// Frames whose state could not be derived (spec §5.13). Same contract as
+    /// `late_frame_count`, for `synapse_a2a_task_unparseable_frames_total`.
+    pub fn unparseable_frame_count(&self) -> u64 {
+        self.unparseable_frames.load(Ordering::Relaxed)
+    }
+
+    /// The core API (spec §5.2): mints a UUIDv7 task id, captures the current
+    /// `traceparent` if one is active on this Tokio task, and persists
+    /// `Submitted` with no `upstream_task_id` — representable before any
+    /// upstream call exists, which is the whole point.
+    pub async fn create(&self, spec: NewTask) -> Result<TaskRecord, TaskStoreError> {
+        let now = Utc::now();
+        let record = TaskRecord {
+            task_id: Uuid::now_v7().to_string(),
+            agent_id: spec.agent_id,
+            tenant: spec.tenant,
+            workspace: spec.workspace,
+            user: spec.user,
+            context_id: spec.context_id,
+            state: TaskState::Submitted,
+            upstream_task_id: None,
+            created_at: now,
+            updated_at: now,
+            traceparent: crate::trace_ctx::current_trace_context()
+                .map(|ctx| ctx.format_traceparent()),
+            lease_owner: None,
+            lease_expires_at: None,
+            last_seq: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: 0.0,
+            degraded: false,
+            failure_reason: None,
+        };
+        self.store.create(&record).await?;
+        Ok(record)
+    }
+
+    /// Applies an upstream event to a task, driving it through `next_state`.
+    ///
+    /// A transition refused because the task is already terminal
+    /// (`TransitionError::Terminal`) is absorbed, not surfaced as an error: the
+    /// late-frame counter is incremented and the task's current (unchanged)
+    /// record is returned as `Ok`. An `Unparseable` frame never reaches
+    /// `next_state`'s terminal check at all — it marks the task `degraded` via
+    /// `TaskStore::mark_degraded`, which itself is not refused on a terminal
+    /// task, and counts it as unparseable rather than late.
+    pub async fn apply(
+        &self,
+        task_id: &str,
+        ev: UpstreamEvent,
+    ) -> Result<TaskRecord, TaskStoreError> {
+        let current = self
+            .store
+            .get(task_id)
+            .await?
+            .ok_or(TaskStoreError::NotFound)?;
+
+        match (next_state(current.state, &ev), ev) {
+            (Ok(_), UpstreamEvent::Unparseable) => {
+                self.unparseable_frames.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    target: "synapse::tasks",
+                    task_id = %task_id,
+                    "uninterpretable upstream frame; marking task degraded"
+                );
+                self.store.mark_degraded(task_id).await
+            }
+            (Ok(to), ev) => {
+                let reason = failure_reason_for(&ev);
+                self.store.transition(task_id, to, reason).await
+            }
+            (Err(TransitionError::Terminal), _) => {
+                self.late_frames.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    target: "synapse::tasks",
+                    task_id = %task_id,
+                    state = ?current.state,
+                    "late frame after terminal state; absorbing"
+                );
+                Ok(current)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn next_state_is_total_over_every_state_event_pair() {
+        for state in TaskState::ALL {
+            for event in UpstreamEvent::ALL {
+                // The call itself must not panic; every pair is a named Ok or Err.
+                match next_state(state, &event) {
+                    Ok(_) => {}
+                    Err(TransitionError::Terminal) => {
+                        assert!(
+                            state.is_terminal(),
+                            "TransitionError::Terminal returned for non-terminal state {state:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guard_block_rejects_with_content_policy_reason() {
+        assert_eq!(
+            next_state(TaskState::Submitted, &UpstreamEvent::GuardBlocked),
+            Ok(TaskState::Rejected)
+        );
+        assert_eq!(
+            failure_reason_for(&UpstreamEvent::GuardBlocked),
+            Some("content_policy")
+        );
+    }
+
+    #[test]
+    fn quota_rejection_reason_is_quota() {
+        assert_eq!(
+            next_state(TaskState::Submitted, &UpstreamEvent::QuotaDenied),
+            Ok(TaskState::Rejected)
+        );
+        assert_eq!(
+            failure_reason_for(&UpstreamEvent::QuotaDenied),
+            Some("quota")
+        );
+    }
+
+    #[test]
+    fn upstream_unavailable_fails_with_reason() {
+        assert_eq!(
+            next_state(TaskState::Working, &UpstreamEvent::UpstreamUnavailable),
+            Ok(TaskState::Failed)
+        );
+        assert_eq!(
+            failure_reason_for(&UpstreamEvent::UpstreamUnavailable),
+            Some("upstream_unavailable")
+        );
+    }
+
+    #[test]
+    fn derives_state_from_v03_flat_task_and_v1_wrapper_envelopes() {
+        // v0.3 flat `Task` result.
+        let flat_task = json!({
+            "kind": "task",
+            "status": { "state": "completed" }
+        });
+        assert_eq!(
+            derive_event_from_envelope(&flat_task),
+            Some(UpstreamEvent::Frame(TaskState::Completed))
+        );
+
+        // v0.3 flat `TaskStatusUpdateEvent` — same top-level `status.state` shape,
+        // and reachable via either a canonical method name or one of the
+        // STREAMING_METHODS aliases (SendStreamingMessage, SubscribeToTask) —
+        // this function never looks at the method name, so both parse identically.
+        let flat_status_update = json!({
+            "kind": "status-update",
+            "taskId": "t-1",
+            "status": { "state": "working" }
+        });
+        assert_eq!(
+            derive_event_from_envelope(&flat_status_update),
+            Some(UpstreamEvent::Frame(TaskState::Working))
+        );
+
+        // v1.0 `statusUpdate` wrapper (camelCase).
+        let v1_status_camel = json!({
+            "statusUpdate": { "status": { "state": "input-required" } }
+        });
+        assert_eq!(
+            derive_event_from_envelope(&v1_status_camel),
+            Some(UpstreamEvent::Frame(TaskState::InputRequired))
+        );
+
+        // v1.0 `status_update` wrapper (snake_case).
+        let v1_status_snake = json!({
+            "status_update": { "status": { "state": "failed" } }
+        });
+        assert_eq!(
+            derive_event_from_envelope(&v1_status_snake),
+            Some(UpstreamEvent::Frame(TaskState::Failed))
+        );
+
+        // Flat `TaskArtifactUpdateEvent` and the v1.0 `artifactUpdate` /
+        // `artifact_update` wrappers carry no task state by design: no event.
+        let flat_artifact_update = json!({
+            "kind": "artifact-update",
+            "taskId": "t-1",
+            "artifact": { "artifactId": "a-1", "parts": [{ "text": "chunk" }] }
+        });
+        assert_eq!(derive_event_from_envelope(&flat_artifact_update), None);
+
+        let v1_artifact_camel = json!({
+            "artifactUpdate": { "artifact": { "parts": [{ "text": "chunk" }] } }
+        });
+        assert_eq!(derive_event_from_envelope(&v1_artifact_camel), None);
+
+        let v1_artifact_snake = json!({
+            "artifact_update": { "artifact": { "parts": [{ "text": "chunk" }] } }
+        });
+        assert_eq!(derive_event_from_envelope(&v1_artifact_snake), None);
+
+        // A status object asserting state, but with an unrecognized value, is
+        // uninterpretable rather than a silent no-op.
+        let unknown_state = json!({ "status": { "state": "frobnicating" } });
+        assert_eq!(
+            derive_event_from_envelope(&unknown_state),
+            Some(UpstreamEvent::Unparseable)
+        );
+    }
+}

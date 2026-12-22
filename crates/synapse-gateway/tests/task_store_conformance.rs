@@ -1,4 +1,4 @@
-//! Proves the SQLite and Postgres `TaskStore` backends satisfy all ten
+//! Proves the SQLite and Postgres `TaskStore` backends satisfy all eleven
 //! conformance cases from `synapse_task_store::conformance`, the same suite
 //! `MemoryTaskStore` is proven against in `synapse-task-store`'s own tests.
 //!

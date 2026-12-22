@@ -7,7 +7,9 @@
 //!
 //! Each guarantee below gets its own `pub async fn`, named exactly as pinned by the
 //! task brief (later tasks refer to these names). `run_conformance_suite` runs all
-//! ten.
+//! eleven — the ten originally pinned plus `mark_degraded_is_independent_of_
+//! terminal_state`, added when Task 5 made `mark_degraded` a load-bearing trait
+//! method (spec §5.13's `degraded` flag).
 //!
 //! The two concurrency-proving cases (`concurrent_appends_allocate_distinct_seqs`,
 //! `concurrent_reapers_yield_exactly_one_winner`) and the terminal-state race case
@@ -402,6 +404,47 @@ pub async fn cancel_racing_terminal_frame_leaves_one_terminal_state(store: Arc<d
     }
 }
 
+// --- `mark_degraded`: diagnostic metadata, not a lifecycle move — must not be
+// refused by the terminal-state gate that `transition` and `park` enforce. ---
+
+/// `mark_degraded` sets `degraded` without touching `state`, and — unlike
+/// `transition` — succeeds even once the task has reached a terminal state: a
+/// late uninterpretable frame must still be recordable after the task is done.
+pub async fn mark_degraded_is_independent_of_terminal_state(store: Arc<dyn TaskStore>) {
+    let task_id = "conformance-mark-degraded-independent-of-terminal-state";
+    store
+        .create(&sample_record(task_id))
+        .await
+        .expect("create task");
+    store
+        .transition(task_id, TaskState::Working, None)
+        .await
+        .expect("move to working");
+    store
+        .transition(task_id, TaskState::Completed, None)
+        .await
+        .expect("move to completed");
+
+    let updated = store
+        .mark_degraded(task_id)
+        .await
+        .expect("mark_degraded must succeed on a terminal task");
+    assert!(updated.degraded, "mark_degraded must set degraded = true");
+    assert_eq!(
+        updated.state,
+        TaskState::Completed,
+        "mark_degraded must not change state"
+    );
+
+    let record = store
+        .get(task_id)
+        .await
+        .expect("get task")
+        .expect("task exists");
+    assert!(record.degraded, "degraded must be persisted");
+    assert_eq!(record.state, TaskState::Completed);
+}
+
 // --- Guarantee 4: a successfully appended event is immediately visible to readers. ---
 
 /// `read_events` sees an event as soon as `append_event` returns — there is no
@@ -515,6 +558,7 @@ pub async fn run_conformance_suite(store: Arc<dyn TaskStore>) {
     concurrent_reapers_yield_exactly_one_winner(Arc::clone(&store)).await;
     transition_out_of_terminal_is_refused(Arc::clone(&store)).await;
     cancel_racing_terminal_frame_leaves_one_terminal_state(Arc::clone(&store)).await;
+    mark_degraded_is_independent_of_terminal_state(Arc::clone(&store)).await;
     appended_event_is_immediately_readable(Arc::clone(&store)).await;
     park_and_transition_are_atomic(Arc::clone(&store)).await;
     take_parked_is_single_shot(store).await;

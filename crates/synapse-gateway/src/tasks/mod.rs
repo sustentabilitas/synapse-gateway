@@ -24,6 +24,12 @@ pub mod sqlite;
 #[cfg(feature = "tasks-postgres")]
 pub mod postgres;
 
+// Unconditional: `TaskBroker::create` is the core API (spec §5.2) and must be
+// available with `--no-default-features`. `machine` depends only on
+// `synapse-task-store`, `uuid`, `chrono` and `crate::trace_ctx` — all
+// unconditional dependencies of this crate — so it carries no feature gate.
+pub mod machine;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
