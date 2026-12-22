@@ -102,6 +102,21 @@ async fn main() -> Result<()> {
         synapse::ledger::connect::build_store_with_spend_source(&config, metrics.clone()).await;
     let ledger = LedgerHandle::spawn_with_metrics(store, 10_000, metrics.clone());
 
+    // Unlike the ledger's resilient fan-out, a task-store connect failure or an
+    // unsupported backend under Broker mode fails boot outright: see
+    // `tasks::connect_store`. `TasksMode::Disabled` (the default) returns
+    // `Ok(None)` before anything here reads `tasks_dsn` or touches a backend.
+    let task_store = synapse::tasks::connect_store(&config)
+        .await
+        .context("initializing A2A durable task store")?;
+    if let Some(ref store) = task_store {
+        tracing::info!(
+            tasks_mode = config.tasks_mode.as_str(),
+            backend = store.backend_name(),
+            "A2A task store connected"
+        );
+    }
+
     let k8s_controller = if config.k8s_watch {
         let controller =
             K8sController::from_config(&config).context("initializing Kubernetes CRD client")?;
@@ -138,6 +153,7 @@ async fn main() -> Result<()> {
         quotas_mode = ?config.quotas_mode,
         quotas_enforcing = coordinator.gateway().quota_policy().is_enforcing(),
         quota_rules_count = coordinator.gateway().snapshot().quota_rules_count(),
+        tasks_mode = config.tasks_mode.as_str(),
         passthrough_models = ?config.passthrough_models,
         config_watch = config.config_watch,
         k8s_watch = config.k8s_watch,

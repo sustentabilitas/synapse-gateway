@@ -24,8 +24,222 @@ pub mod sqlite;
 #[cfg(feature = "tasks-postgres")]
 pub mod postgres;
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use synapse_task_store::TaskStore;
+
 #[cfg(any(feature = "tasks-sqlite", feature = "tasks-postgres"))]
 use synapse_task_store::TaskState;
+
+/// Startup mode for the A2A durable task store (`SYNAPSE_TASKS_MODE`).
+///
+/// `Disabled` (the default) is today's behaviour exactly: no store is
+/// constructed, no DSN is read, and no task record or id rewriting happens.
+/// That is a zero-change guarantee kept true by construction — every
+/// task-aware call site must sit behind a check of this mode, starting with
+/// [`connect_store`] below, which returns `Ok(None)` before looking at
+/// `tasks_backend` or `tasks_dsn` at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TasksMode {
+    #[default]
+    Disabled,
+    Mirror,
+    Broker,
+}
+
+impl TasksMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Mirror => "mirror",
+            Self::Broker => "broker",
+        }
+    }
+
+    /// Mirrors `QuotasMode::from_env` (`quotas.rs:40-70`): unset or empty
+    /// defaults to `Disabled`; anything else must be one of the three names.
+    pub fn from_env(env: &HashMap<String, String>) -> anyhow::Result<Self> {
+        let Some(raw) = env
+            .get("SYNAPSE_TASKS_MODE")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(Self::Disabled);
+        };
+
+        match raw.to_ascii_lowercase().as_str() {
+            "disabled" => Ok(Self::Disabled),
+            "mirror" => Ok(Self::Mirror),
+            "broker" => Ok(Self::Broker),
+            _ => anyhow::bail!("unknown SYNAPSE_TASKS_MODE '{raw}' (disabled|mirror|broker)"),
+        }
+    }
+}
+
+/// §5.6 duration/limit knobs the broker (Task 5's `TaskBroker::new(store, mode,
+/// limits)`) is configured with. A struct rather than six positional
+/// parameters, per ruling F3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskLimits {
+    /// `SYNAPSE_TASKS_LEASE_TTL_SECS` (default 30s) — lease validity.
+    pub lease_ttl: Duration,
+    /// `SYNAPSE_TASKS_HEARTBEAT_SECS` (default 10s) — heartbeat interval.
+    pub heartbeat_interval: Duration,
+    /// `SYNAPSE_TASKS_TAIL_POLL_MS` (default 250ms) — cross-replica tail poll.
+    pub tail_poll_interval: Duration,
+    /// `SYNAPSE_TASKS_MAX_EVENTS_PER_TASK` (default 10_000) — event-log cap.
+    pub max_events_per_task: u32,
+    /// `SYNAPSE_TASKS_EVENT_RETENTION_SECS` (default 604_800s) — event sweep.
+    pub event_retention: Duration,
+    /// `SYNAPSE_TASKS_APPROVAL_TTL_SECS` (default 86_400s) — pending-approval deadline.
+    pub approval_ttl: Duration,
+}
+
+impl Default for TaskLimits {
+    fn default() -> Self {
+        Self {
+            lease_ttl: Duration::from_secs(30),
+            heartbeat_interval: Duration::from_secs(10),
+            tail_poll_interval: Duration::from_millis(250),
+            max_events_per_task: 10_000,
+            event_retention: Duration::from_secs(604_800),
+            approval_ttl: Duration::from_secs(86_400),
+        }
+    }
+}
+
+/// Parses an env var as a non-negative integer, falling back to `default` when
+/// unset or empty, and failing with a message naming `key` on a bad value.
+fn env_u64(env: &HashMap<String, String>, key: &str, default: u64) -> anyhow::Result<u64> {
+    env.get(key)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<u64>().map_err(|e| anyhow::anyhow!("{key}: {e}")))
+        .transpose()
+        .map(|parsed| parsed.unwrap_or(default))
+}
+
+impl TaskLimits {
+    pub fn from_env(env: &HashMap<String, String>) -> anyhow::Result<Self> {
+        let defaults = Self::default();
+        let max_events_per_task: u32 = env_u64(
+            env,
+            "SYNAPSE_TASKS_MAX_EVENTS_PER_TASK",
+            u64::from(defaults.max_events_per_task),
+        )?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("SYNAPSE_TASKS_MAX_EVENTS_PER_TASK out of range for u32"))?;
+
+        Ok(Self {
+            lease_ttl: Duration::from_secs(env_u64(
+                env,
+                "SYNAPSE_TASKS_LEASE_TTL_SECS",
+                defaults.lease_ttl.as_secs(),
+            )?),
+            heartbeat_interval: Duration::from_secs(env_u64(
+                env,
+                "SYNAPSE_TASKS_HEARTBEAT_SECS",
+                defaults.heartbeat_interval.as_secs(),
+            )?),
+            tail_poll_interval: Duration::from_millis(env_u64(
+                env,
+                "SYNAPSE_TASKS_TAIL_POLL_MS",
+                defaults.tail_poll_interval.as_millis() as u64,
+            )?),
+            max_events_per_task,
+            event_retention: Duration::from_secs(env_u64(
+                env,
+                "SYNAPSE_TASKS_EVENT_RETENTION_SECS",
+                defaults.event_retention.as_secs(),
+            )?),
+            approval_ttl: Duration::from_secs(env_u64(
+                env,
+                "SYNAPSE_TASKS_APPROVAL_TTL_SECS",
+                defaults.approval_ttl.as_secs(),
+            )?),
+        })
+    }
+}
+
+/// Connects the one backend named by `backend`, failing with a message naming
+/// it when this binary was not compiled with the matching `tasks-*` feature.
+///
+/// Split out from [`connect_store`] so that a feature set compiling neither
+/// backend in (both match arms below are `#[cfg(not(...))]` bails) leaves the
+/// divergence contained in this function's own tail expression rather than
+/// making `connect_store`'s subsequent broker-mode check look unreachable to
+/// the compiler.
+#[cfg_attr(
+    not(any(feature = "tasks-sqlite", feature = "tasks-postgres")),
+    allow(unused_variables)
+)]
+async fn connect_backend(
+    backend: crate::config::TaskBackend,
+    dsn: &str,
+) -> anyhow::Result<Arc<dyn TaskStore>> {
+    match backend {
+        #[cfg(feature = "tasks-sqlite")]
+        crate::config::TaskBackend::Sqlite => Ok(Arc::new(
+            sqlite::SqliteTaskStore::connect(dsn)
+                .await
+                .map_err(|e| anyhow::anyhow!("connecting SYNAPSE_TASKS_BACKEND=sqlite: {e}"))?,
+        )),
+        #[cfg(not(feature = "tasks-sqlite"))]
+        crate::config::TaskBackend::Sqlite => anyhow::bail!(
+            "SYNAPSE_TASKS_BACKEND=sqlite but this binary was not compiled with the tasks-sqlite feature"
+        ),
+        #[cfg(feature = "tasks-postgres")]
+        crate::config::TaskBackend::Postgres => Ok(Arc::new(
+            postgres::PostgresTaskStore::connect(dsn)
+                .await
+                .map_err(|e| anyhow::anyhow!("connecting SYNAPSE_TASKS_BACKEND=postgres: {e}"))?,
+        )),
+        #[cfg(not(feature = "tasks-postgres"))]
+        crate::config::TaskBackend::Postgres => anyhow::bail!(
+            "SYNAPSE_TASKS_BACKEND=postgres but this binary was not compiled with the tasks-postgres feature"
+        ),
+    }
+}
+
+/// Connects the task store named by `config.tasks_backend` and, for
+/// [`TasksMode::Broker`], validates that it declares `supports_broker_mode()`.
+///
+/// `TasksMode::Disabled` returns `Ok(None)` before anything else runs — no DSN
+/// is read, no backend is matched on, no connection is attempted. This is the
+/// single choke point every later task's store access sits behind.
+///
+/// Unlike `ledger::connect`'s resilient fan-out (log and fall back to a no-op
+/// sink), a task-store connection failure or an unsupported backend under
+/// `Broker` fails boot outright: a task store holds authoritative state, so
+/// starting without one that meets the configured mode's guarantees would
+/// silently misrepresent what the gateway can do.
+pub async fn connect_store(
+    config: &crate::config::Config,
+) -> anyhow::Result<Option<Arc<dyn TaskStore>>> {
+    if config.tasks_mode == TasksMode::Disabled {
+        return Ok(None);
+    }
+
+    let backend = config.tasks_backend.ok_or_else(|| {
+        anyhow::anyhow!(
+            "SYNAPSE_TASKS_MODE={} requires SYNAPSE_TASKS_BACKEND",
+            config.tasks_mode.as_str()
+        )
+    })?;
+    let dsn = config.tasks_dsn.as_deref().unwrap_or_default();
+    let store = connect_backend(backend, dsn).await?;
+
+    anyhow::ensure!(
+        config.tasks_mode != TasksMode::Broker || store.supports_broker_mode(),
+        "SYNAPSE_TASKS_MODE=broker requires a backend that supports broker mode (spec \u{00a7}5.15 \
+         guarantee 4: read-your-writes on replay); backend '{}' does not",
+        store.backend_name()
+    );
+
+    Ok(Some(store))
+}
 
 /// The four terminal `TaskState` sinks, as the string literals stored in the
 /// `state` column. Used verbatim in the `WHERE state NOT IN (...)` clauses that
