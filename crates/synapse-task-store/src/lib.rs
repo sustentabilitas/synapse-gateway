@@ -11,7 +11,7 @@ pub mod error;
 pub mod types;
 
 pub use error::TaskStoreError;
-pub use types::{LeaseClaim, ParkedRequest, PushConfig, TaskEvent, TaskRecord, TaskState};
+pub use types::{LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskEvent, TaskRecord, TaskState};
 
 /// Trait to persist and read task state.
 ///
@@ -41,11 +41,13 @@ pub trait TaskStore: Send + Sync {
 
     /// Append an event to a task's audit log.
     ///
-    /// Returns the sequence number assigned to this event.
+    /// The store allocates the sequence number; this method is called with the event
+    /// data only (without a pre-assigned seq). Returns the allocated sequence number.
+    /// Guarantees: strictly increasing, gapless, no reuse, even under concurrent appends.
     async fn append_event(
         &self,
         task_id: &str,
-        event: &TaskEvent,
+        event: &NewTaskEvent,
     ) -> Result<u64, TaskStoreError>;
 
     /// Read events from a task's audit log after a given sequence number.

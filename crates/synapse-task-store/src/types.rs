@@ -67,7 +67,19 @@ pub struct TaskRecord {
     pub failure_reason: Option<String>,
 }
 
-/// An event in a task's audit log.
+/// A new event to append to a task's audit log (input to `append_event`).
+///
+/// The store allocates the sequence number; this is the caller's input only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewTaskEvent {
+    pub timestamp: DateTime<Utc>,
+    pub event_type: String,
+    pub details: serde_json::Value,
+}
+
+/// An event in a task's audit log (returned by `read_events`).
+///
+/// Includes the sequence number assigned by the store.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskEvent {
     pub seq: u64,
@@ -92,10 +104,17 @@ pub struct ParkedRequest {
 }
 
 /// The result of claiming a lease on a task.
+///
+/// Either the lease was successfully acquired, or the claim lost the race.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LeaseClaim {
-    pub owner: String,
-    pub ttl_seconds: u64,
+pub enum LeaseClaim {
+    /// Successfully acquired the lease.
+    Acquired {
+        owner: String,
+        expires_at: DateTime<Utc>,
+    },
+    /// Lost the race; another owner holds the lease.
+    Conflict { held_by: String },
 }
 
 #[cfg(test)]
