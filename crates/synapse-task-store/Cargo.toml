@@ -1,0 +1,18 @@
+[package]
+name = "synapse-task-store"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A2A task lifecycle storage contract and trait"
+
+[lib]
+name = "synapse_task_store"
+path = "src/lib.rs"
+
+[dependencies]
+async-trait = "0.1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "1"

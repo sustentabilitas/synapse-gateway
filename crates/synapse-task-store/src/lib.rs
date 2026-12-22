@@ -1,0 +1,118 @@
+//! A2A task lifecycle storage contract.
+//!
+//! This crate defines the trait `TaskStore` and the types it manages: `TaskRecord`,
+//! `TaskState`, `TaskEvent`, and others. Implementations (in-memory, SQLite, Postgres)
+//! are in separate crates and must respect the guarantees that `TaskStore` documents.
+
+use async_trait::async_trait;
+use std::time::Duration;
+
+pub mod error;
+pub mod types;
+
+pub use error::TaskStoreError;
+pub use types::{LeaseClaim, ParkedRequest, PushConfig, TaskEvent, TaskRecord, TaskState};
+
+/// Trait to persist and read task state.
+///
+/// Implementations must be `Send + Sync` so they can be wrapped in `Arc<dyn TaskStore>`
+/// and passed across `tokio::spawn` boundaries.
+///
+/// A backend is chosen by callers at startup and held for the lifetime of the program;
+/// the trait is not dynamically switchable at runtime.
+#[async_trait]
+pub trait TaskStore: Send + Sync {
+    /// Create a new task record. Must fail if the task already exists.
+    async fn create(&self, record: &TaskRecord) -> Result<(), TaskStoreError>;
+
+    /// Fetch the current state of a task by id.
+    async fn get(&self, task_id: &str) -> Result<Option<TaskRecord>, TaskStoreError>;
+
+    /// Atomically transition a task to a new state.
+    ///
+    /// Returns the updated record so the caller never needs to re-read.
+    /// Fails if the task is in a terminal state (checked by the backend).
+    async fn transition(
+        &self,
+        task_id: &str,
+        to: TaskState,
+        reason: Option<&str>,
+    ) -> Result<TaskRecord, TaskStoreError>;
+
+    /// Append an event to a task's audit log.
+    ///
+    /// Returns the sequence number assigned to this event.
+    async fn append_event(
+        &self,
+        task_id: &str,
+        event: &TaskEvent,
+    ) -> Result<u64, TaskStoreError>;
+
+    /// Read events from a task's audit log after a given sequence number.
+    async fn read_events(
+        &self,
+        task_id: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<TaskEvent>, TaskStoreError>;
+
+    /// Claim a lease on a task (for a worker to claim ownership).
+    ///
+    /// If `expected` is provided, the backend enforces CAS: the current owner must match
+    /// (or both must be `None` if starting a new lease). Returns `LeaseConflict` if the
+    /// CAS check fails.
+    async fn claim_lease(
+        &self,
+        task_id: &str,
+        owner: &str,
+        expected: Option<&str>,
+        ttl: Duration,
+    ) -> Result<LeaseClaim, TaskStoreError>;
+
+    /// Extend the TTL of an existing lease (heartbeat).
+    ///
+    /// Fails with `LeaseConflict` if the task is leased to a different owner.
+    async fn heartbeat(
+        &self,
+        task_id: &str,
+        owner: &str,
+        ttl: Duration,
+    ) -> Result<(), TaskStoreError>;
+
+    /// List tasks whose leases have expired.
+    async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError>;
+
+    /// Park a request (waiting for input or auth) atomically with the transition
+    /// to `InputRequired` or `AuthRequired` state.
+    ///
+    /// This is atomic guarantee 5: the move to the target state and the storage of
+    /// the parked request are indivisible.
+    async fn park(&self, task_id: &str, request: &ParkedRequest) -> Result<(), TaskStoreError>;
+
+    /// Retrieve and consume a parked request (if any).
+    async fn take_parked(&self, task_id: &str) -> Result<Option<ParkedRequest>, TaskStoreError>;
+
+    /// Store a push configuration for a task.
+    async fn set_push_config(&self, task_id: &str, cfg: &PushConfig) -> Result<(), TaskStoreError>;
+
+    /// Retrieve all push configurations for a task.
+    async fn push_configs(&self, task_id: &str) -> Result<Vec<PushConfig>, TaskStoreError>;
+
+    /// Delete a push configuration by id. Returns true if deleted, false if not found.
+    async fn delete_push_config(&self, task_id: &str, config_id: &str) -> Result<bool, TaskStoreError>;
+
+    /// Add usage (input tokens, output tokens, cost) to a task's totals.
+    async fn add_usage(
+        &self,
+        task_id: &str,
+        input: u64,
+        output: u64,
+        cost_usd: f64,
+    ) -> Result<(), TaskStoreError>;
+
+    /// Whether the backend supports broker mode (many readers, one writer).
+    fn supports_broker_mode(&self) -> bool;
+
+    /// The human-readable name of this backend (e.g. "in-memory", "sqlite", "postgres").
+    fn backend_name(&self) -> &'static str;
+}
