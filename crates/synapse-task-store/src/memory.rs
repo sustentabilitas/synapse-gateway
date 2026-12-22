@@ -27,12 +27,23 @@ use crate::TaskStore;
 
 /// One task's full state: its record, audit log, parked request (if any), and push
 /// configs — bundled together so a single lock guards all of it per task.
-type TaskEntry = (
-    TaskRecord,
-    Vec<TaskEvent>,
-    Option<ParkedRequest>,
-    Vec<PushConfig>,
-);
+struct TaskEntry {
+    record: TaskRecord,
+    events: Vec<TaskEvent>,
+    parked: Option<ParkedRequest>,
+    push_configs: Vec<PushConfig>,
+}
+
+impl TaskEntry {
+    fn new(record: TaskRecord) -> Self {
+        Self {
+            record,
+            events: Vec::new(),
+            parked: None,
+            push_configs: Vec::new(),
+        }
+    }
+}
 
 /// An in-process, non-durable `TaskStore`.
 pub struct MemoryTaskStore {
@@ -60,10 +71,7 @@ impl TaskStore for MemoryTaskStore {
         match tasks.contains_key(&record.task_id) {
             true => Err(TaskStoreError::Conflict),
             false => {
-                tasks.insert(
-                    record.task_id.clone(),
-                    (record.clone(), Vec::new(), None, Vec::new()),
-                );
+                tasks.insert(record.task_id.clone(), TaskEntry::new(record.clone()));
                 Ok(())
             }
         }
@@ -74,7 +82,7 @@ impl TaskStore for MemoryTaskStore {
             .tasks
             .read()
             .get(task_id)
-            .map(|(record, ..)| record.clone()))
+            .map(|entry| entry.record.clone()))
     }
 
     async fn transition(
@@ -85,17 +93,17 @@ impl TaskStore for MemoryTaskStore {
     ) -> Result<TaskRecord, TaskStoreError> {
         let mut tasks = self.tasks.write();
         let entry = tasks.get_mut(task_id).ok_or(TaskStoreError::NotFound)?;
-        match entry.0.state.is_terminal() {
+        match entry.record.state.is_terminal() {
             true => Err(TaskStoreError::TerminalState {
-                current: entry.0.state,
+                current: entry.record.state,
             }),
             false => {
-                entry.0.state = to;
-                entry.0.updated_at = Utc::now();
-                entry.0.failure_reason = reason
+                entry.record.state = to;
+                entry.record.updated_at = Utc::now();
+                entry.record.failure_reason = reason
                     .map(str::to_string)
-                    .or_else(|| entry.0.failure_reason.clone());
-                Ok(entry.0.clone())
+                    .or_else(|| entry.record.failure_reason.clone());
+                Ok(entry.record.clone())
             }
         }
     }
@@ -107,9 +115,9 @@ impl TaskStore for MemoryTaskStore {
     ) -> Result<u64, TaskStoreError> {
         let mut tasks = self.tasks.write();
         let entry = tasks.get_mut(task_id).ok_or(TaskStoreError::NotFound)?;
-        let seq = entry.0.last_seq + 1;
-        entry.0.last_seq = seq;
-        entry.1.push(TaskEvent {
+        let seq = entry.record.last_seq + 1;
+        entry.record.last_seq = seq;
+        entry.events.push(TaskEvent {
             seq,
             timestamp: event.timestamp,
             event_type: event.event_type.clone(),
@@ -127,7 +135,7 @@ impl TaskStore for MemoryTaskStore {
         let tasks = self.tasks.read();
         let entry = tasks.get(task_id).ok_or(TaskStoreError::NotFound)?;
         Ok(entry
-            .1
+            .events
             .iter()
             .filter(|event| event.seq > after_seq)
             .take(limit)
@@ -144,12 +152,12 @@ impl TaskStore for MemoryTaskStore {
     ) -> Result<LeaseClaim, TaskStoreError> {
         let mut tasks = self.tasks.write();
         let entry = tasks.get_mut(task_id).ok_or(TaskStoreError::NotFound)?;
-        let current_owner = entry.0.lease_owner.clone();
+        let current_owner = entry.record.lease_owner.clone();
         match current_owner.as_deref() == expected {
             true => {
                 let expires_at = Utc::now() + chrono::Duration::from_std(ttl).unwrap_or_default();
-                entry.0.lease_owner = Some(owner.to_string());
-                entry.0.lease_expires_at = Some(expires_at);
+                entry.record.lease_owner = Some(owner.to_string());
+                entry.record.lease_expires_at = Some(expires_at);
                 Ok(LeaseClaim::Acquired {
                     owner: owner.to_string(),
                     expires_at,
@@ -169,14 +177,14 @@ impl TaskStore for MemoryTaskStore {
     ) -> Result<(), TaskStoreError> {
         let mut tasks = self.tasks.write();
         let entry = tasks.get_mut(task_id).ok_or(TaskStoreError::NotFound)?;
-        match entry.0.lease_owner.as_deref() == Some(owner) {
+        match entry.record.lease_owner.as_deref() == Some(owner) {
             true => {
-                entry.0.lease_expires_at =
+                entry.record.lease_expires_at =
                     Some(Utc::now() + chrono::Duration::from_std(ttl).unwrap_or_default());
                 Ok(())
             }
             false => Err(TaskStoreError::LeaseConflict {
-                held_by: entry.0.lease_owner.clone(),
+                held_by: entry.record.lease_owner.clone(),
             }),
         }
     }
@@ -186,8 +194,8 @@ impl TaskStore for MemoryTaskStore {
         let now = Utc::now();
         Ok(tasks
             .values()
-            .filter(|(record, ..)| matches!(record.lease_expires_at, Some(expires_at) if expires_at <= now))
-            .map(|(record, ..)| record.clone())
+            .filter(|entry| matches!(entry.record.lease_expires_at, Some(expires_at) if expires_at <= now))
+            .map(|entry| entry.record.clone())
             .take(limit)
             .collect())
     }
@@ -195,14 +203,14 @@ impl TaskStore for MemoryTaskStore {
     async fn park(&self, task_id: &str, request: &ParkedRequest) -> Result<(), TaskStoreError> {
         let mut tasks = self.tasks.write();
         let entry = tasks.get_mut(task_id).ok_or(TaskStoreError::NotFound)?;
-        match entry.0.state.is_terminal() {
+        match entry.record.state.is_terminal() {
             true => Err(TaskStoreError::TerminalState {
-                current: entry.0.state,
+                current: entry.record.state,
             }),
             false => {
-                entry.0.state = TaskState::InputRequired;
-                entry.0.updated_at = Utc::now();
-                entry.2 = Some(request.clone());
+                entry.record.state = TaskState::InputRequired;
+                entry.record.updated_at = Utc::now();
+                entry.parked = Some(request.clone());
                 Ok(())
             }
         }
@@ -211,19 +219,19 @@ impl TaskStore for MemoryTaskStore {
     async fn take_parked(&self, task_id: &str) -> Result<Option<ParkedRequest>, TaskStoreError> {
         let mut tasks = self.tasks.write();
         let entry = tasks.get_mut(task_id).ok_or(TaskStoreError::NotFound)?;
-        Ok(entry.2.take())
+        Ok(entry.parked.take())
     }
 
     async fn set_push_config(&self, task_id: &str, cfg: &PushConfig) -> Result<(), TaskStoreError> {
         let mut tasks = self.tasks.write();
         let entry = tasks.get_mut(task_id).ok_or(TaskStoreError::NotFound)?;
         match entry
-            .3
+            .push_configs
             .iter_mut()
             .find(|existing| existing.config_id == cfg.config_id)
         {
             Some(existing) => *existing = cfg.clone(),
-            None => entry.3.push(cfg.clone()),
+            None => entry.push_configs.push(cfg.clone()),
         }
         Ok(())
     }
@@ -231,7 +239,7 @@ impl TaskStore for MemoryTaskStore {
     async fn push_configs(&self, task_id: &str) -> Result<Vec<PushConfig>, TaskStoreError> {
         let tasks = self.tasks.read();
         let entry = tasks.get(task_id).ok_or(TaskStoreError::NotFound)?;
-        Ok(entry.3.clone())
+        Ok(entry.push_configs.clone())
     }
 
     async fn delete_push_config(
@@ -241,9 +249,9 @@ impl TaskStore for MemoryTaskStore {
     ) -> Result<bool, TaskStoreError> {
         let mut tasks = self.tasks.write();
         let entry = tasks.get_mut(task_id).ok_or(TaskStoreError::NotFound)?;
-        let before = entry.3.len();
-        entry.3.retain(|cfg| cfg.config_id != config_id);
-        Ok(entry.3.len() != before)
+        let before = entry.push_configs.len();
+        entry.push_configs.retain(|cfg| cfg.config_id != config_id);
+        Ok(entry.push_configs.len() != before)
     }
 
     async fn add_usage(
@@ -255,9 +263,9 @@ impl TaskStore for MemoryTaskStore {
     ) -> Result<(), TaskStoreError> {
         let mut tasks = self.tasks.write();
         let entry = tasks.get_mut(task_id).ok_or(TaskStoreError::NotFound)?;
-        entry.0.input_tokens += input;
-        entry.0.output_tokens += output;
-        entry.0.cost_usd += cost_usd;
+        entry.record.input_tokens += input;
+        entry.record.output_tokens += output;
+        entry.record.cost_usd += cost_usd;
         Ok(())
     }
 

@@ -73,11 +73,21 @@ pub trait TaskStore: Send + Sync {
         limit: usize,
     ) -> Result<Vec<TaskEvent>, TaskStoreError>;
 
-    /// Claim a lease on a task (for a worker to claim ownership).
+    /// Claim a lease on a task (for a worker to claim ownership), as a
+    /// compare-and-swap: the backend only grants the claim if the task's current
+    /// lease owner matches `expected`.
     ///
-    /// If `expected` is provided, the backend enforces CAS: the current owner must match
-    /// (or both must be `None` if starting a new lease). Returns `LeaseConflict` if the
-    /// CAS check fails.
+    /// `expected: None` asserts "the task is currently unleased" — it is not a
+    /// force-claim that bypasses the check. `expected: Some(owner)` asserts "the
+    /// task is currently leased to `owner`" (used to renew or hand off a lease the
+    /// caller already believes it holds).
+    ///
+    /// A lost race is an ordinary, expected outcome, not an error: it is returned as
+    /// `Ok(LeaseClaim::Conflict { held_by })` naming the real current holder (or the
+    /// backend's placeholder if the task is in fact unleased). `TaskStoreError::
+    /// LeaseConflict` is reserved for a different case — a malformed or impossible
+    /// claim that a backend cannot even evaluate as a CAS — and must not be
+    /// conflated with a lost race.
     async fn claim_lease(
         &self,
         task_id: &str,
