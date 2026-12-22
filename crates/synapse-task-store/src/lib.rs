@@ -1,17 +1,32 @@
 //! A2A task lifecycle storage contract.
 //!
 //! This crate defines the trait `TaskStore` and the types it manages: `TaskRecord`,
-//! `TaskState`, `TaskEvent`, and others. Implementations (in-memory, SQLite, Postgres)
-//! are in separate crates and must respect the guarantees that `TaskStore` documents.
+//! `TaskState`, `TaskEvent`, and others. Backend implementations (SQLite, Postgres,
+//! and any third party's own) live in separate crates and must respect the
+//! guarantees that `TaskStore` documents. The one exception is `MemoryTaskStore`,
+//! behind the `conformance` feature: it is the reference backend the conformance
+//! suite is proven against first.
+//!
+//! The `conformance` feature gates `conformance::run_conformance_suite` and
+//! `memory::MemoryTaskStore`, along with the `tokio`/`parking_lot` dependencies they
+//! need, so that depending on this crate for just the trait and types (the normal
+//! case for a backend implementer) pulls in nothing beyond `async-trait`, `serde`,
+//! `serde_json`, `chrono`, and `thiserror`.
 
 use async_trait::async_trait;
 use std::time::Duration;
 
+#[cfg(feature = "conformance")]
+pub mod conformance;
 pub mod error;
+#[cfg(feature = "conformance")]
+pub mod memory;
 pub mod types;
 
 pub use error::TaskStoreError;
-pub use types::{LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskEvent, TaskRecord, TaskState};
+pub use types::{
+    LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskEvent, TaskRecord, TaskState,
+};
 
 /// Trait to persist and read task state.
 ///
@@ -101,7 +116,11 @@ pub trait TaskStore: Send + Sync {
     async fn push_configs(&self, task_id: &str) -> Result<Vec<PushConfig>, TaskStoreError>;
 
     /// Delete a push configuration by id. Returns true if deleted, false if not found.
-    async fn delete_push_config(&self, task_id: &str, config_id: &str) -> Result<bool, TaskStoreError>;
+    async fn delete_push_config(
+        &self,
+        task_id: &str,
+        config_id: &str,
+    ) -> Result<bool, TaskStoreError>;
 
     /// Add usage (input tokens, output tokens, cost) to a task's totals.
     async fn add_usage(
