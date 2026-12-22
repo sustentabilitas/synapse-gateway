@@ -1,0 +1,544 @@
+//! Postgres `TaskStore` backend (feature `tasks-postgres`).
+//!
+//! Schema is created inline (not from the SQLite migration file, which uses
+//! SQLite-only syntax like `AUTOINCREMENT`-free `INTEGER PRIMARY KEY` text
+//! timestamps) — the same split `ledger/sqlite.rs` and `ledger/postgres.rs` use.
+//!
+//! The same three guarantees as the SQLite backend, expressed in Postgres's
+//! dialect:
+//! - Seq allocation (`append_event`) is one `INSERT ... SELECT COALESCE(MAX(seq),
+//!   0) + 1 ... RETURNING seq` statement inside a transaction (the transaction
+//!   exists so a nonexistent task can be detected and rolled back, not to make the
+//!   seq allocation itself atomic — that's the single statement's job).
+//! - Lease claim (`claim_lease`) is one `UPDATE ... WHERE lease_owner IS NOT
+//!   DISTINCT FROM $n`; rows-affected decides `Acquired` vs `Conflict`.
+//! - Terminal immutability (`transition`, `park`) is a `WHERE state NOT IN (...)`
+//!   clause on the same `UPDATE`; zero rows affected maps to `TerminalState`.
+//!
+//! Unlike the SQLite backend's single serialized connection, a real connection
+//! pool here means `UPDATE ... WHERE task_id = $n` genuinely row-locks until
+//! commit, so `claim_lease` and `transition`'s CAS/terminal-check are safe under
+//! true concurrency by construction (row-level locking), not merely by
+//! serialization. The `INSERT ... SELECT MAX(seq)` seq allocator is the one
+//! exception: two concurrent transactions can both read the same `MAX(seq)`
+//! before either commits under default `READ COMMITTED` isolation, so a genuine
+//! race would surface as a `PRIMARY KEY (task_id, seq)` violation on one of them
+//! rather than a silent duplicate — this backend does not retry that case. This
+//! is called out rather than demonstrated: the Postgres conformance run is
+//! `#[ignore]`-gated on `SYNAPSE_TEST_POSTGRES_DSN` and does not run in CI.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use sqlx::postgres::{PgPoolOptions, PgRow};
+use sqlx::{PgPool, Row};
+
+use synapse_task_store::{
+    LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskEvent, TaskRecord, TaskState,
+    TaskStore, TaskStoreError,
+};
+
+use super::{state_from_str, state_to_str, TERMINAL_STATES_SQL};
+
+fn db_err(e: sqlx::Error) -> TaskStoreError {
+    TaskStoreError::Backend(e.to_string())
+}
+
+fn row_to_record(row: &PgRow) -> Result<TaskRecord, TaskStoreError> {
+    let state_str: String = row.try_get("state").map_err(db_err)?;
+    let state = state_from_str(&state_str)
+        .ok_or_else(|| TaskStoreError::Backend(format!("unknown task state {state_str:?}")))?;
+
+    Ok(TaskRecord {
+        task_id: row.try_get("task_id").map_err(db_err)?,
+        agent_id: row.try_get("agent_id").map_err(db_err)?,
+        tenant: row.try_get("tenant").map_err(db_err)?,
+        workspace: row.try_get("workspace").map_err(db_err)?,
+        user: row.try_get("user_id").map_err(db_err)?,
+        context_id: row.try_get("context_id").map_err(db_err)?,
+        state,
+        upstream_task_id: row.try_get("upstream_task_id").map_err(db_err)?,
+        created_at: row.try_get("created_at").map_err(db_err)?,
+        updated_at: row.try_get("updated_at").map_err(db_err)?,
+        traceparent: row.try_get("traceparent").map_err(db_err)?,
+        lease_owner: row.try_get("lease_owner").map_err(db_err)?,
+        lease_expires_at: row.try_get("lease_expires_at").map_err(db_err)?,
+        last_seq: row.try_get::<i64, _>("last_seq").map_err(db_err)? as u64,
+        input_tokens: row.try_get::<i64, _>("input_tokens").map_err(db_err)? as u64,
+        output_tokens: row.try_get::<i64, _>("output_tokens").map_err(db_err)? as u64,
+        cost_usd: row.try_get("cost_usd").map_err(db_err)?,
+        degraded: row.try_get("degraded").map_err(db_err)?,
+        failure_reason: row.try_get("failure_reason").map_err(db_err)?,
+    })
+}
+
+/// A durable, Postgres-backed `TaskStore`.
+pub struct PostgresTaskStore {
+    pool: PgPool,
+}
+
+impl PostgresTaskStore {
+    pub async fn connect(dsn: &str) -> Result<Self, TaskStoreError> {
+        let pool = PgPoolOptions::new()
+            .max_connections(5)
+            .connect(dsn)
+            .await
+            .map_err(|e| TaskStoreError::Backend(e.to_string()))?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS a2a_tasks (\
+             task_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, tenant TEXT NOT NULL, \
+             workspace TEXT, user_id TEXT, context_id TEXT, state TEXT NOT NULL, \
+             upstream_task_id TEXT, created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL, \
+             traceparent TEXT, lease_owner TEXT, lease_expires_at TIMESTAMPTZ, \
+             last_seq BIGINT NOT NULL DEFAULT 0, input_tokens BIGINT NOT NULL DEFAULT 0, \
+             output_tokens BIGINT NOT NULL DEFAULT 0, cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0, \
+             degraded BOOLEAN NOT NULL DEFAULT FALSE, failure_reason TEXT)",
+        )
+        .execute(&pool)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_a2a_tasks_tenant_state_updated ON a2a_tasks (tenant, state, updated_at)",
+        )
+        .execute(&pool)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_a2a_tasks_lease_expires_at ON a2a_tasks (lease_expires_at) \
+             WHERE state NOT IN ({TERMINAL_STATES_SQL})"
+        ))
+        .execute(&pool)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS a2a_task_events (\
+             task_id TEXT NOT NULL, seq BIGINT NOT NULL, timestamp TIMESTAMPTZ NOT NULL, \
+             event_type TEXT NOT NULL, details TEXT NOT NULL, PRIMARY KEY (task_id, seq))",
+        )
+        .execute(&pool)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_a2a_task_events_task_seq ON a2a_task_events (task_id, seq)",
+        )
+        .execute(&pool)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS a2a_push_configs (\
+             task_id TEXT NOT NULL, config_id TEXT NOT NULL, url TEXT NOT NULL, auth_token TEXT, \
+             PRIMARY KEY (task_id, config_id))",
+        )
+        .execute(&pool)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS a2a_parked_requests (\
+             task_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, data TEXT NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .map_err(db_err)?;
+
+        Ok(Self { pool })
+    }
+
+    async fn require_record(&self, task_id: &str) -> Result<TaskRecord, TaskStoreError> {
+        self.get(task_id).await?.ok_or(TaskStoreError::NotFound)
+    }
+}
+
+#[async_trait]
+impl TaskStore for PostgresTaskStore {
+    async fn create(&self, record: &TaskRecord) -> Result<(), TaskStoreError> {
+        sqlx::query(
+            "INSERT INTO a2a_tasks \
+             (task_id, agent_id, tenant, workspace, user_id, context_id, state, upstream_task_id, \
+              created_at, updated_at, traceparent, lease_owner, lease_expires_at, last_seq, \
+              input_tokens, output_tokens, cost_usd, degraded, failure_reason) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
+        )
+        .bind(&record.task_id)
+        .bind(&record.agent_id)
+        .bind(&record.tenant)
+        .bind(&record.workspace)
+        .bind(&record.user)
+        .bind(&record.context_id)
+        .bind(state_to_str(record.state))
+        .bind(&record.upstream_task_id)
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .bind(&record.traceparent)
+        .bind(&record.lease_owner)
+        .bind(record.lease_expires_at)
+        .bind(record.last_seq as i64)
+        .bind(record.input_tokens as i64)
+        .bind(record.output_tokens as i64)
+        .bind(record.cost_usd)
+        .bind(record.degraded)
+        .bind(&record.failure_reason)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(
+            |e| match e.as_database_error().map(|d| d.is_unique_violation()) {
+                Some(true) => TaskStoreError::Conflict,
+                _ => db_err(e),
+            },
+        )
+    }
+
+    async fn get(&self, task_id: &str) -> Result<Option<TaskRecord>, TaskStoreError> {
+        sqlx::query("SELECT * FROM a2a_tasks WHERE task_id = $1")
+            .bind(task_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?
+            .as_ref()
+            .map(row_to_record)
+            .transpose()
+    }
+
+    async fn transition(
+        &self,
+        task_id: &str,
+        to: TaskState,
+        reason: Option<&str>,
+    ) -> Result<TaskRecord, TaskStoreError> {
+        let result = sqlx::query(&format!(
+            "UPDATE a2a_tasks SET state = $1, updated_at = $2, failure_reason = COALESCE($3, failure_reason) \
+             WHERE task_id = $4 AND state NOT IN ({TERMINAL_STATES_SQL})"
+        ))
+        .bind(state_to_str(to))
+        .bind(Utc::now())
+        .bind(reason)
+        .bind(task_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        match result.rows_affected() {
+            0 => match self.get(task_id).await? {
+                None => Err(TaskStoreError::NotFound),
+                Some(current) => Err(TaskStoreError::TerminalState {
+                    current: current.state,
+                }),
+            },
+            _ => self.require_record(task_id).await,
+        }
+    }
+
+    async fn append_event(
+        &self,
+        task_id: &str,
+        event: &NewTaskEvent,
+    ) -> Result<u64, TaskStoreError> {
+        let details = serde_json::to_string(&event.details)
+            .map_err(|e| TaskStoreError::Backend(format!("serialize event details: {e}")))?;
+
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+
+        let row = sqlx::query(
+            "INSERT INTO a2a_task_events (task_id, seq, timestamp, event_type, details) \
+             SELECT $1, COALESCE(MAX(seq), 0) + 1, $2, $3, $4 FROM a2a_task_events WHERE task_id = $1 \
+             RETURNING seq",
+        )
+        .bind(task_id)
+        .bind(event.timestamp)
+        .bind(&event.event_type)
+        .bind(&details)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let seq: i64 = row.try_get("seq").map_err(db_err)?;
+
+        let updated = sqlx::query("UPDATE a2a_tasks SET last_seq = $1 WHERE task_id = $2")
+            .bind(seq)
+            .bind(task_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+
+        match updated.rows_affected() {
+            0 => {
+                tx.rollback().await.map_err(db_err)?;
+                Err(TaskStoreError::NotFound)
+            }
+            _ => {
+                tx.commit().await.map_err(db_err)?;
+                Ok(seq as u64)
+            }
+        }
+    }
+
+    async fn read_events(
+        &self,
+        task_id: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<TaskEvent>, TaskStoreError> {
+        self.require_record(task_id).await?;
+
+        let rows = sqlx::query(
+            "SELECT seq, timestamp, event_type, details FROM a2a_task_events \
+             WHERE task_id = $1 AND seq > $2 ORDER BY seq ASC LIMIT $3",
+        )
+        .bind(task_id)
+        .bind(after_seq as i64)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        rows.iter()
+            .map(|row| {
+                let seq: i64 = row.try_get("seq").map_err(db_err)?;
+                let timestamp: DateTime<Utc> = row.try_get("timestamp").map_err(db_err)?;
+                let details: String = row.try_get("details").map_err(db_err)?;
+                Ok(TaskEvent {
+                    seq: seq as u64,
+                    timestamp,
+                    event_type: row.try_get("event_type").map_err(db_err)?,
+                    details: serde_json::from_str(&details).map_err(|e| {
+                        TaskStoreError::Backend(format!("parse event details: {e}"))
+                    })?,
+                })
+            })
+            .collect()
+    }
+
+    async fn claim_lease(
+        &self,
+        task_id: &str,
+        owner: &str,
+        expected: Option<&str>,
+        ttl: Duration,
+    ) -> Result<LeaseClaim, TaskStoreError> {
+        let expires_at = Utc::now() + chrono::Duration::from_std(ttl).unwrap_or_default();
+
+        let result = sqlx::query(
+            "UPDATE a2a_tasks SET lease_owner = $1, lease_expires_at = $2 \
+             WHERE task_id = $3 AND lease_owner IS NOT DISTINCT FROM $4",
+        )
+        .bind(owner)
+        .bind(expires_at)
+        .bind(task_id)
+        .bind(expected)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        match result.rows_affected() {
+            0 => match self.get(task_id).await? {
+                None => Err(TaskStoreError::NotFound),
+                Some(current) => Ok(LeaseClaim::Conflict {
+                    held_by: current
+                        .lease_owner
+                        .unwrap_or_else(|| "<unleased>".to_string()),
+                }),
+            },
+            _ => Ok(LeaseClaim::Acquired {
+                owner: owner.to_string(),
+                expires_at,
+            }),
+        }
+    }
+
+    async fn heartbeat(
+        &self,
+        task_id: &str,
+        owner: &str,
+        ttl: Duration,
+    ) -> Result<(), TaskStoreError> {
+        let expires_at = Utc::now() + chrono::Duration::from_std(ttl).unwrap_or_default();
+
+        let result = sqlx::query(
+            "UPDATE a2a_tasks SET lease_expires_at = $1 WHERE task_id = $2 AND lease_owner = $3",
+        )
+        .bind(expires_at)
+        .bind(task_id)
+        .bind(owner)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        match result.rows_affected() {
+            0 => match self.get(task_id).await? {
+                None => Err(TaskStoreError::NotFound),
+                Some(current) => Err(TaskStoreError::LeaseConflict {
+                    held_by: current.lease_owner,
+                }),
+            },
+            _ => Ok(()),
+        }
+    }
+
+    async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
+        let rows = sqlx::query(
+            "SELECT * FROM a2a_tasks WHERE lease_expires_at IS NOT NULL AND lease_expires_at <= $1 \
+             ORDER BY lease_expires_at ASC LIMIT $2",
+        )
+        .bind(Utc::now())
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        rows.iter().map(row_to_record).collect()
+    }
+
+    async fn park(&self, task_id: &str, request: &ParkedRequest) -> Result<(), TaskStoreError> {
+        let data = serde_json::to_string(&request.data)
+            .map_err(|e| TaskStoreError::Backend(format!("serialize parked request data: {e}")))?;
+
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+
+        let updated = sqlx::query(&format!(
+            "UPDATE a2a_tasks SET state = 'input-required', updated_at = $1 \
+             WHERE task_id = $2 AND state NOT IN ({TERMINAL_STATES_SQL})"
+        ))
+        .bind(Utc::now())
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        match updated.rows_affected() {
+            0 => {
+                tx.rollback().await.map_err(db_err)?;
+                match self.get(task_id).await? {
+                    None => Err(TaskStoreError::NotFound),
+                    Some(current) => Err(TaskStoreError::TerminalState {
+                        current: current.state,
+                    }),
+                }
+            }
+            _ => {
+                sqlx::query(
+                    "INSERT INTO a2a_parked_requests (task_id, request_id, data) VALUES ($1, $2, $3) \
+                     ON CONFLICT(task_id) DO UPDATE SET request_id = excluded.request_id, data = excluded.data",
+                )
+                .bind(task_id)
+                .bind(&request.request_id)
+                .bind(&data)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+
+                tx.commit().await.map_err(db_err)?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn take_parked(&self, task_id: &str) -> Result<Option<ParkedRequest>, TaskStoreError> {
+        self.require_record(task_id).await?;
+
+        sqlx::query("DELETE FROM a2a_parked_requests WHERE task_id = $1 RETURNING request_id, data")
+            .bind(task_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?
+            .as_ref()
+            .map(|row| {
+                let data: String = row.try_get("data").map_err(db_err)?;
+                Ok(ParkedRequest {
+                    request_id: row.try_get("request_id").map_err(db_err)?,
+                    data: serde_json::from_str(&data).map_err(|e| {
+                        TaskStoreError::Backend(format!("parse parked request data: {e}"))
+                    })?,
+                })
+            })
+            .transpose()
+    }
+
+    async fn set_push_config(&self, task_id: &str, cfg: &PushConfig) -> Result<(), TaskStoreError> {
+        self.require_record(task_id).await?;
+
+        sqlx::query(
+            "INSERT INTO a2a_push_configs (task_id, config_id, url, auth_token) VALUES ($1,$2,$3,$4) \
+             ON CONFLICT(task_id, config_id) DO UPDATE SET url = excluded.url, auth_token = excluded.auth_token",
+        )
+        .bind(task_id)
+        .bind(&cfg.config_id)
+        .bind(&cfg.url)
+        .bind(&cfg.auth_token)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn push_configs(&self, task_id: &str) -> Result<Vec<PushConfig>, TaskStoreError> {
+        self.require_record(task_id).await?;
+
+        sqlx::query(
+            "SELECT config_id, url, auth_token FROM a2a_push_configs WHERE task_id = $1 ORDER BY config_id",
+        )
+        .bind(task_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?
+        .iter()
+        .map(|row| {
+            Ok(PushConfig {
+                config_id: row.try_get("config_id").map_err(db_err)?,
+                url: row.try_get("url").map_err(db_err)?,
+                auth_token: row.try_get("auth_token").map_err(db_err)?,
+            })
+        })
+        .collect()
+    }
+
+    async fn delete_push_config(
+        &self,
+        task_id: &str,
+        config_id: &str,
+    ) -> Result<bool, TaskStoreError> {
+        self.require_record(task_id).await?;
+
+        let result =
+            sqlx::query("DELETE FROM a2a_push_configs WHERE task_id = $1 AND config_id = $2")
+                .bind(task_id)
+                .bind(config_id)
+                .execute(&self.pool)
+                .await
+                .map_err(db_err)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn add_usage(
+        &self,
+        task_id: &str,
+        input: u64,
+        output: u64,
+        cost_usd: f64,
+    ) -> Result<(), TaskStoreError> {
+        let result = sqlx::query(
+            "UPDATE a2a_tasks SET input_tokens = input_tokens + $1, output_tokens = output_tokens + $2, \
+             cost_usd = cost_usd + $3 WHERE task_id = $4",
+        )
+        .bind(input as i64)
+        .bind(output as i64)
+        .bind(cost_usd)
+        .bind(task_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        match result.rows_affected() {
+            0 => Err(TaskStoreError::NotFound),
+            _ => Ok(()),
+        }
+    }
+
+    fn supports_broker_mode(&self) -> bool {
+        true
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "postgres"
+    }
+}

@@ -4238,6 +4238,7 @@ dependencies = [
  "synapse-a2a",
  "synapse-identity",
  "synapse-mcp",
+ "synapse-task-store",
  "tap",
  "tempfile",
  "thiserror 1.0.69",
