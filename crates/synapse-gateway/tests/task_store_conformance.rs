@@ -6,9 +6,16 @@
 //! hardcoded task ids, so a second run against a persisted database would fail at
 //! `create` before testing anything. `sqlite::memory:` is fresh per connection
 //! (each `connect` opens a brand-new in-memory database); the reconnect test below
-//! uses its own fresh tempfile; and the Postgres case is gated behind
-//! `SYNAPSE_TEST_POSTGRES_DSN` precisely because CI has no Postgres to run it
-//! against, let alone a clean one.
+//! uses its own fresh tempfile; and the Postgres case, gated behind
+//! `SYNAPSE_TEST_POSTGRES_DSN` because CI has no Postgres to run it against, drops
+//! its four tables before `connect` recreates them — `SYNAPSE_TEST_POSTGRES_DSN`
+//! points at a database that (unlike a tempfile or `:memory:`) survives between
+//! runs, so without this reset a developer gets exactly one green run and a
+//! second that fails at `create`, looking like a backend bug on the one backend
+//! with no other verification. The test also panics (rather than returning
+//! quietly) when the env var is unset: reaching an `#[ignore]`d test's body means
+//! `--ignored` was passed deliberately, so a silent no-op pass there would be
+//! false confidence on exactly that backend.
 
 #![cfg(any(feature = "tasks-sqlite", feature = "tasks-postgres"))]
 
@@ -100,12 +107,41 @@ async fn sqlite_rejects_transition_out_of_terminal_across_reconnect() {
 async fn postgres_store_passes_conformance() {
     use synapse::tasks::postgres::PostgresTaskStore;
 
-    let dsn = match std::env::var("SYNAPSE_TEST_POSTGRES_DSN") {
-        Ok(dsn) => dsn,
-        Err(_) => return,
-    };
+    // Reaching this body at all means `--ignored` was passed deliberately, so a
+    // missing DSN is a misconfigured invocation, not a reason to report a quiet
+    // (false) pass on the one backend with no other verification.
+    let dsn = std::env::var("SYNAPSE_TEST_POSTGRES_DSN").unwrap_or_else(|_| {
+        panic!(
+            "postgres_store_passes_conformance requires SYNAPSE_TEST_POSTGRES_DSN to be set \
+             (you asked for it explicitly via --ignored)"
+        )
+    });
+
+    reset_postgres_schema(&dsn).await;
 
     let store = PostgresTaskStore::connect(&dsn).await.unwrap();
     assert!(store.supports_broker_mode());
     run_conformance_suite(Arc::new(store)).await;
+}
+
+/// Drops the four `a2a_*` tables so `PostgresTaskStore::connect`'s `CREATE TABLE IF
+/// NOT EXISTS` starts from a clean schema. `SYNAPSE_TEST_POSTGRES_DSN` points at a
+/// database that persists between runs (unlike SQLite's tempfile or `:memory:`
+/// DSNs), and the conformance suite's hardcoded task ids mean a second run against
+/// leftover data fails at `create` before testing anything — see the module docs
+/// above.
+#[cfg(feature = "tasks-postgres")]
+async fn reset_postgres_schema(dsn: &str) {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(dsn)
+        .await
+        .expect("connect to SYNAPSE_TEST_POSTGRES_DSN to reset schema");
+    sqlx::query(
+        "DROP TABLE IF EXISTS a2a_parked_requests, a2a_push_configs, a2a_task_events, a2a_tasks",
+    )
+    .execute(&pool)
+    .await
+    .expect("drop a2a_* tables before re-running conformance");
+    pool.close().await;
 }

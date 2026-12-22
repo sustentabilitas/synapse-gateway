@@ -23,6 +23,10 @@ CREATE INDEX IF NOT EXISTS idx_a2a_tasks_tenant_state_updated ON a2a_tasks (tena
 CREATE INDEX IF NOT EXISTS idx_a2a_tasks_lease_expires_at ON a2a_tasks (lease_expires_at)
     WHERE state NOT IN ('completed', 'canceled', 'failed', 'rejected');
 
+-- No separate index on (task_id, seq): PRIMARY KEY (task_id, seq) already creates a
+-- unique index on exactly those columns. A second, non-unique one would only
+-- double the index-write cost on the hottest insert path in the system — one
+-- append per SSE frame.
 CREATE TABLE IF NOT EXISTS a2a_task_events (
     task_id    TEXT NOT NULL,
     seq        INTEGER NOT NULL,
@@ -31,7 +35,6 @@ CREATE TABLE IF NOT EXISTS a2a_task_events (
     details    TEXT NOT NULL,
     PRIMARY KEY (task_id, seq)
 );
-CREATE INDEX IF NOT EXISTS idx_a2a_task_events_task_seq ON a2a_task_events (task_id, seq);
 
 CREATE TABLE IF NOT EXISTS a2a_push_configs (
     task_id    TEXT NOT NULL,

@@ -106,7 +106,13 @@ pub trait TaskStore: Send + Sync {
         ttl: Duration,
     ) -> Result<(), TaskStoreError>;
 
-    /// List tasks whose leases have expired.
+    /// List non-terminal tasks whose leases have expired.
+    ///
+    /// Only tasks whose state is not terminal (`TaskState::is_terminal()` false) are
+    /// eligible: a completed-while-leased task's lease is stale data, not reaper
+    /// work, since nothing will ever renew or reclaim a lease on a task that cannot
+    /// transition again. A backend that returns terminal tasks here would have the
+    /// reaper picking up tasks forever.
     async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError>;
 
     /// Park a request (waiting for input or auth) atomically with the transition

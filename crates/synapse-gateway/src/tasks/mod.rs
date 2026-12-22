@@ -7,11 +7,16 @@
 //! `synapse-task-store`'s trait and types, so `cargo build -p synapse-gateway
 //! --no-default-features` still succeeds with this module compiled in (empty).
 //!
-//! Each backend is proven correct by running the shared conformance suite from
-//! `synapse_task_store::conformance` against it — see
-//! `tests/task_store_conformance.rs`. `memory::MemoryTaskStore` (behind the
-//! `conformance` feature of `synapse-task-store`) is the reference implementation
-//! both backends follow in structure and naming.
+//! Each backend is meant to be proven correct by running the shared conformance
+//! suite from `synapse_task_store::conformance` against it — see
+//! `tests/task_store_conformance.rs`. `SqliteTaskStore` actually is: its
+//! conformance test runs in every CI build of this feature. `PostgresTaskStore`'s
+//! conformance test is `#[ignore]`-gated on `SYNAPSE_TEST_POSTGRES_DSN` (CI has no
+//! Postgres) and has never been run against a live database — its correctness
+//! rests on the SQL being safe by construction (row-level locking), not on an
+//! observed pass. `memory::MemoryTaskStore` (behind the `conformance` feature of
+//! `synapse-task-store`) is the reference implementation both backends follow in
+//! structure and naming.
 
 #[cfg(feature = "tasks-sqlite")]
 pub mod sqlite;

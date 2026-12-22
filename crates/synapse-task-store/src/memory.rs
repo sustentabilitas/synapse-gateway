@@ -194,6 +194,7 @@ impl TaskStore for MemoryTaskStore {
         let now = Utc::now();
         Ok(tasks
             .values()
+            .filter(|entry| !entry.record.state.is_terminal())
             .filter(|entry| matches!(entry.record.lease_expires_at, Some(expires_at) if expires_at <= now))
             .map(|entry| entry.record.clone())
             .take(limit)

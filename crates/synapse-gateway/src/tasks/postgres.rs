@@ -4,28 +4,30 @@
 //! SQLite-only syntax like `AUTOINCREMENT`-free `INTEGER PRIMARY KEY` text
 //! timestamps) — the same split `ledger/sqlite.rs` and `ledger/postgres.rs` use.
 //!
-//! The same three guarantees as the SQLite backend, expressed in Postgres's
-//! dialect:
-//! - Seq allocation (`append_event`) is one `INSERT ... SELECT COALESCE(MAX(seq),
-//!   0) + 1 ... RETURNING seq` statement inside a transaction (the transaction
-//!   exists so a nonexistent task can be detected and rolled back, not to make the
-//!   seq allocation itself atomic — that's the single statement's job).
+//! The three guarantees that must hold in SQL, not just behind a lock, expressed in
+//! Postgres's dialect:
+//! - Seq allocation (`append_event`) is one `UPDATE a2a_tasks SET last_seq =
+//!   last_seq + 1 ... RETURNING last_seq` statement, in a transaction together with
+//!   the event-row insert that uses the returned seq. `UPDATE ... RETURNING` takes
+//!   a row-level write lock on the task row, so a competing allocator for the same
+//!   task blocks until this transaction commits and then reads the
+//!   already-incremented value — strictly increasing, gapless, no reuse, across
+//!   connections, by construction (row-level locking) rather than by a constraint
+//!   catching a race after the fact.
 //! - Lease claim (`claim_lease`) is one `UPDATE ... WHERE lease_owner IS NOT
 //!   DISTINCT FROM $n`; rows-affected decides `Acquired` vs `Conflict`.
 //! - Terminal immutability (`transition`, `park`) is a `WHERE state NOT IN (...)`
-//!   clause on the same `UPDATE`; zero rows affected maps to `TerminalState`.
+//!   clause on an `UPDATE ... RETURNING *`; zero rows affected maps to
+//!   `TerminalState`, and a successful update's returned row is the record handed
+//!   back to the caller — not a second `SELECT`, which another worker's `transition`
+//!   landing in between could race.
 //!
-//! Unlike the SQLite backend's single serialized connection, a real connection
-//! pool here means `UPDATE ... WHERE task_id = $n` genuinely row-locks until
-//! commit, so `claim_lease` and `transition`'s CAS/terminal-check are safe under
-//! true concurrency by construction (row-level locking), not merely by
-//! serialization. The `INSERT ... SELECT MAX(seq)` seq allocator is the one
-//! exception: two concurrent transactions can both read the same `MAX(seq)`
-//! before either commits under default `READ COMMITTED` isolation, so a genuine
-//! race would surface as a `PRIMARY KEY (task_id, seq)` violation on one of them
-//! rather than a silent duplicate — this backend does not retry that case. This
-//! is called out rather than demonstrated: the Postgres conformance run is
-//! `#[ignore]`-gated on `SYNAPSE_TEST_POSTGRES_DSN` and does not run in CI.
+//! A real connection pool here (unlike the SQLite backend's single serialized
+//! connection) means all three `UPDATE ... WHERE task_id = $n` statements above
+//! genuinely row-lock until commit, so these guarantees are safe under true
+//! concurrency by construction. That has never been exercised live, though: the
+//! Postgres conformance run is `#[ignore]`-gated on `SYNAPSE_TEST_POSTGRES_DSN` and
+//! does not run in CI.
 
 use std::time::Duration;
 
@@ -120,12 +122,10 @@ impl PostgresTaskStore {
         .execute(&pool)
         .await
         .map_err(db_err)?;
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_a2a_task_events_task_seq ON a2a_task_events (task_id, seq)",
-        )
-        .execute(&pool)
-        .await
-        .map_err(db_err)?;
+        // No separate index on (task_id, seq): PRIMARY KEY (task_id, seq) already
+        // creates a unique index on exactly those columns. A second, non-unique one
+        // would only double the index-write cost on the hottest insert path in the
+        // system — one append per SSE frame.
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS a2a_push_configs (\
              task_id TEXT NOT NULL, config_id TEXT NOT NULL, url TEXT NOT NULL, auth_token TEXT, \
@@ -207,26 +207,31 @@ impl TaskStore for PostgresTaskStore {
         to: TaskState,
         reason: Option<&str>,
     ) -> Result<TaskRecord, TaskStoreError> {
-        let result = sqlx::query(&format!(
+        let updated = sqlx::query(&format!(
             "UPDATE a2a_tasks SET state = $1, updated_at = $2, failure_reason = COALESCE($3, failure_reason) \
-             WHERE task_id = $4 AND state NOT IN ({TERMINAL_STATES_SQL})"
+             WHERE task_id = $4 AND state NOT IN ({TERMINAL_STATES_SQL}) RETURNING *"
         ))
         .bind(state_to_str(to))
         .bind(Utc::now())
         .bind(reason)
         .bind(task_id)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;
 
-        match result.rows_affected() {
-            0 => match self.get(task_id).await? {
+        match updated {
+            // `RETURNING *` hands back the row this statement just wrote, so the
+            // returned record is guaranteed to carry the state this call set —
+            // unlike a separate post-UPDATE `SELECT`, which under this backend's
+            // real connection pool could race another transition landing in
+            // between.
+            Some(row) => row_to_record(&row),
+            None => match self.get(task_id).await? {
                 None => Err(TaskStoreError::NotFound),
                 Some(current) => Err(TaskStoreError::TerminalState {
                     current: current.state,
                 }),
             },
-            _ => self.require_record(task_id).await,
         }
     }
 
@@ -240,16 +245,9 @@ impl TaskStore for PostgresTaskStore {
 
         let mut tx = self.pool.begin().await.map_err(db_err)?;
 
-        // Allocate the seq from `a2a_tasks.last_seq`, not from `MAX(seq)` over the
-        // events table: `UPDATE ... RETURNING` takes a row-level write lock on the
-        // task row, so a competing allocator for the same task blocks until this
-        // transaction commits and then reads the updated value — strictly
-        // increasing, gapless, no reuse, across connections. An `INSERT ... SELECT
-        // MAX(seq)` does not have this property under READ COMMITTED: two
-        // concurrent transactions can both read the same `MAX(seq)` before either
-        // commits, and only the PRIMARY KEY (task_id, seq) constraint saves the
-        // second one from duplicating a seq — by failing it outright, which is
-        // worse than allocating correctly in the first place.
+        // Allocate the seq from `a2a_tasks.last_seq` with a row-locking `UPDATE ...
+        // RETURNING`, not from `MAX(seq)` over the events table — see the module
+        // docs above for why.
         let allocated = sqlx::query(
             "UPDATE a2a_tasks SET last_seq = last_seq + 1, updated_at = $1 WHERE task_id = $2 \
              RETURNING last_seq",
@@ -388,10 +386,15 @@ impl TaskStore for PostgresTaskStore {
     }
 
     async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
-        let rows = sqlx::query(
+        // Non-terminal only: a completed-while-leased task's lease is stale data,
+        // not reaper work (see the trait doc on `expired_leases`), and this
+        // predicate is what lets the partial index on `lease_expires_at` (itself
+        // filtered to non-terminal states) actually serve this query, instead of
+        // forcing a seqscan on every reaper poll.
+        let rows = sqlx::query(&format!(
             "SELECT * FROM a2a_tasks WHERE lease_expires_at IS NOT NULL AND lease_expires_at <= $1 \
-             ORDER BY lease_expires_at ASC LIMIT $2",
-        )
+             AND state NOT IN ({TERMINAL_STATES_SQL}) ORDER BY lease_expires_at ASC LIMIT $2"
+        ))
         .bind(Utc::now())
         .bind(limit as i64)
         .fetch_all(&self.pool)
