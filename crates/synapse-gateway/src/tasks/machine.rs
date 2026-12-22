@@ -131,24 +131,37 @@ fn failure_reason_for(ev: &UpstreamEvent) -> Option<&'static str> {
 /// `status` object at all — derive no event (`None`): the caller simply does
 /// not call `apply` for a frame that was never going to change the state.
 ///
-/// Returns `Some(UpstreamEvent::Unparseable)` only when a `status` object *is*
+/// Returns `Some(UpstreamEvent::Unparseable)` when a `status` object *is*
 /// present but its `state` is missing or not one of the eight known A2A
 /// states — a frame that asserts task state and fails to say what it is, which
 /// is the "frame whose state cannot be derived" spec §5.13 requires to mark the
 /// task `degraded` rather than being silently dropped or mistaken for a routine
-/// non-state frame.
+/// non-state frame. The same `Unparseable` result applies when a `statusUpdate`
+/// / `status_update` wrapper key is present but its payload carries no `status`
+/// object at all: the envelope *identifies itself* as a status update, so a
+/// frame that cannot be read is exactly the "cannot be derived" case, not a
+/// routine non-state frame — unlike an unwrapped flat value with no `status`
+/// key (a `TaskArtifactUpdateEvent`, a bare `Message`, or anything else that
+/// never carried state by design), which still derives no event (`None`).
 pub fn derive_event_from_envelope(value: &Value) -> Option<UpstreamEvent> {
-    let unwrapped = ["statusUpdate", "status_update"]
+    let wrapped = ["statusUpdate", "status_update"]
         .iter()
-        .find_map(|key| value.get(key))
-        .unwrap_or(value);
+        .find_map(|key| value.get(key));
+    let unwrapped = wrapped.unwrap_or(value);
 
-    let status = unwrapped.get("status")?;
-    let state = status
-        .get("state")
-        .and_then(|s| serde_json::from_value::<TaskState>(s.clone()).ok());
-
-    Some(state.map_or(UpstreamEvent::Unparseable, UpstreamEvent::Frame))
+    match unwrapped.get("status") {
+        Some(status) => {
+            let state = status
+                .get("state")
+                .and_then(|s| serde_json::from_value::<TaskState>(s.clone()).ok());
+            Some(state.map_or(UpstreamEvent::Unparseable, UpstreamEvent::Frame))
+        }
+        // A recognized wrapper with no `status` payload asserts task state and
+        // fails to say what it is; an unwrapped value with no `status` key
+        // never asserted state in the first place.
+        None if wrapped.is_some() => Some(UpstreamEvent::Unparseable),
+        None => None,
+    }
 }
 
 /// The caller-supplied fields of a new task. Everything else on `TaskRecord` —
@@ -245,13 +258,25 @@ impl TaskBroker {
 
     /// Applies an upstream event to a task, driving it through `next_state`.
     ///
-    /// A transition refused because the task is already terminal
-    /// (`TransitionError::Terminal`) is absorbed, not surfaced as an error: the
-    /// late-frame counter is incremented and the task's current (unchanged)
-    /// record is returned as `Ok`. An `Unparseable` frame never reaches
-    /// `next_state`'s terminal check at all — it marks the task `degraded` via
-    /// `TaskStore::mark_degraded`, which itself is not refused on a terminal
-    /// task, and counts it as unparseable rather than late.
+    /// A transition refused because the task is already terminal is absorbed,
+    /// not surfaced as an error: the late-frame counter is incremented and the
+    /// task's current record is returned as `Ok`. This applies on *either* of
+    /// two paths — `next_state` itself refusing (`TransitionError::Terminal`,
+    /// decided from the snapshot read at the top of this method), or the
+    /// snapshot being stale: another caller's transition can land in the
+    /// window between this method's read and its own `store.transition` call,
+    /// in which case `next_state` saw a non-terminal snapshot and returned
+    /// `Ok`, but the store itself refuses with `TaskStoreError::TerminalState`
+    /// (the same race `cancel_racing_terminal_frame_leaves_one_terminal_state`
+    /// proves the store produces). Spec §5.3 calls this routine — "upstream
+    /// agents race with cancellation routinely" — so both paths must be
+    /// absorbed identically; only the second re-reads, since its snapshot is
+    /// known stale.
+    ///
+    /// An `Unparseable` frame never reaches `next_state`'s terminal check at
+    /// all — it marks the task `degraded` via `TaskStore::mark_degraded`,
+    /// which itself is not refused on a terminal task, and counts it as
+    /// unparseable rather than late.
     pub async fn apply(
         &self,
         task_id: &str,
@@ -275,19 +300,45 @@ impl TaskBroker {
             }
             (Ok(to), ev) => {
                 let reason = failure_reason_for(&ev);
-                self.store.transition(task_id, to, reason).await
+                match self.store.transition(task_id, to, reason).await {
+                    Ok(updated) => Ok(updated),
+                    Err(TaskStoreError::TerminalState { .. }) => {
+                        self.absorb_late_frame(task_id, "raced a concurrent terminal transition")
+                            .await
+                    }
+                    Err(other) => Err(other),
+                }
             }
             (Err(TransitionError::Terminal), _) => {
-                self.late_frames.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(
-                    target: "synapse::tasks",
-                    task_id = %task_id,
-                    state = ?current.state,
-                    "late frame after terminal state; absorbing"
-                );
-                Ok(current)
+                self.absorb_late_frame(task_id, "arrived after a terminal state")
+                    .await
             }
         }
+    }
+
+    /// Counts a late frame and returns the task's current record as `Ok`,
+    /// rather than surfacing the refusal as an error. Always re-reads: the
+    /// caller's own snapshot may be the very thing that is stale (the raced
+    /// case in `apply`'s docs above), so this must not trust it.
+    async fn absorb_late_frame(
+        &self,
+        task_id: &str,
+        reason: &str,
+    ) -> Result<TaskRecord, TaskStoreError> {
+        self.late_frames.fetch_add(1, Ordering::Relaxed);
+        let current = self
+            .store
+            .get(task_id)
+            .await?
+            .ok_or(TaskStoreError::NotFound)?;
+        tracing::debug!(
+            target: "synapse::tasks",
+            task_id = %task_id,
+            state = ?current.state,
+            reason = %reason,
+            "late frame absorbed"
+        );
+        Ok(current)
     }
 }
 
@@ -302,7 +353,17 @@ mod tests {
             for event in UpstreamEvent::ALL {
                 // The call itself must not panic; every pair is a named Ok or Err.
                 match next_state(state, &event) {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        // A terminal state must refuse every event except
+                        // `Unparseable` (which is never an attempted transition
+                        // at all, by design — see the module docs). Without
+                        // this, deleting the terminal guard in `next_state`
+                        // would still pass this test.
+                        assert!(
+                            !state.is_terminal() || matches!(event, UpstreamEvent::Unparseable),
+                            "terminal state {state:?} accepted {event:?}"
+                        );
+                    }
                     Err(TransitionError::Terminal) => {
                         assert!(
                             state.is_terminal(),
@@ -418,6 +479,23 @@ mod tests {
         let unknown_state = json!({ "status": { "state": "frobnicating" } });
         assert_eq!(
             derive_event_from_envelope(&unknown_state),
+            Some(UpstreamEvent::Unparseable)
+        );
+
+        // A `statusUpdate` / `status_update` wrapper is present — the envelope
+        // identifies itself as a status update — but its payload carries no
+        // `status` object at all. This must be `Unparseable`, not `None`: a
+        // record silently stuck reporting its last state while a status-update
+        // frame goes unread is exactly spec §5.13's unacceptable outcome.
+        let v1_status_camel_no_status = json!({ "statusUpdate": { "taskId": "t-1" } });
+        assert_eq!(
+            derive_event_from_envelope(&v1_status_camel_no_status),
+            Some(UpstreamEvent::Unparseable)
+        );
+
+        let v1_status_snake_no_status = json!({ "status_update": {} });
+        assert_eq!(
+            derive_event_from_envelope(&v1_status_snake_no_status),
             Some(UpstreamEvent::Unparseable)
         );
     }
