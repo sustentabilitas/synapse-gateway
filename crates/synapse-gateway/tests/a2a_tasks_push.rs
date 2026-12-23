@@ -244,13 +244,23 @@ async fn set_get_list_delete_round_trip() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let list = list_body["result"]
+    // A2A §3.1.9/§9.4.7: the result is an object carrying a `configs` array,
+    // not a bare array — a conformant SDK deserializing a bare array fails
+    // outright. Assert the object shape explicitly (not just reach for
+    // `["configs"]`, which would silently tolerate a bare array too, since
+    // indexing a `Value::Array` with a string key just yields `Value::Null`).
+    assert!(
+        list_body["result"].is_object(),
+        "list result must be an object with a 'configs' field, not a bare array: {list_body:?}"
+    );
+    let list = list_body["result"]["configs"]
         .as_array()
-        .expect("list result must be an array");
+        .expect("list result must carry a 'configs' array");
     assert_eq!(list.len(), 1, "exactly one config must be listed: {list:?}");
     assert_eq!(list[0]["pushNotificationConfig"]["id"], config_id);
 
-    // delete: reports true for an existing config.
+    // delete: A2A §3.1.10/§9.4.8 treats the result as an implementation-
+    // specific confirmation; this gateway returns `null`.
     let (status, delete_body) = post_a2a(
         app.clone(),
         "worker",
@@ -263,9 +273,9 @@ async fn set_get_list_delete_round_trip() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        delete_body["result"], true,
-        "deleting an existing config must report true: {delete_body:?}"
+    assert!(
+        delete_body["result"].is_null(),
+        "deleting an existing config must succeed with a null result: {delete_body:?}"
     );
 
     // confirm it is actually gone, not just reported gone.
@@ -281,8 +291,9 @@ async fn set_get_list_delete_round_trip() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert!(list_after["result"].is_object());
     assert_eq!(
-        list_after["result"].as_array().unwrap().len(),
+        list_after["result"]["configs"].as_array().unwrap().len(),
         0,
         "the deleted config must no longer be listed: {list_after:?}"
     );

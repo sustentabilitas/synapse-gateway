@@ -189,26 +189,39 @@ async fn get(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayError>
     Ok(render_config(&task_id, found))
 }
 
+/// `tasks/pushNotificationConfig/list`'s result per A2A §3.1.9/§9.4.7
+/// (`ListTaskPushNotificationConfigResponse`): an *object* carrying a
+/// `configs` array, not a bare array — a conformant SDK deserializing a
+/// bare array fails outright. `nextPageToken` is optional and its absence
+/// means "no further pages", so a handful of per-task configs never need
+/// pagination built for this to be conformant.
 async fn list(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayError> {
     let task_id = require_task_id(params, "tasks/pushNotificationConfig/list")?;
     let configs = broker
         .push_configs(&task_id)
         .await
         .map_err(|e| map_store_err(&task_id, e))?;
-    Ok(Value::Array(
-        configs
+    Ok(json!({
+        "configs": configs
             .iter()
             .map(|cfg| render_config(&task_id, cfg))
-            .collect(),
-    ))
+            .collect::<Vec<_>>(),
+    }))
 }
 
+/// `tasks/pushNotificationConfig/delete`'s result per A2A §3.1.10/§9.4.8:
+/// the spec calls this an implementation-specific confirmation, so any
+/// value is technically legal, but `null` is the least surprising thing
+/// for an SDK to receive and conveys nothing a successful JSON-RPC response
+/// doesn't already convey. The store's own `bool` (existed vs. didn't) is
+/// still the store's contract — see `TaskStore::delete_push_config` and the
+/// conformance case — it is simply not echoed onto the wire here.
 async fn delete(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayError> {
     let task_id = require_task_id(params, "tasks/pushNotificationConfig/delete")?;
     let config_id = require_config_id(params, "tasks/pushNotificationConfig/delete")?;
-    let deleted = broker
+    broker
         .delete_push_config(&task_id, &config_id)
         .await
         .map_err(|e| map_store_err(&task_id, e))?;
-    Ok(json!(deleted))
+    Ok(Value::Null)
 }
