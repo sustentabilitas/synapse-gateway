@@ -249,6 +249,17 @@ impl TaskBroker {
             .await
     }
 
+    /// Marks a task `degraded` without changing its `state` (spec §5.13
+    /// diagnostic metadata) — a plain passthrough to the store, kept on the
+    /// broker for the same reason `get`/`set_upstream_task_id` are: callers
+    /// should never need the underlying `Arc<dyn TaskStore>` directly. Not
+    /// refused on a terminal task, so an unconfirmed `tasks/cancel` can
+    /// durably record its own uncertainty on the record it just moved to
+    /// `Canceled`.
+    pub async fn mark_degraded(&self, task_id: &str) -> Result<TaskRecord, TaskStoreError> {
+        self.store.mark_degraded(task_id).await
+    }
+
     pub async fn create(&self, spec: NewTask) -> Result<TaskRecord, TaskStoreError> {
         let now = Utc::now();
         let record = TaskRecord {

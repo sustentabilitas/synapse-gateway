@@ -74,7 +74,7 @@ const OUTBOUND_TASK_ID_KEYS: &[&str] = &["id", "taskId", "task_id"];
 /// `message/send` shape, answering a Question). Deliberately excludes `id`:
 /// a `Message` object's own id field is `messageId`, never `id`, so there is
 /// no v0.3-style alias to accept here.
-const INBOUND_MESSAGE_TASK_ID_KEYS: &[&str] = &["taskId", "task_id"];
+pub(crate) const INBOUND_MESSAGE_TASK_ID_KEYS: &[&str] = &["taskId", "task_id"];
 
 /// Keys an inbound `params` object carries a task id under at its own top
 /// level (the `tasks/get` / `tasks/cancel` shape). Includes `id`: A2A v0.3's
@@ -85,7 +85,7 @@ const INBOUND_MESSAGE_TASK_ID_KEYS: &[&str] = &["taskId", "task_id"];
 /// `params.message`: the JSON-RPC call id lives at the *request* top level,
 /// outside `params` entirely, and `MessageSendParams` has no top-level `id`
 /// field for this to collide with.
-const INBOUND_TOP_LEVEL_TASK_ID_KEYS: &[&str] = &["taskId", "task_id", "id"];
+pub(crate) const INBOUND_TOP_LEVEL_TASK_ID_KEYS: &[&str] = &["taskId", "task_id", "id"];
 
 /// Wrapper keys whose payload is itself an envelope worth walking into one
 /// level down — the v1.0 `statusUpdate` / `status_update` and
@@ -131,39 +131,56 @@ pub enum RewriteOutcome {
 /// result with no task id anywhere is also a no-op, by construction — this
 /// function only ever replaces a value that already equals `upstream_id`; it
 /// never invents or inserts an id.
-pub fn rewrite_outbound(result: &mut Value, synapse_id: &str, upstream_id: Option<&str>) {
+///
+/// Returns whether anything was actually replaced, so a caller that only
+/// needs a dirty bit (deciding whether to re-serialize a response body, say)
+/// never has to clone the envelope — up to the 16 MiB unary body limit, and
+/// a `tasks/get` response can carry full `artifacts` and `history` — just to
+/// diff it against itself afterward.
+pub fn rewrite_outbound(result: &mut Value, synapse_id: &str, upstream_id: Option<&str>) -> bool {
     upstream_id
-        .into_iter()
-        .for_each(|upstream_id| walk_outbound(result, upstream_id, synapse_id));
+        .map(|upstream_id| walk_outbound(result, upstream_id, synapse_id))
+        .unwrap_or(false)
 }
 
-fn walk_outbound(value: &mut Value, from: &str, to: &str) {
+fn walk_outbound(value: &mut Value, from: &str, to: &str) -> bool {
     let Some(obj) = value.as_object_mut() else {
-        return;
+        return false;
     };
 
-    replace_matching_at(obj, OUTBOUND_TASK_ID_KEYS, from, to);
+    let top = replace_matching_at(obj, OUTBOUND_TASK_ID_KEYS, from, to);
 
-    values_for_keys(obj, WRAPPER_KEYS)
+    // Deliberately `fold`, not `any`: every wrapper must be walked (for its
+    // mutation) regardless of whether an earlier one already matched.
+    #[allow(clippy::unnecessary_fold)]
+    let wrappers = values_for_keys(obj, WRAPPER_KEYS)
         .into_iter()
         .flat_map(items_mut)
-        .for_each(|v| walk_outbound(v, from, to));
+        .fold(false, |changed, v| walk_outbound(v, from, to) || changed);
 
-    obj.get_mut("status")
+    let status_message = obj
+        .get_mut("status")
         .and_then(Value::as_object_mut)
         .and_then(|status| status.get_mut("message"))
-        .into_iter()
-        .for_each(|message| walk_outbound(message, from, to));
+        .map(|message| walk_outbound(message, from, to))
+        .unwrap_or(false);
 
-    obj.get_mut("artifact")
-        .into_iter()
-        .for_each(|artifact| walk_outbound(artifact, from, to));
+    let artifact = obj
+        .get_mut("artifact")
+        .map(|artifact| walk_outbound(artifact, from, to))
+        .unwrap_or(false);
 
-    obj.get_mut("artifacts")
+    #[allow(clippy::unnecessary_fold)]
+    let artifacts = obj
+        .get_mut("artifacts")
         .and_then(Value::as_array_mut)
         .into_iter()
         .flatten()
-        .for_each(|artifact| walk_outbound(artifact, from, to));
+        .fold(false, |changed, artifact| {
+            walk_outbound(artifact, from, to) || changed
+        });
+
+    top || wrappers || status_message || artifact || artifacts
 }
 
 /// The values stored under `keys`, found in a single mutable pass over `obj`
@@ -305,10 +322,36 @@ mod tests {
             "kind": "task",
         });
 
-        rewrite_outbound(&mut result, "synapse-abc", Some("upstream-123"));
+        let rewrote = rewrite_outbound(&mut result, "synapse-abc", Some("upstream-123"));
 
+        assert!(
+            rewrote,
+            "rewrite_outbound must report that it changed something"
+        );
         assert_eq!(result["id"], json!("synapse-abc"));
         assert_eq!(result["contextId"], json!("ctx-1"));
+    }
+
+    /// `rewrite_outbound`'s returned dirty bit must be `false` whenever
+    /// nothing actually matched — a caller (the A2A proxy) uses this to
+    /// decide whether a response body needs re-serializing, and a `true`
+    /// here with nothing changed would mean needless re-serialization on
+    /// every brokered response.
+    #[test]
+    fn rewrite_outbound_reports_false_when_nothing_matches() {
+        let mut no_match = json!({ "id": "upstream-999", "status": { "state": "working" } });
+        assert!(!rewrite_outbound(
+            &mut no_match,
+            "synapse-abc",
+            Some("upstream-123")
+        ));
+
+        let mut no_upstream_known = json!({ "id": "upstream-123" });
+        assert!(!rewrite_outbound(
+            &mut no_upstream_known,
+            "synapse-abc",
+            None
+        ));
     }
 
     #[test]

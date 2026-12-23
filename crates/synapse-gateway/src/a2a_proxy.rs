@@ -583,21 +583,16 @@ async fn proxy_a2a_agent(
     // `task_broker` being `Some`, which is itself `None` under
     // `TasksMode::Disabled` (the default) — so `Disabled` allocates no task
     // id, touches no store, and runs no rewriting pass, exactly as before
-    // Task 7. Resolved here, before quota/guard admission, so a quota-deny
-    // or guard-block event below has a task to apply to (spec §5.3).
+    // Task 7. Only a task Synapse *already* brokered is resolved here,
+    // before quota/guard admission, so a quota-deny or guard-block event
+    // below has an existing record to apply to (a continuation turn). A
+    // brand-new `message/send` is minted only after admission succeeds —
+    // see the `create_task_after_admission` call below, and its own docs
+    // for why creation cannot happen here.
     if let Some(broker) = state.gateway.task_broker.as_ref() {
         let mut null_params = Value::Null;
         let params_mut = obj.get_mut("params").unwrap_or(&mut null_params);
-        if let Some(task) =
-            resolve_task_context(broker, &agent.id, &tenant, &method, params_mut).await
-        {
-            if task.newly_created {
-                state
-                    .gateway
-                    .metrics
-                    .task_transition(&agent.id, "submitted");
-                state.gateway.metrics.task_active_inc(&agent.id);
-            }
+        if let Some(task) = resolve_existing_task_context(broker, &method, params_mut).await {
             telemetry.set_task(task);
         }
     }
@@ -631,7 +626,9 @@ async fn proxy_a2a_agent(
                 )
                 .await;
             }
-            telemetry.record(initial_mode, "rate_limited", "rate_limited");
+            telemetry
+                .record(initial_mode, "rate_limited", "rate_limited")
+                .await;
             let mut resp = jsonrpc_error_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 &request_id,
@@ -696,7 +693,7 @@ async fn proxy_a2a_agent(
                 )
                 .await;
             }
-            telemetry.record(initial_mode, "blocked", "blocked");
+            telemetry.record(initial_mode, "blocked", "blocked").await;
             return jsonrpc_error_response(
                 StatusCode::BAD_REQUEST,
                 &request_id,
@@ -713,7 +710,7 @@ async fn proxy_a2a_agent(
             );
         }
         Err(GatewayError::GuardUnavailable { policy }) => {
-            telemetry.record(initial_mode, "blocked", "error");
+            telemetry.record(initial_mode, "blocked", "error").await;
             return jsonrpc_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &request_id,
@@ -725,7 +722,7 @@ async fn proxy_a2a_agent(
             );
         }
         Err(_) => {
-            telemetry.record(initial_mode, "blocked", "error");
+            telemetry.record(initial_mode, "blocked", "error").await;
             return jsonrpc_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &request_id,
@@ -737,6 +734,27 @@ async fn proxy_a2a_agent(
             );
         }
     };
+
+    // Mirror-mode task creation (spec §5.2/§5.3, Finding 1): only now, after
+    // both quota and guard admission have succeeded, does a `message/send`
+    // carrying no id Synapse already knew about get a record at all —
+    // `resolve_existing_task_context` above only ever looked one up. A
+    // request that never gets brokered (blocked, rate-limited) must leave
+    // no trace in `a2a_tasks`, because nothing was ever brokered.
+    if telemetry.task().is_none() {
+        if let Some(broker) = state.gateway.task_broker.as_ref() {
+            if method == "message/send" {
+                if let Some(task) = create_task_after_admission(broker, &agent.id, &tenant).await {
+                    state
+                        .gateway
+                        .metrics
+                        .task_transition(&agent.id, "submitted");
+                    state.gateway.metrics.task_active_inc(&agent.id);
+                    telemetry.set_task(task);
+                }
+            }
+        }
+    }
 
     let outbound_bytes = match serde_json::to_vec(&Value::Object(obj)) {
         Ok(b) => b,
@@ -762,7 +780,9 @@ async fn proxy_a2a_agent(
             u
         }
         _ => {
-            telemetry.record(initial_mode, "upstream_error", "error");
+            telemetry
+                .record(initial_mode, "upstream_error", "error")
+                .await;
             return jsonrpc_error_response(
                 StatusCode::BAD_GATEWAY,
                 &request_id,
@@ -787,7 +807,9 @@ async fn proxy_a2a_agent(
                 error = %err,
                 "HTTP client initialization failed"
             );
-            telemetry.record(initial_mode, "upstream_error", "error");
+            telemetry
+                .record(initial_mode, "upstream_error", "error")
+                .await;
             return jsonrpc_error_response(
                 StatusCode::BAD_GATEWAY,
                 &request_id,
@@ -836,11 +858,20 @@ async fn proxy_a2a_agent(
             // Synapse still gives the client a definitive `Canceled` reply —
             // it must not leave a cancel hanging, nor silently claim an
             // upstream confirmation that never happened — recording the
-            // uncertainty in `metadata.upstream_cancel_unconfirmed` and
-            // marking the task `Canceled` locally. The ledger row below
-            // still records this call, and nothing here stops a *later*
-            // frame for this same task from recording its own: the task
-            // state machine never gates the ledger.
+            // uncertainty in *both* `metadata.upstream_cancel_unconfirmed`
+            // on the response *and* `degraded` on the durable record
+            // (`mark_degraded` is exactly the §5.13 diagnostic-metadata
+            // channel, never refused on a terminal task): a `tasks/get` or
+            // an operator inspecting the store must not see an ordinary
+            // confirmed cancellation while the agent may still be running
+            // and billing. The ledger row below still records this call,
+            // and nothing here stops a *later* frame for this same task
+            // from recording its own: the task state machine never gates
+            // the ledger. `telemetry.task()` is `Some` here only for a task
+            // Synapse actually brokered (`resolve_existing_task_context`
+            // returns `None` for an unknown id), so an id Synapse never
+            // brokered falls straight through to the ordinary upstream-
+            // unreachable reply below instead of fabricating this answer.
             if let Some(task) = telemetry.task() {
                 if task.is_cancel && err.is_timeout() {
                     apply_broker_event_and_record_metrics(
@@ -850,24 +881,15 @@ async fn proxy_a2a_agent(
                         UpstreamEvent::Frame(TaskState::Canceled),
                     )
                     .await;
-                    telemetry.record(initial_mode, "ok", "ok");
+                    if let Some(broker) = state.gateway.task_broker.as_ref() {
+                        let _ = broker.mark_degraded(&task.synapse_id).await;
+                    }
+                    telemetry.record(initial_mode, "ok", "ok").await;
                     return synthesized_unconfirmed_cancel_response(
                         &request_id,
                         rpc_id,
                         &task.synapse_id,
                     );
-                }
-                // Same reasoning as the quota/guard branches: an
-                // unreachable upstream for a `tasks/get` query must not
-                // fail the task it was only asking about.
-                if task.apply_on_response {
-                    apply_broker_event_and_record_metrics(
-                        &state.gateway,
-                        &agent.id,
-                        &task.synapse_id,
-                        UpstreamEvent::UpstreamUnavailable,
-                    )
-                    .await;
                 }
             }
             tracing::warn!(
@@ -877,7 +899,13 @@ async fn proxy_a2a_agent(
                 error = %err,
                 "upstream A2A request failed"
             );
-            telemetry.record(initial_mode, "upstream_error", "error");
+            // Finding 5: this and every other terminating "error" outcome
+            // applies `UpstreamEvent::UpstreamUnavailable` generically via
+            // `A2aTelemetryCtx::record` below, rather than repeating the
+            // apply-and-record-metrics block at every call site.
+            telemetry
+                .record(initial_mode, "upstream_error", "error")
+                .await;
             return jsonrpc_error_response(
                 StatusCode::BAD_GATEWAY,
                 &request_id,
@@ -982,7 +1010,7 @@ async fn handle_unary_response(
         match resp.chunk().await {
             Ok(Some(chunk)) => {
                 if buf.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
-                    telemetry.record("unary", "upstream_error", "error");
+                    telemetry.record("unary", "upstream_error", "error").await;
                     return jsonrpc_error_response(
                         StatusCode::BAD_GATEWAY,
                         telemetry.request_id,
@@ -1004,7 +1032,7 @@ async fn handle_unary_response(
                     error = %err,
                     "reading upstream A2A unary response failed"
                 );
-                telemetry.record("unary", "upstream_error", "error");
+                telemetry.record("unary", "upstream_error", "error").await;
                 return jsonrpc_error_response(
                     StatusCode::BAD_GATEWAY,
                     telemetry.request_id,
@@ -1070,7 +1098,7 @@ async fn handle_unary_response(
                                     scan_started.elapsed().as_secs_f64(),
                                     &[],
                                 );
-                                telemetry.record("unary", "blocked", "error");
+                                telemetry.record("unary", "blocked", "error").await;
                                 return jsonrpc_error_response(
                                     StatusCode::SERVICE_UNAVAILABLE,
                                     telemetry.request_id,
@@ -1082,7 +1110,7 @@ async fn handle_unary_response(
                                 );
                             }
                             Err(_) => {
-                                telemetry.record("unary", "blocked", "error");
+                                telemetry.record("unary", "blocked", "error").await;
                                 return jsonrpc_error_response(
                                     StatusCode::INTERNAL_SERVER_ERROR,
                                     telemetry.request_id,
@@ -1102,7 +1130,7 @@ async fn handle_unary_response(
                             &scan.matched,
                         );
                         if !scan.blockers.is_empty() {
-                            telemetry.record("unary", "blocked", "blocked");
+                            telemetry.record("unary", "blocked", "blocked").await;
                             return jsonrpc_error_response(
                                 StatusCode::OK,
                                 telemetry.request_id,
@@ -1139,7 +1167,7 @@ async fn handle_unary_response(
         ("upstream_error", "error")
     };
 
-    telemetry.record("unary", outcome, ledger_status);
+    telemetry.record("unary", outcome, ledger_status).await;
 
     let axum_status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut http_resp = (axum_status, Bytes::from(final_bytes)).into_response();
@@ -1309,27 +1337,27 @@ struct TaskCallCtx {
     /// §5.13: an unconfirmed cancel still marks the task `Canceled`, with
     /// the uncertainty recorded, rather than left hanging or failed).
     is_cancel: bool,
-    /// Whether this call minted a brand new task (`message/send` with no
-    /// id the client already knew about), vs. continuing or querying one
-    /// that already existed. Decides whether the caller records a
-    /// `"submitted"` transition and an active-task increment.
-    newly_created: bool,
 }
 
 /// The task id a client sent us, at any of the shapes
 /// [`crate::tasks::rewrite`] accepts inbound: `params.message.{taskId,
 /// task_id}` (answering a Question), or `params.{taskId,task_id,id}`
-/// (`tasks/get` / `tasks/cancel`, A2A v1.0 and v0.3). Mirrors
-/// `rewrite::INBOUND_*_TASK_ID_KEYS` exactly so the id this function finds is
-/// the same one [`rewrite_inbound`] goes on to translate.
+/// (`tasks/get` / `tasks/cancel`, A2A v1.0 and v0.3). Reads
+/// `rewrite::INBOUND_MESSAGE_TASK_ID_KEYS` / `INBOUND_TOP_LEVEL_TASK_ID_KEYS`
+/// directly, rather than duplicating the key lists, so the id this function
+/// finds can never drift from the one [`rewrite_inbound`] goes on to
+/// translate — a desync there would mean caller contract B (the exact
+/// `synapse_id` resolved the upstream id from) fails silently.
 fn extract_request_task_id(params: &Value) -> Option<String> {
+    use crate::tasks::rewrite::{INBOUND_MESSAGE_TASK_ID_KEYS, INBOUND_TOP_LEVEL_TASK_ID_KEYS};
+
     let obj = params.as_object()?;
     obj.get("message")
         .and_then(Value::as_object)
-        .and_then(|m| m.get("taskId").or_else(|| m.get("task_id")))
+        .and_then(|m| INBOUND_MESSAGE_TASK_ID_KEYS.iter().find_map(|k| m.get(*k)))
         .and_then(Value::as_str)
         .or_else(|| {
-            ["taskId", "task_id", "id"]
+            INBOUND_TOP_LEVEL_TASK_ID_KEYS
                 .iter()
                 .find_map(|k| obj.get(*k))
                 .and_then(Value::as_str)
@@ -1345,74 +1373,84 @@ fn extract_request_task_id(params: &Value) -> Option<String> {
 /// `message/send`, `tasks/get`, `tasks/cancel`). A task-store error is
 /// logged and treated the same as "no task semantics": Mirror-mode
 /// bookkeeping must never be the reason a real A2A call fails.
-async fn resolve_task_context(
+/// Resolves this call's [`TaskCallCtx`] against a task Synapse already
+/// brokered — never creates one. Called before quota/guard admission so a
+/// deny/block event has an *existing* record to apply to (a continuation
+/// turn), while leaving a brand-new `message/send` to be created only after
+/// admission succeeds (see [`create_task_after_admission`]) — a cheap
+/// denial-of-service otherwise: hammering a blocked policy or exhausted
+/// quota would durably INSERT into `a2a_tasks` on every rejected call, and
+/// nothing in `TaskLimits`/`TaskBroker::create` caps that table's size.
+///
+/// Returns `None` — not a [`TaskCallCtx`] with `upstream_id: None` — when
+/// `broker.get` finds no record for the id the client sent: an id Synapse
+/// never brokered is not merely "unknown upstream mapping", it is *no task
+/// at all* from this call's perspective. This matters beyond id
+/// translation (already a no-op either way for an untranslated id): it is
+/// what keeps a later unary timeout on this same call from treating
+/// `is_cancel` as true and synthesizing a terminal answer about a task
+/// that was never recorded anywhere (spec §5.6's unknown-id pass-through
+/// guarantee, and Mirror's never-answer-locally rule).
+async fn resolve_existing_task_context(
     broker: &TaskBroker,
-    agent_id: &str,
-    tenant: &str,
     method: &str,
     params: &mut Value,
 ) -> Option<TaskCallCtx> {
-    let lookup = |synapse_id: String, apply_on_response: bool, is_cancel: bool| async move {
-        let upstream_id = broker
-            .get(&synapse_id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|r| r.upstream_task_id);
-        Some(TaskCallCtx {
-            synapse_id,
-            upstream_id,
-            apply_on_response,
-            is_cancel,
-            newly_created: false,
+    let (synapse_id, apply_on_response, is_cancel) = match method {
+        "tasks/get" => (extract_request_task_id(params)?, false, false),
+        "tasks/cancel" => (extract_request_task_id(params)?, true, true),
+        "message/send" => (extract_request_task_id(params)?, true, false),
+        _ => return None,
+    };
+
+    let record = broker.get(&synapse_id).await.ok().flatten()?;
+    let task = TaskCallCtx {
+        synapse_id,
+        upstream_id: record.upstream_task_id,
+        apply_on_response,
+        is_cancel,
+    };
+    rewrite_inbound(params, &task.synapse_id, task.upstream_id.as_deref());
+    Some(task)
+}
+
+/// Mints a brand-new task for a `message/send` that carried no id Synapse
+/// already knew about — called only *after* quota and guard admission both
+/// succeed (spec §5.3's brief-pinned ordering), so a request that never
+/// gets brokered (blocked, rate-limited) leaves no record at all. A brand
+/// new task never needs an inbound id rewrite: by construction there is no
+/// existing id in `params` for [`resolve_existing_task_context`] to have
+/// found, which is the only reason this call is happening at all.
+async fn create_task_after_admission(
+    broker: &TaskBroker,
+    agent_id: &str,
+    tenant: &str,
+) -> Option<TaskCallCtx> {
+    match broker
+        .create(NewTask {
+            agent_id: agent_id.to_string(),
+            tenant: tenant.to_string(),
+            workspace: None,
+            user: None,
+            context_id: None,
         })
-    };
-
-    let task = match method {
-        "tasks/get" => match extract_request_task_id(params) {
-            Some(synapse_id) => lookup(synapse_id, false, false).await,
-            None => None,
-        },
-        "tasks/cancel" => match extract_request_task_id(params) {
-            Some(synapse_id) => lookup(synapse_id, true, true).await,
-            None => None,
-        },
-        "message/send" => match extract_request_task_id(params) {
-            Some(synapse_id) => lookup(synapse_id, true, false).await,
-            None => match broker
-                .create(NewTask {
-                    agent_id: agent_id.to_string(),
-                    tenant: tenant.to_string(),
-                    workspace: None,
-                    user: None,
-                    context_id: None,
-                })
-                .await
-            {
-                Ok(record) => Some(TaskCallCtx {
-                    synapse_id: record.task_id,
-                    upstream_id: None,
-                    apply_on_response: true,
-                    is_cancel: false,
-                    newly_created: true,
-                }),
-                Err(e) => {
-                    tracing::warn!(
-                        target: "synapse::tasks",
-                        error = %e,
-                        "failed to create A2A task record; proceeding without task mirroring"
-                    );
-                    None
-                }
-            },
-        },
-        _ => None,
-    };
-
-    if let Some(task) = &task {
-        rewrite_inbound(params, &task.synapse_id, task.upstream_id.as_deref());
+        .await
+    {
+        Ok(record) => Some(TaskCallCtx {
+            synapse_id: record.task_id,
+            upstream_id: None,
+            apply_on_response: true,
+            is_cancel: false,
+        }),
+        Err(e) => {
+            tracing::warn!(
+                target: "synapse::tasks",
+                error = %e,
+                "failed to create A2A task record; proceeding without task mirroring"
+            );
+            None
+        }
     }
-    task
 }
 
 /// Applies `event` to `synapse_id`'s state machine and records
@@ -1497,9 +1535,7 @@ async fn apply_task_mirroring(
         .clone()
         .or_else(|| learned_upstream_id.clone());
 
-    let before = result.clone();
-    rewrite_outbound(result, &task.synapse_id, effective_upstream_id.as_deref());
-    let rewrote = *result != before;
+    let rewrote = rewrite_outbound(result, &task.synapse_id, effective_upstream_id.as_deref());
 
     if task.upstream_id.is_none() {
         if let (Some(upstream_id), Some(broker)) =
@@ -1624,7 +1660,19 @@ impl A2aTelemetryCtx<'_> {
         self.task.lock().clone()
     }
 
-    fn record(&self, mode: &'static str, outcome: &'static str, ledger_status: &'static str) {
+    /// Finishes this call's telemetry: span, `synapse_a2a_requests_total`,
+    /// and the ledger row. Finding 5: `ledger_status == "error"` also
+    /// applies `UpstreamEvent::UpstreamUnavailable` to any task this call
+    /// resolved (gated on `apply_on_response`, same as the quota/guard
+    /// branches above it) — folded in here, rather than repeated at every
+    /// one of the half-dozen terminating-error call sites (an invalid
+    /// endpoint URL, HTTP client init failure, a non-2xx upstream status, a
+    /// JSON-RPC `error` body, an oversized response, a body-read failure),
+    /// so a `Submitted`/`Working` task left behind by any of them is always
+    /// moved to a terminal state instead of leaking `tasks_active` forever
+    /// (Task 18's reaper only reclaims *leased* tasks whose lease expired;
+    /// an unleased orphan is never touched).
+    async fn record(&self, mode: &'static str, outcome: &'static str, ledger_status: &'static str) {
         self.finish_span(outcome);
         self.gateway.metrics.a2a_request(
             self.agent_id,
@@ -1633,6 +1681,7 @@ impl A2aTelemetryCtx<'_> {
             outcome,
             self.started.elapsed().as_secs_f64(),
         );
+        let task = self.task();
         enqueue_a2a_usage(
             self.gateway,
             self.snap,
@@ -1642,8 +1691,19 @@ impl A2aTelemetryCtx<'_> {
             self.route,
             self.request_id,
             ledger_status,
-            self.task().as_ref().map(|t| t.synapse_id.as_str()),
+            task.as_ref().map(|t| t.synapse_id.as_str()),
         );
+        if ledger_status == "error" {
+            if let Some(task) = task.filter(|t| t.apply_on_response) {
+                apply_broker_event_and_record_metrics(
+                    self.gateway,
+                    self.agent_id,
+                    &task.synapse_id,
+                    UpstreamEvent::UpstreamUnavailable,
+                )
+                .await;
+            }
+        }
     }
 }
 

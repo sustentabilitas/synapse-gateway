@@ -48,6 +48,36 @@ impl Match for MethodIs {
     }
 }
 
+/// Matches a `message/send` whose `params.message` carries no `taskId` —
+/// a brand-new message, as opposed to one continuing an existing task.
+struct NewMessageSend;
+
+impl Match for NewMessageSend {
+    fn matches(&self, request: &WireRequest) -> bool {
+        std::str::from_utf8(&request.body)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .is_some_and(|v| {
+                v["method"] == "message/send" && v["params"]["message"]["taskId"].is_null()
+            })
+    }
+}
+
+/// Matches a `message/send` whose `params.message.taskId` is set — one
+/// continuing an existing task.
+struct ContinuationMessageSend;
+
+impl Match for ContinuationMessageSend {
+    fn matches(&self, request: &WireRequest) -> bool {
+        std::str::from_utf8(&request.body)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .is_some_and(|v| {
+                v["method"] == "message/send" && v["params"]["message"]["taskId"].is_string()
+            })
+    }
+}
+
 /// Builds a `Gateway` wired for the A2A proxy, optionally with a Mirror-mode
 /// task broker backed by an in-memory SQLite store. Returns the gateway, the
 /// in-memory ledger it writes to, and (when `with_tasks`) the task store
@@ -683,9 +713,17 @@ async fn unconfirmed_cancel_records_the_uncertainty_and_keeps_accounting() {
         cancel_body["result"]["metadata"]["upstream_cancel_unconfirmed"],
         true
     );
-    assert_eq!(
-        task_store.get(&synapse_id).await.unwrap().unwrap().state,
-        TaskState::Canceled
+    let record = task_store.get(&synapse_id).await.unwrap().unwrap();
+    assert_eq!(record.state, TaskState::Canceled);
+    // Finding 4 (review follow-up): the uncertainty must reach the durable
+    // record, not just the synthesized HTTP response — `mark_degraded` is
+    // the spec §5.13 diagnostic-metadata channel for exactly this, and is
+    // never refused on a terminal task. A later `tasks/get` or an operator
+    // inspecting the store must be able to see that this cancellation was
+    // never actually confirmed by the agent.
+    assert!(
+        record.degraded,
+        "an unconfirmed cancel must mark the record degraded, not just the HTTP response"
     );
 
     let rows_after_cancel = wait_for_a2a_ledger_rows(&ledger, 2).await;
@@ -781,6 +819,24 @@ async fn record_cost_rollup_is_derived_from_ledger_rows_only() {
     assert_eq!(send_body_2["result"]["id"], synapse_id);
 
     wait_for_a2a_ledger_rows(&ledger, 2).await;
+
+    // A2A calls through the live proxy always cost `0.0` today (no per-call
+    // pricing model exists yet), so the two real rows above alone cannot
+    // distinguish "the record derives its cost from the ledger" from "the
+    // record was never written to at all" — both read as `0.0 == 0.0`.
+    // Write a ledger row with a *non-zero* cost directly, bypassing the
+    // live request flow, to make the rollup assertion actually falsifiable:
+    // if `TaskStore::add_usage` (or any other accumulator) were ever wired
+    // up alongside the ledger write, this row's cost would need to show up
+    // on the record too, and it must not.
+    let synthetic_cost = UsageEntry {
+        cost_usd: 0.05,
+        task_id: Some(synapse_id.clone()),
+        request_id: "req-synthetic".into(),
+        ..entry_template()
+    };
+    ledger.record(&synthetic_cost).await.unwrap();
+
     let ledger_sum: f64 = ledger
         .entries
         .lock()
@@ -788,15 +844,54 @@ async fn record_cost_rollup_is_derived_from_ledger_rows_only() {
         .filter(|e| e.task_id.as_deref() == Some(synapse_id.as_str()))
         .map(|e| e.cost_usd)
         .sum();
+    assert_eq!(
+        ledger_sum, 0.05,
+        "the rollup must sum every ledger row for the task, including this one"
+    );
 
-    let record = task_store.get(&synapse_id).await.unwrap().unwrap();
     // `record.cost_usd` is never independently accumulated by this
     // integration (no `TaskStore::add_usage` call anywhere in the A2A
-    // proxy) — there is exactly one place A2A call cost lives, the ledger,
-    // so the two numbers cannot disagree.
-    assert_eq!(record.cost_usd, ledger_sum);
+    // proxy) — there is exactly one place A2A call cost lives, the ledger —
+    // so it must NOT pick up the synthetic row's cost, even though that row
+    // is attributed to the same task id.
+    let record = task_store.get(&synapse_id).await.unwrap().unwrap();
+    assert_eq!(
+        record.cost_usd, 0.0,
+        "the task record must never shadow the ledger's own cost accounting"
+    );
     assert_eq!(record.input_tokens, 0);
     assert_eq!(record.output_tokens, 0);
+}
+
+/// A minimal `UsageEntry` for tests that only care about a couple of
+/// fields — spread the rest from here via `..entry_template()`.
+fn entry_template() -> UsageEntry {
+    UsageEntry {
+        ts: chrono::Utc::now(),
+        tenant: "default-org".into(),
+        workspace: None,
+        user: None,
+        agent_id: None,
+        thread: None,
+        message: None,
+        route: "a2a:worker".into(),
+        provider: "a2a".into(),
+        model: "worker".into(),
+        lane: "a2a".into(),
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd: 0.0,
+        request_id: "req".into(),
+        status: "ok".into(),
+        op: "a2a_call".into(),
+        user_task_type: None,
+        ai_task_type: "simple".into(),
+        score: None,
+        confidence: None,
+        tier: None,
+        outcome: None,
+        task_id: None,
+    }
 }
 
 /// Item 2 of the review follow-up: a read-only method must never mutate the
@@ -1001,5 +1096,263 @@ async fn bare_message_response_completes_the_task_instead_of_orphaning_it() {
         record.state,
         TaskState::Completed,
         "a bare Message response must terminalize the task, not orphan it"
+    );
+}
+
+/// Finding 1 of the review follow-up: a quota-denied (or guard-blocked)
+/// brand-new `message/send` must leave no task record at all, because
+/// nothing was ever brokered. Creation now happens only *after* quota and
+/// guard admission both succeed — moving it earlier (as a prior version of
+/// this integration did, citing spec §5.3) meant every rejected call
+/// performed a durable INSERT into `a2a_tasks` before the rate limiter had
+/// refused it: a cheap denial-of-service, since neither `TaskLimits` nor
+/// `TaskBroker::create` caps the table's size.
+#[tokio::test]
+async fn quota_denied_new_message_send_creates_no_task_record() {
+    let upstream = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/a2a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "id": "upstream-f1", "status": { "state": "working" } }
+        })))
+        .mount(&upstream)
+        .await;
+
+    let routes = RouteTable::from_toml_str("[routes.\"dummy\"]\nlegs = []").unwrap();
+    let catalog = Catalog::build(
+        &HashMap::new(),
+        &routes.referenced_providers(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let ledger_store = Arc::new(InMemoryLedger::default());
+    let (metrics, _exporter) = test_metrics();
+    let ledger = LedgerHandle::spawn_with_metrics(
+        ledger_store.clone() as Arc<dyn LedgerStore>,
+        128,
+        metrics.clone(),
+    );
+    // Exactly one A2A call per minute for this tenant/agent — the first
+    // `message/send` consumes it, so the second is denied.
+    let quota_policy = QuotaPolicy::from_toml_str(
+        r#"
+        [[quotas]]
+        name = "worker-unary-rpm"
+        scope_by = "tenant"
+        surfaces = ["a2a"]
+        tenants = ["default-org"]
+        a2a_agents = ["worker"]
+        requests_per_minute = 1
+        burst_requests = 1
+        "#,
+    )
+    .unwrap();
+
+    let store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let broker = Arc::new(TaskBroker::new(
+        store.clone(),
+        TasksMode::Mirror,
+        TaskLimits::default(),
+    ));
+    let gw = Arc::new(
+        Gateway::builder()
+            .routes(routes)
+            .catalog(catalog)
+            .pricing(PricingTable::default())
+            .ledger(ledger)
+            .default_tenant("default-org")
+            .quota_policy(quota_policy)
+            .task_broker(broker)
+            .metrics(metrics)
+            .build()
+            .unwrap(),
+    );
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    // First call is admitted and creates a task.
+    let (status, _body) = post_a2a(
+        app.clone(),
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": "message/send",
+            "params": {
+                "message": { "role": "user", "parts": [{ "kind": "text", "text": "first" }] }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Second call is a BRAND NEW message/send (no existing id in params) —
+    // it must be denied by quota before any record is created.
+    let (status, body) = post_a2a(
+        app,
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-2",
+            "method": "message/send",
+            "params": {
+                "message": { "role": "user", "parts": [{ "kind": "text", "text": "second" }] }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["code"], -32004);
+
+    let rows = wait_for_a2a_ledger_rows(&ledger_store, 2).await;
+    assert_eq!(rows[0].status, "ok");
+    assert!(
+        rows[0].task_id.is_some(),
+        "the first (admitted) call must have created a task"
+    );
+    assert_eq!(rows[1].status, "rate_limited");
+    assert_eq!(
+        rows[1].task_id, None,
+        "a brand-new message/send denied by quota must create no record at all"
+    );
+}
+
+/// Finding 2 of the review follow-up: a `tasks/cancel` unary timeout on an
+/// id Synapse never brokered must not fabricate a `Canceled` answer. The
+/// bug: `resolve_existing_task_context`'s predecessor returned a
+/// `TaskCallCtx` even when the store had no record for the id, so an
+/// unknown id looked exactly like a real cancel-in-flight — on a timeout,
+/// Synapse would answer `200`/`"canceled"` about a task that was never
+/// recorded anywhere, violating both the unknown-id pass-through guarantee
+/// and Mirror's never-answer-locally rule.
+#[tokio::test]
+async fn cancel_timeout_on_an_unbrokered_id_does_not_fabricate_a_canceled_answer() {
+    let upstream = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/a2a"))
+        .and(MethodIs("tasks/cancel"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "id": "upstream-never-brokered", "status": { "state": "canceled" } }
+                }))
+                .set_delay(Duration::from_secs(2)),
+        )
+        .mount(&upstream)
+        .await;
+
+    let (gw, _ledger, task_store) = build_gateway(true, Duration::from_millis(300)).await;
+    let task_store = task_store.unwrap();
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let (status, body) = post_a2a(
+        app,
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": "tasks/cancel",
+            "params": { "id": "never-brokered-xyz" }
+        }),
+    )
+    .await;
+
+    // Must fall straight through to the ordinary upstream-unreachable
+    // reply — never the synthesized "Canceled" answer, which is reserved
+    // for a task Synapse actually brokered.
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body["error"]["code"], -32003);
+    assert!(body.get("result").is_none());
+
+    assert!(task_store
+        .get("never-brokered-xyz")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// Finding 5 of the review follow-up: a non-2xx upstream status (far more
+/// common in practice than a transport-level timeout) must transition the
+/// task it was driving to `Failed`, not leave it orphaned at `Working`
+/// forever. `A2aTelemetryCtx::record` now applies
+/// `UpstreamEvent::UpstreamUnavailable` for every terminating `"error"`
+/// ledger status generically, rather than at only the one transport-level
+/// `send()` failure site.
+#[tokio::test]
+async fn upstream_http_error_fails_the_task_instead_of_orphaning_it() {
+    let upstream = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/a2a"))
+        .and(NewMessageSend)
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "id": "upstream-h1", "status": { "state": "working" } }
+        })))
+        .mount(&upstream)
+        .await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/a2a"))
+        .and(ContinuationMessageSend)
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({ "error": "boom" })))
+        .mount(&upstream)
+        .await;
+
+    let (gw, _ledger, task_store) = build_gateway(true, Duration::from_secs(5)).await;
+    let task_store = task_store.unwrap();
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let (_status, send_body) = post_a2a(
+        app.clone(),
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": "message/send",
+            "params": {
+                "message": { "role": "user", "parts": [{ "kind": "text", "text": "hi" }] }
+            }
+        }),
+    )
+    .await;
+    let synapse_id = send_body["result"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        task_store.get(&synapse_id).await.unwrap().unwrap().state,
+        TaskState::Working
+    );
+
+    let (status, _body) = post_a2a(
+        app,
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-2",
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "role": "user",
+                    "taskId": synapse_id,
+                    "parts": [{ "kind": "text", "text": "continuing" }]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    assert_eq!(
+        task_store.get(&synapse_id).await.unwrap().unwrap().state,
+        TaskState::Failed,
+        "an upstream HTTP error on a continuation turn must fail the task, not orphan it"
     );
 }
