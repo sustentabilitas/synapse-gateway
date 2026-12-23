@@ -4,14 +4,33 @@
 //! beside `a2a_proxy.rs`'s existing `STREAMING_METHODS` handling, and never
 //! forwarded upstream: Synapse owns this state because Synapse owns the
 //! task record it is keyed against — there is nothing upstream to forward
-//! to. Delivery itself (the signed JWT, SSRF allowlisting, retry) is Task
-//! 9's scope; this module only stores what a caller asked to be told about.
+//! to.
 //!
-//! Unconditional, like `machine` and `rewrite`: this module depends only on
-//! `synapse_task_store`'s types, `serde_json`, and `crate::error` /
-//! `crate::tasks::machine` / `crate::tasks::rewrite` — all unconditional
-//! dependencies of this crate — so it stays compiled in under
+//! Delivery (Task 9: the signed JWT, SSRF address checking, retry) lives in
+//! this module too, but behind `#[cfg(feature = "server")]` — it needs
+//! `synapse_identity::StsSigner` and a real `reqwest` HTTP client, neither of
+//! which is available under `--no-default-features`. The four JSON-RPC
+//! handlers below (`set`/`get`/`list`/`delete`) and the registration-time
+//! address check `set` applies stay unconditional, like `machine` and
+//! `rewrite`: this half of the module depends only on `synapse_task_store`'s
+//! types, `serde_json`, `reqwest`'s unconditional `Url` parser, and
+//! `crate::error` / `crate::tasks::machine` / `crate::tasks::rewrite` — all
+//! unconditional dependencies of this crate — so it stays compiled in under
 //! `--no-default-features` the same way `TaskBroker::create` does.
+//!
+//! The registration-time check (`validate_registration_target`) only parses
+//! the URL's host as an IP literal and refuses it outright if it names a
+//! private/loopback/link-local/unique-local address — it never resolves a
+//! hostname, and it carries no `SYNAPSE_TASKS_PUSH_ALLOWLIST` escape hatch
+//! (that would require threading an allowlist through `TaskBroker`'s call
+//! site in `a2a_proxy.rs`, outside this task's scope). The delivery-time
+//! check below is the one that matters per this plan's review focus: it
+//! re-resolves the host fresh on *every* attempt and is the one that honors
+//! the allowlist, because a registration-time-only check is defeated by
+//! ordinary DNS TTL expiry or deliberate rebinding between registration and
+//! delivery.
+
+use std::net::{IpAddr, Ipv6Addr};
 
 use serde_json::{json, Value};
 use synapse_task_store::{EventFilter, PushConfig, TaskStoreError};
@@ -129,6 +148,70 @@ fn render_config(task_id: &str, cfg: &PushConfig) -> Value {
     })
 }
 
+/// `true` for an IPv6 address in the Unique Local Address range (`fc00::/7`,
+/// RFC 4193) — the IPv6 analogue of IPv4's RFC 1918 private ranges.
+/// Implemented by hand rather than a (still-unstable in `std`) `is_unique_local`
+/// so this doesn't depend on a nightly-only API.
+fn is_ipv6_unique_local(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xfe00) == 0xfc00
+}
+
+/// `true` for an IPv6 address in the link-local unicast range (`fe80::/10`).
+/// Implemented by hand for the same reason as [`is_ipv6_unique_local`].
+fn is_ipv6_unicast_link_local(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xffc0) == 0xfe80
+}
+
+/// Refuses loopback, RFC 1918 private, link-local (including the
+/// `169.254.169.254` cloud metadata address, which falls under IPv4
+/// link-local `169.254.0.0/16`) and IPv6 unique-local ranges, plus the
+/// unspecified address in both families. An IPv4-mapped IPv6 address
+/// (`::ffff:a.b.c.d`) is checked against the same IPv4 rules as its mapped
+/// address, so this cannot be bypassed by writing a blocked IPv4 target in
+/// its IPv6-mapped form.
+///
+/// This is the one authority both the registration-time check (`set`,
+/// literal IPs only) and the delivery-time check (`PushDispatcher`, every
+/// resolved address on every attempt) call — there is exactly one definition
+/// of "blocked address range" in this module.
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || is_ipv6_unique_local(v6)
+                || is_ipv6_unicast_link_local(v6)
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+                })
+        }
+    }
+}
+
+/// Registration-time guard applied by `set`: refuses a `pushNotificationConfig.url`
+/// whose host is already a literal blocked-range IP address (spec-external —
+/// this plan's own SSRF hardening). Deliberately narrow: it never resolves a
+/// hostname (that would make every `set` call a network round trip, and
+/// could not catch rebinding anyway — see the module docs), so a hostname
+/// that resolves privately today passes this check and is caught instead by
+/// `PushDispatcher`'s delivery-time re-resolution, which is the check this
+/// plan's review focus is actually about.
+fn validate_registration_target(url: &str) -> Result<(), GatewayError> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| {
+        GatewayError::BadRequest(format!("invalid pushNotificationConfig.url: {e}"))
+    })?;
+    match parsed.host_str().and_then(|h| h.parse::<IpAddr>().ok()) {
+        Some(ip) if is_blocked_ip(ip) => Err(GatewayError::BadRequest(format!(
+            "pushNotificationConfig.url resolves to a disallowed address ({ip}); \
+             private, loopback, link-local and unique-local targets are refused"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 async fn set(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayError> {
     let task_id = require_task_id(params, "tasks/pushNotificationConfig/set")?;
     let payload = params.get("pushNotificationConfig").ok_or_else(|| {
@@ -143,6 +226,7 @@ async fn set(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayError>
             GatewayError::BadRequest("pushNotificationConfig.url is required".to_string())
         })?
         .to_string();
+    validate_registration_target(&url)?;
     let config_id = payload
         .get("id")
         .and_then(Value::as_str)
@@ -243,3 +327,501 @@ async fn delete(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayErr
         .map_err(|e| map_store_err(&task_id, e))?;
     Ok(Value::Null)
 }
+
+// ===========================================================================
+// Delivery (Task 9): the signed JWT, per-attempt SSRF address checking, and
+// bounded retry. `#[cfg(feature = "server")]` because it needs
+// `synapse_identity::StsSigner` (optional, only pulled in by `server`) and a
+// real `reqwest::Client`; the registration handlers above have no such
+// dependency and stay unconditional.
+// ===========================================================================
+
+#[cfg(feature = "server")]
+mod delivery {
+    use std::collections::{HashMap, HashSet};
+    use std::future::Future;
+    use std::net::{IpAddr, SocketAddr};
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use backon::{ExponentialBuilder, Retryable};
+    use serde_json::json;
+    use synapse_identity::MintTokenParams;
+    use synapse_identity::StsSigner;
+    use synapse_task_store::{EventFilter, PushConfig, TaskState, TaskStore};
+    use tokio::sync::mpsc;
+
+    use super::is_blocked_ip;
+    use crate::telemetry::GatewayMetrics;
+
+    /// Bound on the background dispatch channel (mirrors `LedgerHandle`'s
+    /// `capacity` parameter at `ledger/mod.rs:96`). A full channel drops the
+    /// notification and counts `synapse_a2a_push_attempts_total{outcome="dropped"}`
+    /// rather than ever blocking the caller — see [`PushHandle::notify`].
+    const PUSH_CHANNEL_CAPACITY: usize = 1024;
+
+    /// The audience minted into every push delivery's bearer JWT.
+    const PUSH_JWT_AUDIENCE: &str = "synapse-gateway-push";
+    /// Lifetime of a push delivery's bearer JWT — long enough to outlast the
+    /// retry budget below with room to spare.
+    const PUSH_JWT_TTL_SECS: u64 = 300;
+    /// The header a config's own `auth_token` (A2A's `pushNotificationConfig.token`,
+    /// a caller-supplied shared secret) is carried on. Distinct from the
+    /// `Authorization: Bearer` header, which always carries this gateway's
+    /// own signed JWT — the two serve different receivers' needs: the JWT
+    /// lets a receiver verify the sender's identity against this gateway's
+    /// own JWKS with no shared secret at all; `auth_token`, when the caller
+    /// supplied one at registration, is an additional credential of the
+    /// caller's own choosing.
+    const PUSH_TOKEN_HEADER: &str = "X-A2A-Notification-Token";
+
+    /// Which `EventFilter` bit a firing event corresponds to, and what a
+    /// receiver sees on the wire for it. `Terminal` carries the resulting
+    /// `TaskState` so the delivered body can name it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PushEvent {
+        Terminal(TaskState),
+        InputRequired,
+        Notify,
+    }
+
+    impl PushEvent {
+        fn filter_flag(self) -> EventFilter {
+            match self {
+                Self::Terminal(_) => EventFilter::TERMINAL,
+                Self::InputRequired => EventFilter::INPUT_REQUIRED,
+                Self::Notify => EventFilter::NOTIFY,
+            }
+        }
+
+        fn wire_name(self) -> &'static str {
+            match self {
+                Self::Terminal(_) => "terminal",
+                Self::InputRequired => "input-required",
+                Self::Notify => "notify",
+            }
+        }
+    }
+
+    /// Hosts exempt from [`is_blocked_ip`] at delivery time —
+    /// `SYNAPSE_TASKS_PUSH_ALLOWLIST`, the escape hatch for deployments that
+    /// genuinely need an internal push target. Matched against the URL's
+    /// host string case-insensitively (not against a resolved address), so
+    /// an allowlisted entry names the target the operator intends, not an
+    /// IP that happens to be current today.
+    #[derive(Debug, Clone, Default)]
+    pub struct PushAllowlist(HashSet<String>);
+
+    impl PushAllowlist {
+        /// Parses a comma-separated `SYNAPSE_TASKS_PUSH_ALLOWLIST` from an
+        /// env map, matching this crate's other `*_from_env` helpers (e.g.
+        /// `TaskLimits::from_env`, `tasks/mod.rs:140`). Blank and
+        /// whitespace-only entries are dropped; unset or empty is the empty
+        /// (deny-all-exceptions) allowlist.
+        pub fn from_env(env: &HashMap<String, String>) -> Self {
+            let hosts = env
+                .get("SYNAPSE_TASKS_PUSH_ALLOWLIST")
+                .map(|raw| {
+                    raw.split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            Self(hosts)
+        }
+
+        /// Builds an allowlist directly from host strings (the construction
+        /// tests use, and any future caller that already has a parsed list
+        /// rather than a raw env map).
+        pub fn new(hosts: impl IntoIterator<Item = String>) -> Self {
+            Self(hosts.into_iter().map(|h| h.to_ascii_lowercase()).collect())
+        }
+
+        fn allows(&self, host: &str) -> bool {
+            self.0.contains(&host.to_ascii_lowercase())
+        }
+    }
+
+    /// Resolves a hostname to the addresses it currently answers for.
+    /// Abstracted so delivery can be tested against a resolver that returns
+    /// something other than whatever the test machine's real DNS/hosts file
+    /// says — in particular, a resolver that simulates rebinding (a
+    /// different answer on a later call than an earlier one). Hand-written
+    /// rather than built on the `async-trait` macro so implementing this
+    /// trait never requires a caller (including this crate's own test
+    /// binary) to depend on that crate.
+    pub trait HostResolver: Send + Sync {
+        fn resolve<'a>(
+            &'a self,
+            host: &'a str,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<Vec<IpAddr>>> + Send + 'a>>;
+    }
+
+    /// The production [`HostResolver`]: real DNS (or `/etc/hosts`, via
+    /// `tokio::net::lookup_host`), re-queried on every call — callers
+    /// control re-resolution-per-attempt simply by calling this once per
+    /// attempt, which is exactly what [`attempt_delivery`] does.
+    pub struct SystemResolver;
+
+    impl HostResolver for SystemResolver {
+        fn resolve<'a>(
+            &'a self,
+            host: &'a str,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<Vec<IpAddr>>> + Send + 'a>> {
+            let host = host.to_string();
+            Box::pin(async move {
+                tokio::net::lookup_host((host.as_str(), 0))
+                    .await
+                    .map(|iter| iter.map(|addr| addr.ip()).collect())
+            })
+        }
+    }
+
+    /// Why one delivery attempt failed. [`is_retryable`] is the only place
+    /// that inspects this enum to decide whether `backon` should try again —
+    /// `Blocked` is the one variant that must never be retried: retrying a
+    /// blocked attempt would just re-run the same check (harmless) but
+    /// serves no purpose and would blur the metric between "blocked" and
+    /// "exhausted", so it short-circuits the retry loop instead.
+    #[derive(Debug, thiserror::Error)]
+    enum DeliveryError {
+        #[error("push target blocked by address policy: {0}")]
+        Blocked(String),
+        #[error("resolving push target host failed: {0}")]
+        Resolve(String),
+        #[error("push delivery http error: {0}")]
+        Http(#[from] reqwest::Error),
+        #[error("push delivery received non-success status {0}")]
+        Status(u16),
+        #[error("failed to mint push delivery token: {0}")]
+        Sign(String),
+    }
+
+    fn is_retryable(e: &DeliveryError) -> bool {
+        match e {
+            DeliveryError::Blocked(_) => false,
+            DeliveryError::Resolve(_) => true,
+            DeliveryError::Sign(_) => false,
+            DeliveryError::Http(err) => crate::resilience::is_retryable_reqwest(err),
+            DeliveryError::Status(code) => {
+                let status = reqwest::StatusCode::from_u16(*code)
+                    .unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+                status.is_server_error()
+                    || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            }
+        }
+    }
+
+    /// Resolves `host` (skipping the resolver entirely when it is already an
+    /// IP literal) and, unless `allowlist` exempts it, refuses it if any
+    /// returned address is in a blocked range. Called fresh from inside
+    /// [`attempt_delivery`] on every single retry attempt — never cached
+    /// across attempts — which is what makes this the check that actually
+    /// defeats DNS-rebinding, unlike a registration-time-only check.
+    async fn resolve_checked(
+        host: &str,
+        resolver: &dyn HostResolver,
+        allowlist: &PushAllowlist,
+    ) -> Result<Vec<IpAddr>, DeliveryError> {
+        let ips = match host.parse::<IpAddr>() {
+            Ok(ip) => vec![ip],
+            Err(_) => resolver
+                .resolve(host)
+                .await
+                .map_err(|e| DeliveryError::Resolve(format!("'{host}': {e}")))?,
+        };
+
+        if allowlist.allows(host) {
+            return Ok(ips);
+        }
+
+        match ips.iter().find(|ip| is_blocked_ip(**ip)) {
+            Some(blocked) => Err(DeliveryError::Blocked(format!(
+                "host '{host}' resolves to disallowed address {blocked}"
+            ))),
+            None => Ok(ips),
+        }
+    }
+
+    /// One delivery attempt: re-resolve-and-check `url`'s host, then — only
+    /// if that check passes — build a client pinned to exactly the
+    /// validated address(es) (`resolve_to_addrs`, so the TCP connection this
+    /// attempt makes cannot land anywhere the check above didn't itself
+    /// approve) and POST the signed body. A blocked host never reaches the
+    /// `reqwest::Client::builder()` call at all — no socket is ever opened
+    /// for it.
+    async fn attempt_delivery(
+        url: &reqwest::Url,
+        jwt: &str,
+        push_token: Option<&str>,
+        body: &serde_json::Value,
+        allowlist: &PushAllowlist,
+        resolver: &dyn HostResolver,
+    ) -> Result<(), DeliveryError> {
+        let host = url
+            .host_str()
+            .ok_or_else(|| DeliveryError::Blocked("push url has no host".to_string()))?
+            .to_string();
+        let port = url.port_or_known_default().unwrap_or(80);
+
+        let resolved = resolve_checked(&host, resolver, allowlist).await?;
+        let addrs: Vec<SocketAddr> = resolved
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect();
+
+        let client = reqwest::Client::builder()
+            .resolve_to_addrs(&host, &addrs)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()?;
+
+        let mut req = client.post(url.clone()).bearer_auth(jwt).json(body);
+        if let Some(token) = push_token {
+            req = req.header(PUSH_TOKEN_HEADER, token);
+        }
+
+        let resp = req.send().await?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(DeliveryError::Status(resp.status().as_u16()))
+        }
+    }
+
+    /// Mints the `ES256 at+jwt` bearer a receiver verifies against this
+    /// gateway's own `/.well-known/jwks.json` (`auth.rs`'s `jwks_handler`,
+    /// served from the very same [`StsSigner`]) — deliberately the existing
+    /// STS signer and JWKS endpoint, not a second key or a second endpoint.
+    fn mint_push_jwt(signer: &StsSigner, task_id: &str) -> Result<String, DeliveryError> {
+        let params = MintTokenParams {
+            sub: format!("task:{task_id}"),
+            aud: Some(PUSH_JWT_AUDIENCE.to_string()),
+            tenant: None,
+            scopes: vec!["push".to_string()],
+            agent_id: None,
+            cnf_jkt: None,
+            ttl_secs: PUSH_JWT_TTL_SECS,
+        };
+        signer
+            .mint_access_token(&params)
+            .map(|(jwt, _ttl)| jwt)
+            .map_err(|e| DeliveryError::Sign(e.to_string()))
+    }
+
+    /// Runs one config's delivery to exhaustion (bounded retry with
+    /// backoff, `resilience::Profile::Aggressive`'s already-defined 5
+    /// attempts — reused rather than a second set of magic numbers) and
+    /// records exactly one terminal outcome on
+    /// `synapse_a2a_push_attempts_total{outcome}`: `"success"`, `"blocked"`
+    /// (the SSRF check refused it — recorded once, since `Blocked` is never
+    /// retried), or `"exhausted"` (every retryable attempt failed, or a
+    /// single non-retryable-but-not-blocked failure like a malformed target
+    /// or a 4xx the receiver will not accept on resubmission).
+    async fn deliver_with_retry(
+        task_id: &str,
+        event: PushEvent,
+        cfg: &PushConfig,
+        signer: &StsSigner,
+        allowlist: &PushAllowlist,
+        resolver: &dyn HostResolver,
+        metrics: &GatewayMetrics,
+    ) {
+        let url = match reqwest::Url::parse(&cfg.url) {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::warn!(
+                    task_id,
+                    config_id = %cfg.config_id,
+                    error = %e,
+                    "push config url unparsable at delivery time; refusing"
+                );
+                metrics.push_attempt("blocked");
+                return;
+            }
+        };
+
+        let body = json!({
+            "taskId": task_id,
+            "event": event.wire_name(),
+        });
+
+        let policy = crate::resilience::Profile::Aggressive.policy();
+        let mut builder = ExponentialBuilder::default()
+            .with_max_times(policy.max_attempts.saturating_sub(1) as usize)
+            .with_min_delay(policy.initial_delay)
+            .with_max_delay(policy.max_delay)
+            .with_factor(policy.multiplier);
+        if policy.jitter {
+            builder = builder.with_jitter();
+        }
+
+        let outcome = (|| async {
+            let jwt = mint_push_jwt(signer, task_id)?;
+            attempt_delivery(
+                &url,
+                &jwt,
+                cfg.auth_token.as_deref(),
+                &body,
+                allowlist,
+                resolver,
+            )
+            .await
+        })
+        .retry(builder)
+        .when(is_retryable)
+        .notify(|err: &DeliveryError, dur: Duration| {
+            tracing::warn!(
+                task_id,
+                config_id = %cfg.config_id,
+                error = %err,
+                next_delay_ms = dur.as_millis() as u64,
+                "retrying push delivery",
+            );
+        })
+        .await;
+
+        match outcome {
+            Ok(()) => metrics.push_attempt("success"),
+            Err(DeliveryError::Blocked(reason)) => {
+                tracing::warn!(
+                    task_id,
+                    config_id = %cfg.config_id,
+                    reason,
+                    "push delivery blocked by address policy; no request was sent"
+                );
+                metrics.push_attempt("blocked");
+            }
+            Err(e) => {
+                tracing::warn!(
+                    task_id,
+                    config_id = %cfg.config_id,
+                    error = %e,
+                    "push delivery exhausted its retry budget"
+                );
+                metrics.push_attempt("exhausted");
+            }
+        }
+    }
+
+    struct PushJob {
+        task_id: String,
+        event: PushEvent,
+    }
+
+    /// Fire-and-forget handle returned by [`PushDispatcher::spawn`]. Mirrors
+    /// `LedgerHandle`'s shape (`ledger/mod.rs:96`) on purpose: [`notify`]
+    /// never awaits delivery, so a state transition calling it can never be
+    /// blocked by a slow or down receiver, retries, or backoff.
+    ///
+    /// [`notify`]: PushHandle::notify
+    #[derive(Clone)]
+    pub struct PushHandle {
+        tx: mpsc::Sender<PushJob>,
+        metrics: Arc<GatewayMetrics>,
+    }
+
+    impl PushHandle {
+        /// Enqueues `event` for `task_id`; the background dispatcher loads
+        /// that task's configs, filters to the ones whose `EventFilter`
+        /// includes `event` (so an opted-out subscriber never receives a
+        /// `Notify`, and a terminal/`InputRequired` subscriber never
+        /// receives an event it didn't ask for), and delivers to each
+        /// concurrently. Non-blocking: a full channel drops the
+        /// notification and counts
+        /// `synapse_a2a_push_attempts_total{outcome="dropped"}` rather than
+        /// ever waiting, the same trade `LedgerHandle::enqueue` makes.
+        pub fn notify(&self, task_id: &str, event: PushEvent) {
+            let job = PushJob {
+                task_id: task_id.to_string(),
+                event,
+            };
+            if self.tx.try_send(job).is_err() {
+                self.metrics.push_attempt("dropped");
+            }
+        }
+    }
+
+    /// Spawns the background dispatcher and returns the handle that feeds
+    /// it. Takes the raw `Arc<dyn TaskStore>` (not a `TaskBroker`): delivery
+    /// only ever reads `push_configs`, so it needs nothing else the broker
+    /// offers.
+    pub struct PushDispatcher;
+
+    impl PushDispatcher {
+        /// Production entry point: delivery re-resolves hosts through real
+        /// DNS ([`SystemResolver`]).
+        pub fn spawn(
+            store: Arc<dyn TaskStore>,
+            signer: Arc<StsSigner>,
+            allowlist: PushAllowlist,
+            metrics: Arc<GatewayMetrics>,
+        ) -> PushHandle {
+            Self::spawn_with_resolver(store, signer, allowlist, metrics, Arc::new(SystemResolver))
+        }
+
+        /// Same as [`PushDispatcher::spawn`], with an injectable
+        /// [`HostResolver`] — the seam tests use to simulate DNS rebinding
+        /// (a resolver whose answer differs from registration time to
+        /// delivery time) without depending on real, flaky DNS.
+        pub fn spawn_with_resolver(
+            store: Arc<dyn TaskStore>,
+            signer: Arc<StsSigner>,
+            allowlist: PushAllowlist,
+            metrics: Arc<GatewayMetrics>,
+            resolver: Arc<dyn HostResolver>,
+        ) -> PushHandle {
+            let (tx, mut rx) = mpsc::channel::<PushJob>(PUSH_CHANNEL_CAPACITY);
+            let worker_metrics = metrics.clone();
+
+            tokio::spawn(async move {
+                while let Some(job) = rx.recv().await {
+                    let configs = match store.push_configs(&job.task_id).await {
+                        Ok(configs) => configs,
+                        Err(e) => {
+                            tracing::warn!(
+                                task_id = %job.task_id,
+                                error = %e,
+                                "failed to load push configs for delivery"
+                            );
+                            continue;
+                        }
+                    };
+
+                    let flag = job.event.filter_flag();
+                    for cfg in configs.into_iter().filter(|c| c.events.contains(flag)) {
+                        let signer = signer.clone();
+                        let allowlist = allowlist.clone();
+                        let resolver = resolver.clone();
+                        let metrics = worker_metrics.clone();
+                        let task_id = job.task_id.clone();
+                        let event = job.event;
+                        tokio::spawn(async move {
+                            deliver_with_retry(
+                                &task_id,
+                                event,
+                                &cfg,
+                                signer.as_ref(),
+                                &allowlist,
+                                resolver.as_ref(),
+                                metrics.as_ref(),
+                            )
+                            .await;
+                        });
+                    }
+                }
+                tracing::warn!("push dispatcher background writer stopped");
+            });
+
+            PushHandle { tx, metrics }
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+pub use delivery::{
+    HostResolver, PushAllowlist, PushDispatcher, PushEvent, PushHandle, SystemResolver,
+};

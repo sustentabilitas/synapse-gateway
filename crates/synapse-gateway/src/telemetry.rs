@@ -121,6 +121,10 @@ pub struct GatewayMetrics {
     a2a_tasks_active: Gauge<f64>,
     a2a_task_duration: Histogram<f64>,
     a2a_task_late_frames: Counter<u64>,
+    /// One push-notification delivery's terminal outcome (`success`,
+    /// `blocked`, `exhausted`, `dropped`), for
+    /// `synapse_a2a_push_attempts_total{outcome}` (`tasks/push.rs`, Task 9).
+    a2a_push_attempts: Counter<u64>,
     /// Per-agent active-task count backing `a2a_tasks_active`'s gauge, since
     /// an OTel `Gauge` records an absolute value rather than a delta: this is
     /// the running count the delta is computed against. `task_id` threading
@@ -213,6 +217,7 @@ impl GatewayMetrics {
             a2a_task_late_frames: meter
                 .u64_counter("synapse_a2a_task_late_frames_total")
                 .build(),
+            a2a_push_attempts: meter.u64_counter("synapse_a2a_push_attempts_total").build(),
             active_tasks_by_agent: parking_lot::Mutex::new(HashMap::new()),
         }
     }
@@ -525,6 +530,17 @@ impl GatewayMetrics {
     /// state (spec §5.3), for `synapse_a2a_task_late_frames_total`.
     pub fn task_late_frame(&self) {
         self.a2a_task_late_frames.add(1, &[]);
+    }
+
+    /// One push-notification delivery's terminal outcome — `"success"`,
+    /// `"blocked"` (refused by the SSRF address check, no request sent),
+    /// `"exhausted"` (every retryable attempt failed, or a single
+    /// non-retryable-but-not-blocked failure), or `"dropped"` (the
+    /// dispatcher's bounded channel was full) — for
+    /// `synapse_a2a_push_attempts_total{outcome}`.
+    pub fn push_attempt(&self, outcome: &'static str) {
+        self.a2a_push_attempts
+            .add(1, &[KeyValue::new("outcome", outcome)]);
     }
 
     /// One governed MCP request (`tools/call` or `tools/list` as `tool = "_list"`).
