@@ -41,6 +41,14 @@ pub mod rewrite;
 // feature or on `axum`.
 pub mod push;
 
+// Unconditional, for the same reason again: `EventLog` (spec §5.4, Task 10)
+// depends only on `TaskBroker`'s own passthroughs, `GatewayMetrics` (itself
+// unconditional), `base64`, `chrono` and `serde_json` — none of them gated
+// behind a `tasks-*` backend feature or `axum`. `a2a_proxy.rs`'s own call
+// site is `server`-feature gated, so this is otherwise unused (but still
+// compiled and unit-tested) under `--no-default-features`.
+pub mod events;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;

@@ -34,6 +34,7 @@ use crate::guard::{GuardDecision, GuardEngine, GuardLane};
 use crate::ledger::UsageEntry;
 use crate::quotas::{QuotaCheck, QuotaLease, QuotaSurface, QuotaTarget};
 use crate::server::{stamped_ctx_from_extensions, SharedRequestTraceMeta};
+use crate::tasks::events::EventLog;
 use crate::tasks::machine::{derive_event_from_envelope, NewTask, TaskBroker, UpstreamEvent};
 use crate::tasks::rewrite::{extract_upstream_task_id, rewrite_inbound, rewrite_outbound};
 
@@ -54,6 +55,19 @@ const STREAMING_METHODS: &[&str] = &[
     "message/stream",
     "tasks/sendSubscribe",
     "tasks/resubscribe",
+    "SendStreamingMessage",
+    "SubscribeToTask",
+];
+
+/// The streaming methods that open a *new* stream, treated identically to
+/// `message/send` for task resolution/creation (spec §5.2/§5.6): each needs
+/// a task id to append its SSE frames against in the event log (Task 10).
+/// `tasks/resubscribe` is deliberately excluded — it resumes a stream
+/// already tied to an existing task id rather than opening one, and serving
+/// it from the stored log is Task 11's job, not this one's.
+const STREAM_OPENING_METHODS: &[&str] = &[
+    "message/stream",
+    "tasks/sendSubscribe",
     "SendStreamingMessage",
     "SubscribeToTask",
 ];
@@ -808,7 +822,7 @@ async fn proxy_a2a_agent(
     // task the client never asked for.
     if telemetry.task().is_none() && no_id_present {
         if let Some(broker) = state.gateway.task_broker.as_ref() {
-            if method == "message/send" {
+            if method == "message/send" || STREAM_OPENING_METHODS.contains(&method.as_str()) {
                 if let Some(task) = create_task_after_admission(broker, &agent.id, &tenant).await {
                     state
                         .gateway
@@ -1000,6 +1014,18 @@ async fn proxy_a2a_agent(
         let has_output = snap.guard.has_output(policy);
         let has_output_model_armor = snap.guard.has_output_model_armor(policy);
         let span_for_stream = telemetry.take_span();
+        // Task 10: a stream tied to a task (every `STREAM_OPENING_METHODS`
+        // call, resolved/created above) gets an `EventLog` so
+        // `A2aSseStream` can persist each forwarded frame before the
+        // client observes it. No task (e.g. `TasksMode::Disabled`, or a
+        // method with no task semantics) means no log — frames forward
+        // exactly as before Task 10 ever existed.
+        let task_id_for_stream = telemetry.task().map(|task| task.synapse_id);
+        let event_log_for_stream = task_id_for_stream.as_ref().and_then(|_| {
+            state.gateway.task_broker.as_ref().map(|broker| {
+                Arc::new(EventLog::new(broker.clone(), state.gateway.metrics.clone()))
+            })
+        });
         let finalizer = A2aStreamFinalizer {
             gateway: state.gateway.clone(),
             snap: snap.clone(),
@@ -1022,7 +1048,13 @@ async fn proxy_a2a_agent(
             trace_scope: Some(a2a_scope),
             finalized: false,
         };
-        let sse_stream = A2aSseStream::new(resp.bytes_stream(), rpc_id, finalizer);
+        let sse_stream = A2aSseStream::new(
+            resp.bytes_stream(),
+            rpc_id,
+            finalizer,
+            event_log_for_stream,
+            task_id_for_stream,
+        );
         let mut http_resp = (StatusCode::OK, Body::from_stream(sse_stream)).into_response();
         http_resp.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -1508,7 +1540,15 @@ async fn resolve_existing_task_context(
     let (synapse_id, apply_on_response, is_cancel) = match method {
         "tasks/get" => (extract_request_task_id(params), false, false),
         "tasks/cancel" => (extract_request_task_id(params), true, true),
+        // A stream-opening call (`message/stream` and its
+        // `STREAM_OPENING_METHODS` aliases) is resolved exactly like
+        // `message/send`: Task 10 needs every opened stream tied to a task
+        // id so `EventLog::append_then_forward` has somewhere to append
+        // frames. `tasks/resubscribe` is excluded by construction — it is
+        // not in `STREAM_OPENING_METHODS` — since resuming from a stored
+        // seq is Task 11's job.
         "message/send" => (extract_request_task_id(params), true, false),
+        m if STREAM_OPENING_METHODS.contains(&m) => (extract_request_task_id(params), true, false),
         _ => (None, false, false),
     };
     let Some(synapse_id) = synapse_id else {
@@ -2259,39 +2299,124 @@ fn format_terminal_error_event(
     Bytes::from(format!("data: {payload}\n\n"))
 }
 
+/// One forwardable frame's event-log persistence outcome, paired with the
+/// frame itself so the stream can still forward it (`Ok`) or know which
+/// frame failed to persist (`Err`) once the future resolves.
+type PersistResult = (
+    Bytes,
+    Result<crate::tasks::events::AppendOutcome, GatewayError>,
+);
+
 struct A2aSseStream<S> {
     upstream: Option<S>,
     raw_buf: Vec<u8>,
     queued_steps: VecDeque<QueuedSseStep>,
     in_flight: Option<BoxFuture<'static, AsyncFrameInspection>>,
+    /// Task 10: frames that passed guard inspection (`FrameVerdict::Forward`
+    /// / `AsyncFrameVerdict::Forward`) and are waiting their turn to be
+    /// persisted — see `persist_in_flight` — before reaching `pending_out`.
+    /// Only ever populated when `event_log` is `Some`; otherwise a Forward
+    /// verdict goes straight to `pending_out`, exactly as before Task 10.
+    pending_persist: VecDeque<Bytes>,
+    /// The in-flight `EventLog::append_then_forward` call for the frame at
+    /// the front of `pending_persist`, if any. Polled every iteration of
+    /// `poll_next`'s loop, the same way `in_flight` is.
+    persist_in_flight: Option<BoxFuture<'static, PersistResult>>,
     pending_out: VecDeque<Bytes>,
     rpc_id: Value,
     done: bool,
     finalizer: A2aStreamFinalizer,
+    /// `Some` only when this stream is tied to a brokered task (spec §5.2,
+    /// Task 10's `STREAM_OPENING_METHODS` wiring) — `None` under
+    /// `TasksMode::Disabled` or for a method with no task semantics, in
+    /// which case frames are forwarded without ever being persisted.
+    event_log: Option<Arc<EventLog>>,
+    task_id: Option<String>,
 }
 
 impl<S> A2aSseStream<S> {
-    fn new(upstream: S, rpc_id: Value, finalizer: A2aStreamFinalizer) -> Self {
+    fn new(
+        upstream: S,
+        rpc_id: Value,
+        finalizer: A2aStreamFinalizer,
+        event_log: Option<Arc<EventLog>>,
+        task_id: Option<String>,
+    ) -> Self {
         Self {
             upstream: Some(upstream),
             raw_buf: Vec::new(),
             queued_steps: VecDeque::new(),
             in_flight: None,
+            pending_persist: VecDeque::new(),
+            persist_in_flight: None,
             pending_out: VecDeque::new(),
             rpc_id,
             done: false,
             finalizer,
+            event_log,
+            task_id,
         }
+    }
+
+    /// Routes one forwardable frame to persistence (Task 10, when this
+    /// stream carries an `event_log`) or straight to `pending_out`
+    /// (`TasksMode::Disabled`, or no task resolved for this call —
+    /// byte-identical to pre-Task-10 behavior). Every `FrameVerdict::
+    /// Forward` / `AsyncFrameVerdict::Forward` site in this type must call
+    /// this rather than pushing to `pending_out` directly, so persistence
+    /// can never be bypassed by a future call site that forgets about it.
+    fn queue_forward(&mut self, bytes: Bytes) {
+        match self.event_log.is_some() {
+            true => self.pending_persist.push_back(bytes),
+            false => self.pending_out.push_back(bytes),
+        }
+    }
+
+    /// Spawns the persistence future for the frame at the front of
+    /// `pending_persist`. Only called when `persist_in_flight` is `None`
+    /// and `pending_persist` is non-empty, so frames are persisted (and
+    /// therefore forwarded) strictly in arrival order, one at a time.
+    fn spawn_persist(&mut self, frame: Bytes) {
+        let (Some(event_log), Some(task_id)) = (self.event_log.clone(), self.task_id.clone())
+        else {
+            // Defensive only: `queue_forward` never populates
+            // `pending_persist` unless `event_log` (and, by construction,
+            // `task_id`) is `Some`.
+            self.pending_out.push_back(frame);
+            return;
+        };
+        self.persist_in_flight = Some(Box::pin(async move {
+            let outcome = event_log.append_then_forward(&task_id, &frame).await;
+            (frame, outcome)
+        }));
     }
 
     fn abort_with_upstream_error(&mut self, message: &str) {
         self.raw_buf.clear();
         self.queued_steps.clear();
+        self.pending_persist.clear();
         self.in_flight = None;
+        self.persist_in_flight = None;
         self.upstream = None;
         self.done = true;
         self.finalizer.finalize("upstream_error", "error");
         let ev = format_terminal_error_event(&self.rpc_id, -32003, message, None);
+        self.pending_out.push_back(ev);
+    }
+
+    /// Task 10: `TasksMode::Broker`'s append-failure path (spec §5.4) —
+    /// fails the stream with JSON-RPC `-32002` rather than let the client
+    /// observe a frame the store never durably recorded.
+    fn abort_with_task_log_failure(&mut self, message: &str) {
+        self.raw_buf.clear();
+        self.queued_steps.clear();
+        self.pending_persist.clear();
+        self.in_flight = None;
+        self.persist_in_flight = None;
+        self.upstream = None;
+        self.done = true;
+        self.finalizer.finalize("upstream_error", "error");
+        let ev = format_terminal_error_event(&self.rpc_id, -32002, message, None);
         self.pending_out.push_back(ev);
     }
 
@@ -2336,7 +2461,7 @@ impl<S> A2aSseStream<S> {
                     delimiter,
                 ) {
                     FrameVerdict::Forward(bytes) => {
-                        self.pending_out.push_back(bytes);
+                        self.queue_forward(bytes);
                         consumed += raw_total;
                         search_from = 0;
                     }
@@ -2393,7 +2518,7 @@ impl<S> A2aSseStream<S> {
                 .finalizer
                 .inspect_frame(&self.rpc_id, None, trimmed, b"\n\n")
             {
-                FrameVerdict::Forward(bytes) => self.pending_out.push_back(bytes),
+                FrameVerdict::Forward(bytes) => self.queue_forward(bytes),
                 FrameVerdict::Block(err_frame) => {
                     self.finalizer.finalize("blocked", "blocked");
                     self.pending_out.push_back(err_frame);
@@ -2444,6 +2569,33 @@ where
                 return Poll::Ready(Some(Ok(next_bytes)));
             }
 
+            // Task 10: persist-then-forward. A frame already queued for
+            // persistence must finish (or fail) its append before anything
+            // else in this stream makes progress — in particular, before
+            // the *next* queued frame starts its own append — so frames
+            // reach the store, and therefore `pending_out`, strictly in
+            // arrival order.
+            if let Some(ref mut fut) = this.persist_in_flight {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready((frame, outcome)) => {
+                        this.persist_in_flight = None;
+                        match outcome {
+                            Ok(_) => this.pending_out.push_back(frame),
+                            Err(err) => this.abort_with_task_log_failure(&err.to_string()),
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if this.persist_in_flight.is_none() {
+                if let Some(frame) = this.pending_persist.pop_front() {
+                    this.spawn_persist(frame);
+                    continue;
+                }
+            }
+
             if let Some(ref mut fut) = this.in_flight {
                 match fut.as_mut().poll(cx) {
                     Poll::Pending => return Poll::Pending,
@@ -2460,7 +2612,7 @@ where
                         }
                         match insp.verdict {
                             AsyncFrameVerdict::Forward(bytes) => {
-                                this.pending_out.push_back(bytes);
+                                this.queue_forward(bytes);
                             }
                             AsyncFrameVerdict::Block {
                                 bytes,
@@ -2651,6 +2803,8 @@ mod tests {
             futures::stream::empty::<Result<Bytes, std::io::Error>>(),
             json!(1),
             multi_finalizer,
+            None,
+            None,
         );
         multi_sse.feed_chunk(
             b"event: a\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\ndata: partial",
@@ -2688,6 +2842,8 @@ mod tests {
             futures::stream::empty::<Result<Bytes, std::io::Error>>(),
             json!(99),
             trickle_finalizer,
+            None,
+            None,
         );
         let slice_64 = [b'x'; 64];
         let total_slices = (MAX_SSE_FRAME_BYTES / 64) + 1;
@@ -2734,7 +2890,7 @@ mod tests {
 
         let huge = Bytes::from(vec![b'a'; MAX_SSE_FRAME_BYTES + 128]);
         let upstream = futures::stream::iter(vec![Ok::<_, std::io::Error>(huge)]);
-        let mut sse = A2aSseStream::new(upstream, json!(42), finalizer);
+        let mut sse = A2aSseStream::new(upstream, json!(42), finalizer, None, None);
 
         let mut collected = Vec::new();
         while let Some(Ok(chunk)) = sse.next().await {
@@ -2805,7 +2961,7 @@ mod tests {
         );
         let upstream =
             futures::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(tail_frame))]);
-        let mut sse = A2aSseStream::new(upstream, json!(1), finalizer);
+        let mut sse = A2aSseStream::new(upstream, json!(1), finalizer, None, None);
         let mut out = Vec::new();
         while let Some(Ok(c)) = sse.next().await {
             out.extend_from_slice(&c);
@@ -2840,7 +2996,7 @@ mod tests {
             };
             let pending_upstream = futures::stream::pending::<Result<Bytes, std::io::Error>>();
             let _dropped_stream =
-                A2aSseStream::new(pending_upstream, json!(2), disconnect_finalizer);
+                A2aSseStream::new(pending_upstream, json!(2), disconnect_finalizer, None, None);
         }
 
         for _ in 0..100 {

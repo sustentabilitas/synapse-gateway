@@ -121,6 +121,11 @@ pub struct GatewayMetrics {
     a2a_tasks_active: Gauge<f64>,
     a2a_task_duration: Histogram<f64>,
     a2a_task_late_frames: Counter<u64>,
+    /// A task event-log append dropped rather than persisted, for
+    /// `synapse_a2a_task_writes_dropped_total` (`tasks/events.rs`, Task 10).
+    /// Only ever incremented in `TasksMode::Mirror`: `Broker` fails the
+    /// stream instead of dropping (spec §5.4).
+    a2a_task_writes_dropped: Counter<u64>,
     /// One push-notification delivery's terminal outcome (`success`,
     /// `blocked`, `exhausted`, `dropped`), for
     /// `synapse_a2a_push_attempts_total{outcome}` (`tasks/push.rs`, Task 9).
@@ -216,6 +221,9 @@ impl GatewayMetrics {
             a2a_task_duration: seconds_histogram(meter, "synapse_a2a_task_duration_seconds"),
             a2a_task_late_frames: meter
                 .u64_counter("synapse_a2a_task_late_frames_total")
+                .build(),
+            a2a_task_writes_dropped: meter
+                .u64_counter("synapse_a2a_task_writes_dropped_total")
                 .build(),
             a2a_push_attempts: meter.u64_counter("synapse_a2a_push_attempts_total").build(),
             active_tasks_by_agent: parking_lot::Mutex::new(HashMap::new()),
@@ -530,6 +538,13 @@ impl GatewayMetrics {
     /// state (spec §5.3), for `synapse_a2a_task_late_frames_total`.
     pub fn task_late_frame(&self) {
         self.a2a_task_late_frames.add(1, &[]);
+    }
+
+    /// A task event-log append that was dropped rather than persisted
+    /// (`TasksMode::Mirror` only — spec §5.4), for
+    /// `synapse_a2a_task_writes_dropped_total`.
+    pub fn task_write_dropped(&self) {
+        self.a2a_task_writes_dropped.add(1, &[]);
     }
 
     /// One push-notification delivery's terminal outcome — `"success"`,

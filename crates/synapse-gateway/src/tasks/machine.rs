@@ -26,7 +26,9 @@ use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
 
-use synapse_task_store::{PushConfig, TaskRecord, TaskState, TaskStore, TaskStoreError};
+use synapse_task_store::{
+    NewTaskEvent, PushConfig, TaskEvent, TaskRecord, TaskState, TaskStore, TaskStoreError,
+};
 
 use super::{TaskLimits, TasksMode};
 
@@ -348,6 +350,29 @@ impl TaskBroker {
         config_id: &str,
     ) -> Result<bool, TaskStoreError> {
         self.store.delete_push_config(task_id, config_id).await
+    }
+
+    /// Appends one entry to a task's event log, returning the seq the store
+    /// allocated for it. Same passthrough rationale as `mark_degraded`/
+    /// `set_push_config`: `tasks::events::EventLog` (Task 10) must never
+    /// need the underlying `Arc<dyn TaskStore>` directly.
+    pub async fn append_event(
+        &self,
+        task_id: &str,
+        event: &NewTaskEvent,
+    ) -> Result<u64, TaskStoreError> {
+        self.store.append_event(task_id, event).await
+    }
+
+    /// Reads a task's event log after `after_seq`. Same passthrough
+    /// rationale as `append_event`.
+    pub async fn read_events(
+        &self,
+        task_id: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<TaskEvent>, TaskStoreError> {
+        self.store.read_events(task_id, after_seq, limit).await
     }
 
     pub async fn create(&self, spec: NewTask) -> Result<TaskRecord, TaskStoreError> {
