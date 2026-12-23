@@ -182,12 +182,47 @@ pub struct NewTask {
 /// against any backend — including, under `--no-default-features`, none of the
 /// compiled-in ones, as long as the caller supplies some `TaskStore`
 /// implementation reachable from that build.
+/// Fired by `TaskBroker::apply` on exactly the two state-driven push events —
+/// entering a terminal state, entering `InputRequired` — from the single
+/// choke point every transition path (guard-blocked, quota-denied,
+/// upstream-unavailable, and every derived-frame transition alike) already
+/// goes through. Any later task's own dispatch worker (the plan names Task
+/// 16) inherits this wiring for free rather than needing its own call site.
+///
+/// Declared here, unconditional, rather than naming `crate::tasks::push`'s
+/// `PushHandle`/`PushEvent` directly: those live behind
+/// `#[cfg(feature = "server")]` (delivery needs `synapse_identity::StsSigner`
+/// and a real `reqwest::Client`), while `TaskBroker` is this crate's core API
+/// and must keep building under `--no-default-features`. `PushHandle`
+/// implements this trait (`tasks/push.rs`) so a caller holding one can pass
+/// it to `TaskBroker::with_push_notifier` without this module ever naming a
+/// gated type — and without `TaskBroker` carrying a feature-gated field.
+pub trait PushNotifier: Send + Sync {
+    /// A task entered `state`, which is terminal (`state.is_terminal()`).
+    fn notify_terminal(&self, task_id: &str, state: TaskState);
+    /// A task entered `TaskState::InputRequired`.
+    fn notify_input_required(&self, task_id: &str);
+}
+
 pub struct TaskBroker {
     store: Arc<dyn TaskStore>,
     mode: TasksMode,
     limits: TaskLimits,
     late_frames: AtomicU64,
     unparseable_frames: AtomicU64,
+    /// Wired by `with_push_notifier`; `None` whenever nothing constructed a
+    /// push dispatcher (every build without `feature = "server"`, and every
+    /// test in this plan that predates Task 9 or doesn't exercise push
+    /// delivery) — `apply` simply skips the notification in that case.
+    push_notifier: Option<Arc<dyn PushNotifier>>,
+    /// `SYNAPSE_TASKS_PUSH_ALLOWLIST` (`Config::tasks_push_allowlist`, parsed
+    /// and validated at boot), consulted by both the registration-time check
+    /// in `tasks/push.rs`'s `set` (via `push_allowlist()`) and the
+    /// delivery-time check in `PushDispatcher` (via `with_push_allowlist`,
+    /// wrapped into that module's own `PushAllowlist`) — the same list, so
+    /// an allowlisted internal target is actually registrable, not merely
+    /// accepted by delivery after being refused at registration.
+    push_allowlist: Vec<String>,
 }
 
 impl TaskBroker {
@@ -198,7 +233,32 @@ impl TaskBroker {
             limits,
             late_frames: AtomicU64::new(0),
             unparseable_frames: AtomicU64::new(0),
+            push_notifier: None,
+            push_allowlist: Vec::new(),
         }
+    }
+
+    /// Attaches the push notifier (in production, Task 9's `PushHandle`)
+    /// `apply` fires on entering a terminal state or `InputRequired`.
+    /// Builder-style so every caller that never wires push delivery pays
+    /// nothing (the field stays `None`, and `apply` skips the check).
+    pub fn with_push_notifier(mut self, notifier: Arc<dyn PushNotifier>) -> Self {
+        self.push_notifier = Some(notifier);
+        self
+    }
+
+    /// Attaches `SYNAPSE_TASKS_PUSH_ALLOWLIST` (see the field doc above).
+    pub fn with_push_allowlist(mut self, allowlist: Vec<String>) -> Self {
+        self.push_allowlist = allowlist;
+        self
+    }
+
+    /// The allowlist `tasks/push.rs`'s registration-time check consults —
+    /// the same list `with_push_allowlist` attached, so it can never drift
+    /// from what the delivery-time check (built from the same
+    /// `Config::tasks_push_allowlist`) honors.
+    pub fn push_allowlist(&self) -> &[String] {
+        &self.push_allowlist
     }
 
     pub fn mode(&self) -> TasksMode {
@@ -363,7 +423,10 @@ impl TaskBroker {
             (Ok(to), ev) => {
                 let reason = failure_reason_for(&ev);
                 match self.store.transition(task_id, to, reason).await {
-                    Ok(updated) => Ok(updated),
+                    Ok(updated) => {
+                        self.notify_push(task_id, updated.state);
+                        Ok(updated)
+                    }
                     Err(TaskStoreError::TerminalState { .. }) => {
                         self.absorb_late_frame(task_id, "raced a concurrent terminal transition")
                             .await
@@ -375,6 +438,24 @@ impl TaskBroker {
                 self.absorb_late_frame(task_id, "arrived after a terminal state")
                     .await
             }
+        }
+    }
+
+    /// Fires `push_notifier`, if one is attached, for exactly the two
+    /// state-driven push events — called only from `apply`'s successful-
+    /// transition arm (never for an absorbed late frame or an unparseable
+    /// frame, neither of which is a real transition). A no-op whenever
+    /// `push_notifier` is `None` (every build without `feature = "server"`
+    /// and every caller that never wired one), so this is always safe to
+    /// call unconditionally.
+    fn notify_push(&self, task_id: &str, state: TaskState) {
+        let Some(notifier) = self.push_notifier.as_ref() else {
+            return;
+        };
+        if state.is_terminal() {
+            notifier.notify_terminal(task_id, state);
+        } else if state == TaskState::InputRequired {
+            notifier.notify_input_required(task_id);
         }
     }
 
@@ -407,7 +488,124 @@ impl TaskBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parking_lot::Mutex;
     use serde_json::json;
+    use synapse_task_store::memory::MemoryTaskStore;
+
+    /// Captures every `PushNotifier` call `TaskBroker::apply` makes, for
+    /// asserting exactly-once delivery wiring without needing Task 9's real
+    /// `PushHandle` (which lives behind `feature = "server"` and this
+    /// module must keep testable without it).
+    #[derive(Default)]
+    struct SpyNotifier {
+        terminal: Mutex<Vec<(String, TaskState)>>,
+        input_required: Mutex<Vec<String>>,
+    }
+
+    impl PushNotifier for SpyNotifier {
+        fn notify_terminal(&self, task_id: &str, state: TaskState) {
+            self.terminal.lock().push((task_id.to_string(), state));
+        }
+
+        fn notify_input_required(&self, task_id: &str) {
+            self.input_required.lock().push(task_id.to_string());
+        }
+    }
+
+    fn test_broker_with_notifier() -> (TaskBroker, Arc<SpyNotifier>) {
+        let store: Arc<dyn TaskStore> = Arc::new(MemoryTaskStore::new());
+        let spy = Arc::new(SpyNotifier::default());
+        let broker = TaskBroker::new(store, TasksMode::Mirror, TaskLimits::default())
+            .with_push_notifier(spy.clone());
+        (broker, spy)
+    }
+
+    /// Proves `TaskBroker::apply` fires the attached `PushNotifier` on
+    /// exactly the two state-driven push events — entering a terminal
+    /// state, entering `InputRequired` — and only then: not on an ordinary
+    /// non-matching transition, and not on a late frame absorbed after the
+    /// task is already terminal (which must never double-fire the terminal
+    /// notification it already sent).
+    #[tokio::test]
+    async fn apply_fires_push_notifier_on_terminal_and_input_required_only() {
+        let (broker, spy) = test_broker_with_notifier();
+        let record = broker
+            .create(NewTask {
+                agent_id: "agent".into(),
+                tenant: "tenant".into(),
+                workspace: None,
+                user: None,
+                context_id: None,
+            })
+            .await
+            .unwrap();
+        let task_id = record.task_id;
+
+        // Entering InputRequired fires notify_input_required, not notify_terminal.
+        broker
+            .apply(&task_id, UpstreamEvent::Frame(TaskState::InputRequired))
+            .await
+            .unwrap();
+        assert_eq!(*spy.input_required.lock(), vec![task_id.clone()]);
+        assert!(spy.terminal.lock().is_empty());
+
+        // An ordinary non-matching transition fires neither.
+        broker
+            .apply(&task_id, UpstreamEvent::Frame(TaskState::Working))
+            .await
+            .unwrap();
+        assert_eq!(spy.input_required.lock().len(), 1);
+        assert!(spy.terminal.lock().is_empty());
+
+        // Entering a terminal state fires notify_terminal exactly once.
+        broker
+            .apply(&task_id, UpstreamEvent::Frame(TaskState::Completed))
+            .await
+            .unwrap();
+        assert_eq!(
+            *spy.terminal.lock(),
+            vec![(task_id.clone(), TaskState::Completed)]
+        );
+
+        // A late frame arriving after terminal is absorbed, not a real
+        // transition — it must not double-fire the terminal notification.
+        broker
+            .apply(&task_id, UpstreamEvent::Frame(TaskState::Completed))
+            .await
+            .unwrap();
+        assert_eq!(
+            spy.terminal.lock().len(),
+            1,
+            "a late frame after terminal must not re-fire the push notifier"
+        );
+        assert_eq!(broker.late_frame_count(), 1);
+    }
+
+    /// With no notifier attached (the default — every build without
+    /// `feature = "server"`, and every caller that never opted in),
+    /// `apply` must still drive the state machine normally; the notifier
+    /// hook must be purely additive.
+    #[tokio::test]
+    async fn apply_without_a_push_notifier_still_transitions_normally() {
+        let store: Arc<dyn TaskStore> = Arc::new(MemoryTaskStore::new());
+        let broker = TaskBroker::new(store, TasksMode::Mirror, TaskLimits::default());
+        let record = broker
+            .create(NewTask {
+                agent_id: "agent".into(),
+                tenant: "tenant".into(),
+                workspace: None,
+                user: None,
+                context_id: None,
+            })
+            .await
+            .unwrap();
+
+        let updated = broker
+            .apply(&record.task_id, UpstreamEvent::Frame(TaskState::Completed))
+            .await
+            .unwrap();
+        assert_eq!(updated.state, TaskState::Completed);
+    }
 
     #[test]
     fn next_state_is_total_over_every_state_event_pair() {

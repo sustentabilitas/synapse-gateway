@@ -58,6 +58,16 @@ impl Match for MethodIs {
 /// methods are gateway-owned state, not Disabled-vs-Mirror behavior, so
 /// every test in this file uses Mirror mode.
 async fn build_gateway() -> Arc<Gateway> {
+    build_gateway_with_push_allowlist(Vec::new()).await
+}
+
+/// Same as `build_gateway`, with the broker's `SYNAPSE_TASKS_PUSH_ALLOWLIST`
+/// (`TaskBroker::with_push_allowlist`) set to `allowlist` — the seam
+/// `registration_refuses_private_address_targets`'s sibling test
+/// (`registration_allows_an_allowlisted_private_address_target`) uses to
+/// prove `set`'s registration-time check actually honors the same list the
+/// delivery-time check does.
+async fn build_gateway_with_push_allowlist(allowlist: Vec<String>) -> Arc<Gateway> {
     let routes = RouteTable::from_toml_str("[routes.\"dummy\"]\nlegs = []").unwrap();
     let catalog = Catalog::build(
         &HashMap::new(),
@@ -75,11 +85,10 @@ async fn build_gateway() -> Arc<Gateway> {
 
     let store: Arc<dyn TaskStore> =
         Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
-    let broker = Arc::new(TaskBroker::new(
-        store,
-        TasksMode::Mirror,
-        TaskLimits::default(),
-    ));
+    let broker = Arc::new(
+        TaskBroker::new(store, TasksMode::Mirror, TaskLimits::default())
+            .with_push_allowlist(allowlist),
+    );
 
     let gateway = Gateway::builder()
         .routes(routes)
@@ -835,6 +844,64 @@ async fn registration_refuses_private_address_targets() {
             "an error response for {target} must carry no result: {body:?}"
         );
     }
+}
+
+/// The allowlist's one job is letting a deployment that genuinely needs an
+/// internal push target actually use one — which requires the
+/// registration-time check to honor it too, not just the delivery-time
+/// check. Without this, `SYNAPSE_TASKS_PUSH_ALLOWLIST` would be a knob that
+/// only ever matters after a `set` call has already been refused, i.e.
+/// never reachable at all.
+#[tokio::test]
+async fn registration_allows_an_allowlisted_private_address_target() {
+    let upstream = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/a2a"))
+        .and(MethodIs("message/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "id": "upstream-1", "status": { "state": "working" } }
+        })))
+        .mount(&upstream)
+        .await;
+
+    let gw = build_gateway_with_push_allowlist(vec!["10.0.0.1".to_string()]).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let task_id = create_task(app.clone(), "worker").await;
+
+    // Same literal private address `registration_refuses_private_address_targets`
+    // proves is refused by default — but this time the host is allowlisted.
+    let (status, body) = post_a2a(
+        app,
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "set-1",
+            "method": "tasks/pushNotificationConfig/set",
+            "params": {
+                "taskId": task_id,
+                "pushNotificationConfig": { "url": "http://10.0.0.1/hook" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an allowlisted private target must be registrable: {body:?}"
+    );
+    assert!(
+        body.get("error").is_none(),
+        "set must succeed for an allowlisted target: {body:?}"
+    );
+    assert_eq!(
+        body["result"]["pushNotificationConfig"]["url"],
+        "http://10.0.0.1/hook"
+    );
 }
 
 /// Review Focus #4: a host that resolves publicly (or simply isn't a

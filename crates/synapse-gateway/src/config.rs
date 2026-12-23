@@ -27,6 +27,17 @@ pub struct Config {
     pub tasks_dsn: Option<String>,
     /// §5.6 duration/limit knobs consumed by `TaskBroker::new` (Task 5).
     pub tasks_limits: crate::tasks::TaskLimits,
+    /// `SYNAPSE_TASKS_PUSH_ALLOWLIST` (Task 9) — hosts exempt from the push
+    /// delivery SSRF address check (`tasks/push.rs`'s `PushDispatcher`),
+    /// comma-separated, lowercased. Parsed and validated here rather than
+    /// inside `tasks/push.rs` at delivery time: every other `SYNAPSE_TASKS_*`
+    /// setting is parsed and validated at boot in this module, and this is
+    /// the one setting whose entire purpose is relaxing a security control —
+    /// a malformed or typo'd entry failing silently at delivery time (quietly
+    /// never matching anything) is exactly the failure mode that must not
+    /// happen here. Unset or empty is the empty (deny-all-exceptions)
+    /// allowlist, which is the common case and is not an error.
+    pub tasks_push_allowlist: Vec<String>,
     pub ai_task_types_path: String,
     pub harnesses_path: String,
     pub config_watch: bool,
@@ -262,6 +273,37 @@ fn parse_task_backend(raw: &str) -> anyhow::Result<TaskBackend> {
             anyhow::bail!("unknown SYNAPSE_TASKS_BACKEND '{name}' (compiled-in: {compiled})")
         }
     }
+}
+
+/// Parses `SYNAPSE_TASKS_PUSH_ALLOWLIST` into lowercased host entries,
+/// failing loudly (rather than silently dropping) on a blank entry — the
+/// classic symptom of a stray comma (`"a,,b"` or a trailing `"a,"`) — since
+/// this setting exists to relax a security control and a config typo here
+/// must not resolve to "quietly matches nothing."
+fn parse_tasks_push_allowlist(env: &HashMap<String, String>) -> anyhow::Result<Vec<String>> {
+    let Some(raw) = env
+        .get("SYNAPSE_TASKS_PUSH_ALLOWLIST")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(Vec::new());
+    };
+
+    raw.split(',')
+        .map(|entry| {
+            let host = entry.trim();
+            anyhow::ensure!(
+                !host.is_empty(),
+                "SYNAPSE_TASKS_PUSH_ALLOWLIST must not contain an empty entry \
+                 (check for a stray or trailing comma): '{raw}'"
+            );
+            anyhow::ensure!(
+                !host.chars().any(char::is_whitespace),
+                "SYNAPSE_TASKS_PUSH_ALLOWLIST entry '{host}' must not contain whitespace"
+            );
+            Ok(host.to_ascii_lowercase())
+        })
+        .collect()
 }
 
 /// What to do when a route table references a provider this process cannot build —
@@ -734,6 +776,7 @@ impl Config {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let tasks_limits = crate::tasks::TaskLimits::from_env(env)?;
+        let tasks_push_allowlist = parse_tasks_push_allowlist(env)?;
         Ok(Self {
             addr: get_or("SYNAPSE_ADDR", "0.0.0.0:8080"),
             metrics_addr: get_or("SYNAPSE_METRICS_ADDR", "0.0.0.0:9090"),
@@ -753,6 +796,7 @@ impl Config {
             tasks_backend,
             tasks_dsn,
             tasks_limits,
+            tasks_push_allowlist,
             ai_task_types_path: get_or("SYNAPSE_AI_TASK_TYPES_PATH", "config/ai_task_types.toml"),
             harnesses_path: get_or("SYNAPSE_HARNESSES_PATH", "config/harnesses.toml"),
             config_watch,
@@ -1507,6 +1551,71 @@ mod tests {
         assert_eq!(defaults.max_events_per_task, 10_000);
         assert_eq!(defaults.event_retention, Duration::from_secs(604_800));
         assert_eq!(defaults.approval_ttl, Duration::from_secs(86_400));
+    }
+
+    #[test]
+    fn tasks_push_allowlist_defaults_to_empty() {
+        let defaults = Config::from_env_map(&env(&[])).unwrap();
+        assert_eq!(defaults.tasks_push_allowlist, Vec::<String>::new());
+
+        // An explicitly empty value is the same as unset, not an error.
+        let explicit_empty =
+            Config::from_env_map(&env(&[("SYNAPSE_TASKS_PUSH_ALLOWLIST", "")])).unwrap();
+        assert_eq!(explicit_empty.tasks_push_allowlist, Vec::<String>::new());
+    }
+
+    #[test]
+    fn tasks_push_allowlist_parses_comma_separated_hosts_lowercased() {
+        let cfg = Config::from_env_map(&env(&[(
+            "SYNAPSE_TASKS_PUSH_ALLOWLIST",
+            "Internal.Example.Corp, 10.0.0.5",
+        )]))
+        .unwrap();
+        assert_eq!(
+            cfg.tasks_push_allowlist,
+            vec!["internal.example.corp".to_string(), "10.0.0.5".to_string()]
+        );
+    }
+
+    #[test]
+    fn tasks_push_allowlist_rejects_a_blank_entry_from_a_stray_comma() {
+        // A malformed/typo'd entry on this security-relaxing setting must
+        // fail loudly at boot, not silently drop the entry and leave the
+        // allowlist quietly matching less than the operator intended.
+        let err = Config::from_env_map(&env(&[(
+            "SYNAPSE_TASKS_PUSH_ALLOWLIST",
+            "internal.example.corp,,10.0.0.5",
+        )]))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SYNAPSE_TASKS_PUSH_ALLOWLIST"),
+            "unexpected error: {err}"
+        );
+
+        let trailing_comma = Config::from_env_map(&env(&[(
+            "SYNAPSE_TASKS_PUSH_ALLOWLIST",
+            "internal.example.corp,",
+        )]))
+        .unwrap_err();
+        assert!(
+            trailing_comma
+                .to_string()
+                .contains("SYNAPSE_TASKS_PUSH_ALLOWLIST"),
+            "unexpected error: {trailing_comma}"
+        );
+    }
+
+    #[test]
+    fn tasks_push_allowlist_rejects_whitespace_inside_an_entry() {
+        let err = Config::from_env_map(&env(&[(
+            "SYNAPSE_TASKS_PUSH_ALLOWLIST",
+            "internal example.corp",
+        )]))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SYNAPSE_TASKS_PUSH_ALLOWLIST"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

@@ -21,14 +21,17 @@
 //! The registration-time check (`validate_registration_target`) only parses
 //! the URL's host as an IP literal and refuses it outright if it names a
 //! private/loopback/link-local/unique-local address — it never resolves a
-//! hostname, and it carries no `SYNAPSE_TASKS_PUSH_ALLOWLIST` escape hatch
-//! (that would require threading an allowlist through `TaskBroker`'s call
-//! site in `a2a_proxy.rs`, outside this task's scope). The delivery-time
-//! check below is the one that matters per this plan's review focus: it
-//! re-resolves the host fresh on *every* attempt and is the one that honors
-//! the allowlist, because a registration-time-only check is defeated by
-//! ordinary DNS TTL expiry or deliberate rebinding between registration and
-//! delivery.
+//! hostname. Both it and the delivery-time check honor
+//! `SYNAPSE_TASKS_PUSH_ALLOWLIST` (`Config::tasks_push_allowlist`, parsed
+//! and validated at boot in `config.rs`, reached here through
+//! `TaskBroker::push_allowlist()`) against the *same* list, so a deployment
+//! that genuinely needs an internal push target can actually register one —
+//! an allowlist a caller cannot register against is useless for the one
+//! thing it exists for. The delivery-time check is still the one that
+//! matters per this plan's review focus: it re-resolves the host fresh on
+//! *every* attempt, which is what actually defeats ordinary DNS TTL expiry
+//! or deliberate rebinding between registration and delivery — the
+//! registration-time check only ever sees the URL as written, once.
 
 use std::net::{IpAddr, Ipv6Addr};
 
@@ -191,22 +194,42 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// `true` if `host` (the URL authority's host, compared case-insensitively)
+/// is in `allowlist` — the same operation both the registration-time check
+/// below and the delivery-time check (`PushDispatcher`'s `PushAllowlist`)
+/// perform, kept as one function so there is exactly one definition of
+/// "allowlisted" in this module, the same way `is_blocked_ip` is the one
+/// definition of "blocked range." A linear scan is intentional: this list is
+/// operator-configured (`SYNAPSE_TASKS_PUSH_ALLOWLIST`), not request-sized.
+fn allowlist_permits(allowlist: &[String], host: &str) -> bool {
+    allowlist.iter().any(|h| h.eq_ignore_ascii_case(host))
+}
+
 /// Registration-time guard applied by `set`: refuses a `pushNotificationConfig.url`
 /// whose host is already a literal blocked-range IP address (spec-external —
-/// this plan's own SSRF hardening). Deliberately narrow: it never resolves a
-/// hostname (that would make every `set` call a network round trip, and
-/// could not catch rebinding anyway — see the module docs), so a hostname
-/// that resolves privately today passes this check and is caught instead by
+/// this plan's own SSRF hardening), *unless* that host is in `allowlist`
+/// (`TaskBroker::push_allowlist()`, sourced from the same
+/// `Config::tasks_push_allowlist` the delivery-time check is built from — see
+/// the module docs for why both checks must honor the same list). Deliberately
+/// narrow on the non-allowlisted path: it never resolves a hostname (that
+/// would make every `set` call a network round trip, and could not catch
+/// rebinding anyway — see the module docs), so a hostname that resolves
+/// privately today passes this check and is caught instead by
 /// `PushDispatcher`'s delivery-time re-resolution, which is the check this
 /// plan's review focus is actually about.
-fn validate_registration_target(url: &str) -> Result<(), GatewayError> {
+fn validate_registration_target(url: &str, allowlist: &[String]) -> Result<(), GatewayError> {
     let parsed = reqwest::Url::parse(url).map_err(|e| {
         GatewayError::BadRequest(format!("invalid pushNotificationConfig.url: {e}"))
     })?;
-    match parsed.host_str().and_then(|h| h.parse::<IpAddr>().ok()) {
+    let host = parsed.host_str();
+    if host.is_some_and(|h| allowlist_permits(allowlist, h)) {
+        return Ok(());
+    }
+    match host.and_then(|h| h.parse::<IpAddr>().ok()) {
         Some(ip) if is_blocked_ip(ip) => Err(GatewayError::BadRequest(format!(
             "pushNotificationConfig.url resolves to a disallowed address ({ip}); \
-             private, loopback, link-local and unique-local targets are refused"
+             private, loopback, link-local and unique-local targets are refused \
+             unless the host is in SYNAPSE_TASKS_PUSH_ALLOWLIST"
         ))),
         _ => Ok(()),
     }
@@ -226,7 +249,7 @@ async fn set(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayError>
             GatewayError::BadRequest("pushNotificationConfig.url is required".to_string())
         })?
         .to_string();
-    validate_registration_target(&url)?;
+    validate_registration_target(&url, broker.push_allowlist())?;
     let config_id = payload
         .get("id")
         .and_then(Value::as_str)
@@ -742,6 +765,20 @@ mod delivery {
             if self.tx.try_send(job).is_err() {
                 self.metrics.push_attempt("dropped");
             }
+        }
+    }
+
+    /// Lets `TaskBroker::apply` (`machine.rs`, unconditional) fire delivery
+    /// through this handle without `machine.rs` ever naming `PushHandle` or
+    /// `PushEvent` — see `super::super::machine::PushNotifier`'s own docs for
+    /// why the trait lives there instead of here.
+    impl crate::tasks::machine::PushNotifier for PushHandle {
+        fn notify_terminal(&self, task_id: &str, state: TaskState) {
+            self.notify(task_id, PushEvent::Terminal(state));
+        }
+
+        fn notify_input_required(&self, task_id: &str) {
+            self.notify(task_id, PushEvent::InputRequired);
         }
     }
 

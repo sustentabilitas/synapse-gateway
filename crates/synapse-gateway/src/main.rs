@@ -116,12 +116,43 @@ async fn main() -> Result<()> {
             "A2A task store connected"
         );
     }
+    // Task 9: wire push-notification delivery into the one choke point every
+    // transition path goes through (`TaskBroker::apply`), so any later
+    // dispatch worker inherits this for free. Delivery needs the STS signer
+    // to sign deliveries with — if STS isn't configured there is no key to
+    // sign with, so push notifications simply never fire (logged once, not
+    // a boot failure: an A2A task store with no STS signer is still a
+    // perfectly valid deployment for everything else this binary does).
     let task_broker = task_store.map(|store| {
-        Arc::new(synapse::tasks::machine::TaskBroker::new(
-            store,
+        let broker = synapse::tasks::machine::TaskBroker::new(
+            store.clone(),
             config.tasks_mode,
             config.tasks_limits,
-        ))
+        )
+        .with_push_allowlist(config.tasks_push_allowlist.clone());
+        let broker = match auth.sts_signer() {
+            Some(signer) => {
+                let allowlist =
+                    synapse::tasks::push::PushAllowlist::new(config.tasks_push_allowlist.clone());
+                let handle = synapse::tasks::push::PushDispatcher::spawn(
+                    store,
+                    signer.clone(),
+                    allowlist,
+                    metrics.clone(),
+                );
+                broker.with_push_notifier(Arc::new(handle))
+            }
+            None => {
+                tracing::warn!(
+                    "SYNAPSE_TASKS_MODE is enabled but no STS signer is configured \
+                     (neither SYNAPSE_STS_SIGNING_KEY_PATH nor SYNAPSE_STS_EPHEMERAL_KEY=true \
+                     is set); push notification deliveries will never fire, since there is \
+                     no key to sign them with"
+                );
+                broker
+            }
+        };
+        Arc::new(broker)
     });
 
     let k8s_controller = if config.k8s_watch {
