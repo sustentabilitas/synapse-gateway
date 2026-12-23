@@ -167,6 +167,18 @@ async fn set(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayError>
     Ok(render_config(&task_id, &cfg))
 }
 
+/// Per A2A, `get` with no matching config does not have a dedicated error. The spec
+/// treats it as invalid input (not a capability gap) because it makes no distinction
+/// between "config id doesn't exist" and "task has no configs yet". We return `-32602`
+/// (invalid params) rather than:
+///
+/// - `-32001` (TaskNotFoundError): would falsely suggest the task is gone
+/// - `-32003` (PushNotificationNotSupportedError): would falsely suggest the feature is not
+///   supported, when it is — just nothing is registered yet.
+///
+/// The error message distinguishes the two sub-cases: an explicit `pushNotificationConfigId`
+/// that fails to match is truly invalid, whereas `get` with no id against an empty list is
+/// valid input with nothing configured.
 async fn get(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayError> {
     let task_id = require_task_id(params, "tasks/pushNotificationConfig/get")?;
     let requested_id = params
@@ -182,9 +194,15 @@ async fn get(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayError>
         None => configs.first(),
     }
     .ok_or_else(|| {
-        GatewayError::BadRequest(format!(
-            "no push notification config found for task '{task_id}'"
-        ))
+        let msg = match requested_id {
+            Some(id) => format!(
+                "push notification config '{id}' not found (invalid pushNotificationConfigId)"
+            ),
+            None => format!(
+                "no push notification configs registered for task '{task_id}' (get requires at least one config)"
+            ),
+        };
+        GatewayError::BadRequest(msg)
     })?;
     Ok(render_config(&task_id, found))
 }

@@ -258,6 +258,26 @@ async fn set_get_list_delete_round_trip() {
         .expect("list result must carry a 'configs' array");
     assert_eq!(list.len(), 1, "exactly one config must be listed: {list:?}");
     assert_eq!(list[0]["pushNotificationConfig"]["id"], config_id);
+    // Verify `events` round-trip through the store: the list response reads from
+    // the real SQLite backend, not echoing the locally constructed config like `set`
+    // does, so this asserts that the column was stored and retrieved correctly.
+    let list_events = list[0]["pushNotificationConfig"]["events"]
+        .as_array()
+        .expect("list must include the events field");
+    assert!(
+        list_events.iter().any(|v| v.as_str() == Some("terminal")),
+        "default event filter must include terminal: {list_events:?}"
+    );
+    assert!(
+        list_events
+            .iter()
+            .any(|v| v.as_str() == Some("input-required")),
+        "default event filter must include input-required: {list_events:?}"
+    );
+    assert!(
+        !list_events.iter().any(|v| v.as_str() == Some("notify")),
+        "default event filter must exclude notify: {list_events:?}"
+    );
 
     // delete: A2A §3.1.10/§9.4.8 treats the result as an implementation-
     // specific confirmation; this gateway returns `null`.

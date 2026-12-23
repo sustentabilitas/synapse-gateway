@@ -646,10 +646,20 @@ pub async fn push_configs_set_list_delete_round_trip(store: Arc<dyn TaskStore>) 
     assert_eq!(configs[0].config_id, "cfg-a");
     assert_eq!(configs[0].url, "https://example.com/hooks/a");
     assert_eq!(configs[0].auth_token, Some("token-a".to_string()));
+    assert_eq!(
+        configs[0].events,
+        EventFilter::default(),
+        "cfg-a must round-trip the default event filter"
+    );
     assert_eq!(configs[1].config_id, "cfg-b");
     assert_eq!(
         configs[1].auth_token, None,
         "a config stored with no auth_token must read back as None, not an empty string"
+    );
+    assert_eq!(
+        configs[1].events,
+        EventFilter::TERMINAL,
+        "cfg-b must round-trip the non-default TERMINAL filter"
     );
 
     let deleted = store
