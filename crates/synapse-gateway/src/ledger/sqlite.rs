@@ -254,13 +254,20 @@ mod tests {
             agent_id: Some("spiffe://prod.acme/ns/fin/sa/bot".into()),
             user_task_type: Some("summarisation".into()),
             ai_task_type: "conversation".into(),
+            // The legacy table above predates `task_id` entirely (unlike
+            // the other backfilled columns, it isn't even in the original
+            // column list), so this specifically proves the upgrade path
+            // for it — not just a fresh database, which would pass even if
+            // the `ALTER TABLE` for `task_id` were missing.
+            task_id: Some("task-upgrade-1".into()),
             ..entry()
         };
         store.record(&e).await.unwrap();
-        let row = sqlx::query("SELECT agent_id, user_task_type, ai_task_type FROM usage_events")
-            .fetch_one(&store.pool)
-            .await
-            .unwrap();
+        let row =
+            sqlx::query("SELECT agent_id, user_task_type, ai_task_type, task_id FROM usage_events")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
         assert_eq!(
             row.get::<Option<String>, _>("agent_id"),
             Some("spiffe://prod.acme/ns/fin/sa/bot".to_string())
@@ -272,6 +279,10 @@ mod tests {
         assert_eq!(
             row.get::<Option<String>, _>("ai_task_type"),
             Some("conversation".to_string())
+        );
+        assert_eq!(
+            row.get::<Option<String>, _>("task_id"),
+            Some("task-upgrade-1".to_string())
         );
 
         let _ = std::fs::remove_file(&path);

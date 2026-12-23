@@ -7,9 +7,15 @@
 //!
 //! Each guarantee below gets its own `pub async fn`, named exactly as pinned by the
 //! task brief (later tasks refer to these names). `run_conformance_suite` runs all
-//! eleven — the ten originally pinned plus `mark_degraded_is_independent_of_
+//! twelve — the ten originally pinned, plus `mark_degraded_is_independent_of_
 //! terminal_state`, added when Task 5 made `mark_degraded` a load-bearing trait
-//! method (spec §5.13's `degraded` flag).
+//! method (spec §5.13's `degraded` flag), plus `set_upstream_task_id_persists_
+//! and_leaves_state_untouched`, added when Task 7 made `set_upstream_task_id` a
+//! load-bearing trait method (spec §5.6: the upstream id learned on first
+//! contact must be persisted across requests for Mirror-mode id translation to
+//! work at all). Per the standing ruling from Task 2: any task that makes a
+//! trait method load-bearing extends this suite with a case for it — a backend
+//! that ships a method as a silent no-op must fail the suite, not pass it.
 //!
 //! The two concurrency-proving cases (`concurrent_appends_allocate_distinct_seqs`,
 //! `concurrent_reapers_yield_exactly_one_winner`) and the terminal-state race case
@@ -445,6 +451,48 @@ pub async fn mark_degraded_is_independent_of_terminal_state(store: Arc<dyn TaskS
     assert_eq!(record.state, TaskState::Completed);
 }
 
+// --- `set_upstream_task_id`: the upstream id learned on first contact must be
+// durably persisted and must never disturb `state`. ---
+
+/// `set_upstream_task_id` persists the upstream agent's own id and leaves
+/// `state` untouched. A backend that ships this method as a no-op would
+/// still pass `create`/`get` on their own, but Mirror-mode id translation
+/// (spec §5.6) would silently stop working on the very next request for the
+/// task, because the mapping it needs was never actually written — this is
+/// the case that catches that.
+pub async fn set_upstream_task_id_persists_and_leaves_state_untouched(store: Arc<dyn TaskStore>) {
+    let task_id = "conformance-set-upstream-task-id-persists-and-leaves-state-untouched";
+    store
+        .create(&sample_record(task_id))
+        .await
+        .expect("create task");
+    store
+        .transition(task_id, TaskState::Working, None)
+        .await
+        .expect("move to working");
+
+    store
+        .set_upstream_task_id(task_id, "upstream-123")
+        .await
+        .expect("set_upstream_task_id must succeed");
+
+    let record = store
+        .get(task_id)
+        .await
+        .expect("get task")
+        .expect("task exists");
+    assert_eq!(
+        record.upstream_task_id,
+        Some("upstream-123".to_string()),
+        "the upstream id must be durably persisted and readable back"
+    );
+    assert_eq!(
+        record.state,
+        TaskState::Working,
+        "set_upstream_task_id must not change state"
+    );
+}
+
 // --- Guarantee 4: a successfully appended event is immediately visible to readers. ---
 
 /// `read_events` sees an event as soon as `append_event` returns — there is no
@@ -559,6 +607,7 @@ pub async fn run_conformance_suite(store: Arc<dyn TaskStore>) {
     transition_out_of_terminal_is_refused(Arc::clone(&store)).await;
     cancel_racing_terminal_frame_leaves_one_terminal_state(Arc::clone(&store)).await;
     mark_degraded_is_independent_of_terminal_state(Arc::clone(&store)).await;
+    set_upstream_task_id_persists_and_leaves_state_untouched(Arc::clone(&store)).await;
     appended_event_is_immediately_readable(Arc::clone(&store)).await;
     park_and_transition_are_atomic(Arc::clone(&store)).await;
     take_parked_is_single_shot(store).await;

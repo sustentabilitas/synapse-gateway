@@ -1484,6 +1484,14 @@ async fn apply_task_mirroring(
     result: &mut Value,
 ) -> bool {
     let learned_upstream_id = extract_upstream_task_id(result);
+    // Captured before `learned_upstream_id` is (possibly) moved into the
+    // `set_upstream_task_id` call below: whether this response carried a
+    // task id *anywhere* `rewrite`'s known locations look (`id` / `taskId` /
+    // `task_id`, flat or one level wrapped) is exactly what distinguishes a
+    // bare `Message` result from a `TaskArtifactUpdateEvent` — both derive
+    // no `UpstreamEvent` from `derive_event_from_envelope`, but only the
+    // former carries no task identity at all.
+    let carried_no_task_id = learned_upstream_id.is_none();
     let effective_upstream_id = task
         .upstream_id
         .clone()
@@ -1504,8 +1512,33 @@ async fn apply_task_mirroring(
     }
 
     if task.apply_on_response {
-        if let Some(event) = derive_event_from_envelope(result) {
-            apply_broker_event_and_record_metrics(gateway, agent_id, &task.synapse_id, event).await;
+        match derive_event_from_envelope(result) {
+            Some(event) => {
+                apply_broker_event_and_record_metrics(gateway, agent_id, &task.synapse_id, event)
+                    .await;
+            }
+            // A2A permits `message/send` to answer with a bare `Message`
+            // instead of a `Task`, and the interaction genuinely completed —
+            // it must not leave the record Synapse minted at creation
+            // (spec §5.2: before any upstream call exists) stuck at
+            // `Submitted` forever. Task 18's reaper cannot clean these up:
+            // it only reclaims *leased* tasks whose lease expired, and an
+            // unleased `Submitted` record is never touched, so an orphan
+            // here would accumulate without bound and leak
+            // `synapse_a2a_tasks_active` upward. Guarded on
+            // `carried_no_task_id` so a legitimate `TaskArtifactUpdateEvent`
+            // (which also derives no event, but carries the task's own
+            // `taskId`) is never mistaken for completion.
+            None if carried_no_task_id => {
+                apply_broker_event_and_record_metrics(
+                    gateway,
+                    agent_id,
+                    &task.synapse_id,
+                    UpstreamEvent::Frame(TaskState::Completed),
+                )
+                .await;
+            }
+            None => {}
         }
     }
 
