@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// A2A task lifecycle state.
 ///
@@ -89,11 +89,120 @@ pub struct TaskEvent {
 }
 
 /// Configuration for pushing task updates to an external endpoint.
+///
+/// `events` (Task 8) names which task transitions this config should be
+/// delivered for; defaulted explicitly in the type (see [`EventFilter`]'s
+/// `Default` impl) rather than left for a caller to imply by omission,
+/// because an unfiltered `notify` subscription is how a webhook receiver
+/// gets flooded (`Action::Notify`, Task 13, can fire on any request).
+/// Delivery itself — the signed JWT, SSRF allowlisting, retry — is Task 9's
+/// scope; this struct only records what a caller asked to be told about.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PushConfig {
     pub config_id: String,
     pub url: String,
     pub auth_token: Option<String>,
+    #[serde(default)]
+    pub events: EventFilter,
+}
+
+/// Which task transitions a [`PushConfig`] should be delivered for.
+///
+/// A bitset over three flags (`TERMINAL`, `INPUT_REQUIRED`, `NOTIFY`),
+/// composable with `|` the way the task brief pins it
+/// (`EventFilter::TERMINAL | EventFilter::INPUT_REQUIRED`). `Default` is
+/// exactly that pair, **excluding `NOTIFY`**: `Action::Notify` (Task 13) can
+/// fire on any request, so a caller who wants it must opt in explicitly —
+/// the default must never be implied as "everything".
+///
+/// Serializes as a JSON array of its wire names (`"terminal"`,
+/// `"input-required"`, `"notify"`) rather than the raw bitmask, so a
+/// `pushNotificationConfig.events` field on the wire reads the same way
+/// `TaskState` does, instead of an opaque integer a caller would have to
+/// decode against this crate's source to understand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventFilter(u8);
+
+impl EventFilter {
+    /// Entry into any of the four terminal `TaskState` sinks.
+    pub const TERMINAL: Self = Self(1 << 0);
+    /// Entry into `TaskState::InputRequired`.
+    pub const INPUT_REQUIRED: Self = Self(1 << 1);
+    /// An `Action::Notify` event (Task 13) — excluded from `Default`.
+    pub const NOTIFY: Self = Self(1 << 2);
+    /// No flags set. Only reachable by explicitly clearing every flag; never
+    /// the default, and never produced by parsing an absent `events` field
+    /// (that falls back to [`EventFilter::default`] instead).
+    const EMPTY: Self = Self(0);
+
+    /// Whether `flag` is set.
+    pub fn contains(self, flag: Self) -> bool {
+        self.0 & flag.0 == flag.0
+    }
+
+    /// The wire name for one single-bit flag, or `None` for a flag that is
+    /// not exactly one of the three known bits (defensive against a future
+    /// bit being added here without a matching arm).
+    fn name(flag: Self) -> Option<&'static str> {
+        match flag {
+            Self::TERMINAL => Some("terminal"),
+            Self::INPUT_REQUIRED => Some("input-required"),
+            Self::NOTIFY => Some("notify"),
+            _ => None,
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "terminal" => Some(Self::TERMINAL),
+            "input-required" => Some(Self::INPUT_REQUIRED),
+            "notify" => Some(Self::NOTIFY),
+            _ => None,
+        }
+    }
+
+    /// The set of currently-set flags, each as its wire name — the inverse
+    /// of [`EventFilter::from_name`] folded over all three bits.
+    fn names(self) -> Vec<&'static str> {
+        [Self::TERMINAL, Self::INPUT_REQUIRED, Self::NOTIFY]
+            .into_iter()
+            .filter(|flag| self.contains(*flag))
+            .filter_map(Self::name)
+            .collect()
+    }
+}
+
+impl std::ops::BitOr for EventFilter {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+/// Terminal states plus `input-required`, excluding `notify` — see the type
+/// doc for why `notify` must never be implied by omission.
+impl Default for EventFilter {
+    fn default() -> Self {
+        Self::TERMINAL | Self::INPUT_REQUIRED
+    }
+}
+
+impl Serialize for EventFilter {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.names().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for EventFilter {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<String>::deserialize(deserializer).map(|names| {
+            names
+                .iter()
+                .filter_map(|name| Self::from_name(name))
+                .fold(Self::EMPTY, |acc, flag| acc | flag)
+        })
+    }
 }
 
 /// A request parked waiting for input or authentication.
@@ -120,6 +229,42 @@ pub enum LeaseClaim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_filter_default_excludes_notify() {
+        let default = EventFilter::default();
+        assert!(default.contains(EventFilter::TERMINAL));
+        assert!(default.contains(EventFilter::INPUT_REQUIRED));
+        assert!(
+            !default.contains(EventFilter::NOTIFY),
+            "default must exclude Notify; an unfiltered subscription floods the receiver"
+        );
+    }
+
+    #[test]
+    fn event_filter_round_trips_through_json_as_wire_names() {
+        let filter = EventFilter::TERMINAL | EventFilter::NOTIFY;
+        let json = serde_json::to_value(filter).unwrap();
+        assert_eq!(json, serde_json::json!(["terminal", "notify"]));
+
+        let parsed: EventFilter = serde_json::from_value(json).unwrap();
+        assert!(parsed.contains(EventFilter::TERMINAL));
+        assert!(parsed.contains(EventFilter::NOTIFY));
+        assert!(!parsed.contains(EventFilter::INPUT_REQUIRED));
+    }
+
+    #[test]
+    fn push_config_missing_events_field_deserializes_to_default() {
+        let value = serde_json::json!({
+            "config_id": "cfg-1",
+            "url": "https://example.com/hook",
+            "auth_token": null
+        });
+        let cfg: PushConfig = serde_json::from_value(value).unwrap();
+        assert!(cfg.events.contains(EventFilter::TERMINAL));
+        assert!(cfg.events.contains(EventFilter::INPUT_REQUIRED));
+        assert!(!cfg.events.contains(EventFilter::NOTIFY));
+    }
 
     #[test]
     fn terminal_states_are_exactly_the_four_sinks() {

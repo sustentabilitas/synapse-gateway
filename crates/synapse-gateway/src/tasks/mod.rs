@@ -35,6 +35,12 @@ pub mod machine;
 // compiled in, and depends only on `serde_json`.
 pub mod rewrite;
 
+// Unconditional, for the same reason again: `tasks/pushNotificationConfig/*`
+// (spec §5.8, Task 8) is gateway-owned state handled entirely through
+// `TaskBroker`'s passthroughs, with no dependency on a `tasks-*` backend
+// feature or on `axum`.
+pub mod push;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;

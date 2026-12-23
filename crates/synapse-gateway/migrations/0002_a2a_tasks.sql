@@ -41,6 +41,13 @@ CREATE TABLE IF NOT EXISTS a2a_push_configs (
     config_id  TEXT NOT NULL,
     url        TEXT NOT NULL,
     auth_token TEXT,
+    -- JSON array of wire names ("terminal", "input-required", "notify"),
+    -- matching `EventFilter`'s own `Serialize` impl (synapse-task-store's
+    -- types.rs) rather than a raw bitmask, so a row is readable without this
+    -- crate's source. Defaults to terminal + input-required, excluding
+    -- notify (Task 8: an unfiltered notify subscription floods the
+    -- receiver, so the default must never imply it).
+    events     TEXT NOT NULL DEFAULT '["terminal","input-required"]',
     PRIMARY KEY (task_id, config_id)
 );
 

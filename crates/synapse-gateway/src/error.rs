@@ -63,6 +63,14 @@ pub enum GatewayError {
         is_budget: bool,
         message: String,
     },
+    /// A gateway-owned lookup (today: `tasks/pushNotificationConfig/*`,
+    /// Task 8) named a task id Synapse has no record of. Distinct from the
+    /// unknown-id pass-through rule `tasks/get`/`message/send` use: those
+    /// forward upstream because the agent may still know the id, but push
+    /// config is gateway-owned state with nothing upstream to forward to —
+    /// a missing record here is a genuine not-found.
+    #[error("task '{0}' not found")]
+    TaskNotFound(String),
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -96,6 +104,7 @@ impl GatewayError {
             GatewayError::Unauthorized { .. } => StatusCode::UNAUTHORIZED,
             GatewayError::Forbidden(_) => StatusCode::FORBIDDEN,
             GatewayError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+            GatewayError::TaskNotFound(_) => StatusCode::NOT_FOUND,
         }
     }
 
@@ -125,6 +134,7 @@ impl GatewayError {
                     "rate_limit_exceeded"
                 }
             }
+            GatewayError::TaskNotFound(_) => "task_not_found",
         }
     }
 }

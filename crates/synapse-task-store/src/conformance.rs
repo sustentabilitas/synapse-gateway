@@ -7,15 +7,20 @@
 //!
 //! Each guarantee below gets its own `pub async fn`, named exactly as pinned by the
 //! task brief (later tasks refer to these names). `run_conformance_suite` runs all
-//! twelve — the ten originally pinned, plus `mark_degraded_is_independent_of_
+//! thirteen — the ten originally pinned, plus `mark_degraded_is_independent_of_
 //! terminal_state`, added when Task 5 made `mark_degraded` a load-bearing trait
 //! method (spec §5.13's `degraded` flag), plus `set_upstream_task_id_persists_
 //! and_leaves_state_untouched`, added when Task 7 made `set_upstream_task_id` a
 //! load-bearing trait method (spec §5.6: the upstream id learned on first
 //! contact must be persisted across requests for Mirror-mode id translation to
-//! work at all). Per the standing ruling from Task 2: any task that makes a
-//! trait method load-bearing extends this suite with a case for it — a backend
-//! that ships a method as a silent no-op must fail the suite, not pass it.
+//! work at all), plus `push_configs_set_list_delete_round_trip`, added when
+//! Task 8 made `set_push_config`/`push_configs`/`delete_push_config` load-bearing
+//! trait methods (spec §5.8: push-notification subscriptions are gateway-owned
+//! state with nothing upstream to fall back to, so a backend that no-ops these
+//! three would silently lose every webhook registration). Per the standing
+//! ruling from Task 2: any task that makes a trait method load-bearing extends
+//! this suite with a case for it — a backend that ships a method as a silent
+//! no-op must fail the suite, not pass it.
 //!
 //! The two concurrency-proving cases (`concurrent_appends_allocate_distinct_seqs`,
 //! `concurrent_reapers_yield_exactly_one_winner`) and the terminal-state race case
@@ -36,7 +41,9 @@ use chrono::Utc;
 use tokio::sync::Barrier;
 
 use crate::error::TaskStoreError;
-use crate::types::{LeaseClaim, NewTaskEvent, ParkedRequest, TaskRecord, TaskState};
+use crate::types::{
+    EventFilter, LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskRecord, TaskState,
+};
 use crate::TaskStore;
 
 fn sample_record(task_id: &str) -> TaskRecord {
@@ -595,6 +602,83 @@ pub async fn take_parked_is_single_shot(store: Arc<dyn TaskStore>) {
     }
 }
 
+// --- `set_push_config`/`push_configs`/`delete_push_config`: gateway-owned
+// webhook-subscription state, keyed per `(task_id, config_id)`. ---
+
+/// Exercises the full round trip: two configs set on the same task are both
+/// listed back with their fields intact, deleting one leaves the other
+/// untouched, and deleting a config that no longer exists reports `false`
+/// rather than erroring. A backend that ships any of the three methods as a
+/// no-op (storing nothing, or always reporting `deleted = true`) fails this,
+/// not a suite that only ever calls `set_push_config` and never reads the
+/// result back.
+pub async fn push_configs_set_list_delete_round_trip(store: Arc<dyn TaskStore>) {
+    let task_id = "conformance-push-configs-set-list-delete-round-trip";
+    store
+        .create(&sample_record(task_id))
+        .await
+        .expect("create task");
+
+    let cfg_a = PushConfig {
+        config_id: "cfg-a".to_string(),
+        url: "https://example.com/hooks/a".to_string(),
+        auth_token: Some("token-a".to_string()),
+        events: EventFilter::default(),
+    };
+    let cfg_b = PushConfig {
+        config_id: "cfg-b".to_string(),
+        url: "https://example.com/hooks/b".to_string(),
+        auth_token: None,
+        events: EventFilter::TERMINAL,
+    };
+    store
+        .set_push_config(task_id, &cfg_a)
+        .await
+        .expect("set cfg-a");
+    store
+        .set_push_config(task_id, &cfg_b)
+        .await
+        .expect("set cfg-b");
+
+    let mut configs = store.push_configs(task_id).await.expect("list configs");
+    configs.sort_by(|a, b| a.config_id.cmp(&b.config_id));
+    assert_eq!(configs.len(), 2, "both configs must be listed back");
+    assert_eq!(configs[0].config_id, "cfg-a");
+    assert_eq!(configs[0].url, "https://example.com/hooks/a");
+    assert_eq!(configs[0].auth_token, Some("token-a".to_string()));
+    assert_eq!(configs[1].config_id, "cfg-b");
+    assert_eq!(
+        configs[1].auth_token, None,
+        "a config stored with no auth_token must read back as None, not an empty string"
+    );
+
+    let deleted = store
+        .delete_push_config(task_id, "cfg-a")
+        .await
+        .expect("delete cfg-a");
+    assert!(deleted, "deleting an existing config must report true");
+
+    let remaining = store
+        .push_configs(task_id)
+        .await
+        .expect("list configs after delete");
+    assert_eq!(
+        remaining.len(),
+        1,
+        "the config that was not deleted must survive"
+    );
+    assert_eq!(remaining[0].config_id, "cfg-b");
+
+    let deleted_again = store
+        .delete_push_config(task_id, "cfg-a")
+        .await
+        .expect("delete_push_config on a missing config must not error");
+    assert!(
+        !deleted_again,
+        "deleting a config that no longer exists must report false, not true and not an error"
+    );
+}
+
 /// Runs every conformance case against `store` in turn. Requires a multi-threaded
 /// async runtime to call into (see the module docs above) for the concurrent cases
 /// to actually prove what they claim.
@@ -610,5 +694,6 @@ pub async fn run_conformance_suite(store: Arc<dyn TaskStore>) {
     set_upstream_task_id_persists_and_leaves_state_untouched(Arc::clone(&store)).await;
     appended_event_is_immediately_readable(Arc::clone(&store)).await;
     park_and_transition_are_atomic(Arc::clone(&store)).await;
-    take_parked_is_single_shot(store).await;
+    take_parked_is_single_shot(Arc::clone(&store)).await;
+    push_configs_set_list_delete_round_trip(store).await;
 }

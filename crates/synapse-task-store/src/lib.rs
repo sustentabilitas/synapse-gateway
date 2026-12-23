@@ -25,7 +25,8 @@ pub mod types;
 
 pub use error::TaskStoreError;
 pub use types::{
-    LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskEvent, TaskRecord, TaskState,
+    EventFilter, LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskEvent, TaskRecord,
+    TaskState,
 };
 
 /// Trait to persist and read task state.

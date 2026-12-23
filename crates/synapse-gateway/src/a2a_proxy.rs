@@ -579,6 +579,59 @@ async fn proxy_a2a_agent(
         );
     };
 
+    // `tasks/pushNotificationConfig/*` (spec §5.8, Task 8): handled by the
+    // gateway and never forwarded upstream, beside `STREAMING_METHODS`'s own
+    // method-name check above — Synapse owns this state because Synapse owns
+    // the task record it is keyed against, so there is nothing upstream to
+    // forward to. Dispatched after RBAC/extension admission (both already
+    // ran above) but before quota and guard: these four calls make no
+    // upstream call and cost no tokens, so neither applies. `task_broker`
+    // being `None` (the default, `TasksMode::Disabled`) means no task could
+    // possibly exist, so every call here reports `TaskNotFound` — the same
+    // outcome an unknown task id produces when a broker *is* configured.
+    if crate::tasks::push::PUSH_CONFIG_METHODS.contains(&method.as_str()) {
+        let params = obj.get("params").cloned().unwrap_or(Value::Null);
+        let outcome = match state.gateway.task_broker.as_ref() {
+            Some(broker) => {
+                crate::tasks::push::handle_push_config_method(broker, &method, &params).await
+            }
+            None => Err(GatewayError::TaskNotFound(
+                crate::tasks::push::extract_task_id(&params)
+                    .unwrap_or_else(|| "unknown".to_string()),
+            )),
+        };
+        return match outcome {
+            Ok(result) => {
+                telemetry.record("unary", "ok", "ok").await;
+                jsonrpc_success_response(&request_id, rpc_id, result)
+            }
+            Err(GatewayError::TaskNotFound(task_id)) => {
+                telemetry.record("unary", "not_found", "error").await;
+                jsonrpc_error_response(
+                    StatusCode::NOT_FOUND,
+                    &request_id,
+                    rpc_id,
+                    -32001,
+                    &format!("Task '{task_id}' not found"),
+                    None,
+                    None,
+                )
+            }
+            Err(err) => {
+                telemetry.record("unary", "bad_request", "error").await;
+                jsonrpc_error_response(
+                    StatusCode::BAD_REQUEST,
+                    &request_id,
+                    rpc_id,
+                    -32602,
+                    &err.to_string(),
+                    None,
+                    None,
+                )
+            }
+        };
+    }
+
     // Mirror-mode task resolution (spec §5.2/§5.6): gated entirely behind
     // `task_broker` being `Some`, which is itself `None` under
     // `TasksMode::Disabled` (the default) — so `Disabled` allocates no task
@@ -1311,6 +1364,34 @@ fn jsonrpc_error_response(
     if let Some(guard_val) = guard_header {
         resp.headers_mut()
             .insert("x-synapse-guard", HeaderValue::from_static(guard_val));
+    }
+    resp
+}
+
+/// Builds a successful JSON-RPC response from a locally-computed `result` —
+/// the counterpart to [`jsonrpc_error_response`] for calls this gateway
+/// answers itself and never forwards upstream (today: `tasks/
+/// pushNotificationConfig/*`, Task 8). Same header/status shape as
+/// [`synthesized_unconfirmed_cancel_response`], generalized to any result
+/// value instead of one hardcoded payload.
+fn jsonrpc_success_response(request_id: &str, rpc_id: Value, result: Value) -> Response {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "result": result,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| {
+        br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal error"}}"#
+            .to_vec()
+    });
+
+    let mut resp = (StatusCode::OK, Bytes::from(bytes)).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if let Ok(hv) = HeaderValue::from_str(request_id) {
+        resp.headers_mut().insert("x-request-id", hv);
     }
     resp
 }

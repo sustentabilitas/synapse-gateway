@@ -26,7 +26,7 @@ use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
 
-use synapse_task_store::{TaskRecord, TaskState, TaskStore, TaskStoreError};
+use synapse_task_store::{PushConfig, TaskRecord, TaskState, TaskStore, TaskStoreError};
 
 use super::{TaskLimits, TasksMode};
 
@@ -258,6 +258,36 @@ impl TaskBroker {
     /// `Canceled`.
     pub async fn mark_degraded(&self, task_id: &str) -> Result<TaskRecord, TaskStoreError> {
         self.store.mark_degraded(task_id).await
+    }
+
+    /// Stores a push-notification config for a task (Task 8, spec §5.8) — a
+    /// plain passthrough to the store, kept on the broker for the same
+    /// reason `get`/`mark_degraded` are: `tasks/pushNotificationConfig/*` is
+    /// handled entirely by `crate::tasks::push` and must never need the
+    /// underlying `Arc<dyn TaskStore>` directly.
+    pub async fn set_push_config(
+        &self,
+        task_id: &str,
+        cfg: &PushConfig,
+    ) -> Result<(), TaskStoreError> {
+        self.store.set_push_config(task_id, cfg).await
+    }
+
+    /// Lists every push-notification config stored for a task. Same
+    /// passthrough rationale as `set_push_config`.
+    pub async fn push_configs(&self, task_id: &str) -> Result<Vec<PushConfig>, TaskStoreError> {
+        self.store.push_configs(task_id).await
+    }
+
+    /// Deletes one push-notification config by id. `Ok(false)` (not an
+    /// error) when no such config exists — the store's own contract, kept
+    /// intact across this passthrough.
+    pub async fn delete_push_config(
+        &self,
+        task_id: &str,
+        config_id: &str,
+    ) -> Result<bool, TaskStoreError> {
+        self.store.delete_push_config(task_id, config_id).await
     }
 
     pub async fn create(&self, spec: NewTask) -> Result<TaskRecord, TaskStoreError> {

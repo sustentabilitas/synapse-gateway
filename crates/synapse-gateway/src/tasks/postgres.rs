@@ -129,6 +129,7 @@ impl PostgresTaskStore {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS a2a_push_configs (\
              task_id TEXT NOT NULL, config_id TEXT NOT NULL, url TEXT NOT NULL, auth_token TEXT, \
+             events TEXT NOT NULL DEFAULT '[\"terminal\",\"input-required\"]', \
              PRIMARY KEY (task_id, config_id))",
         )
         .execute(&pool)
@@ -490,15 +491,19 @@ impl TaskStore for PostgresTaskStore {
 
     async fn set_push_config(&self, task_id: &str, cfg: &PushConfig) -> Result<(), TaskStoreError> {
         self.require_record(task_id).await?;
+        let events = serde_json::to_string(&cfg.events)
+            .map_err(|e| TaskStoreError::Backend(format!("serialize push config events: {e}")))?;
 
         sqlx::query(
-            "INSERT INTO a2a_push_configs (task_id, config_id, url, auth_token) VALUES ($1,$2,$3,$4) \
-             ON CONFLICT(task_id, config_id) DO UPDATE SET url = excluded.url, auth_token = excluded.auth_token",
+            "INSERT INTO a2a_push_configs (task_id, config_id, url, auth_token, events) VALUES ($1,$2,$3,$4,$5) \
+             ON CONFLICT(task_id, config_id) DO UPDATE SET url = excluded.url, auth_token = excluded.auth_token, \
+             events = excluded.events",
         )
         .bind(task_id)
         .bind(&cfg.config_id)
         .bind(&cfg.url)
         .bind(&cfg.auth_token)
+        .bind(&events)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -509,7 +514,7 @@ impl TaskStore for PostgresTaskStore {
         self.require_record(task_id).await?;
 
         sqlx::query(
-            "SELECT config_id, url, auth_token FROM a2a_push_configs WHERE task_id = $1 ORDER BY config_id",
+            "SELECT config_id, url, auth_token, events FROM a2a_push_configs WHERE task_id = $1 ORDER BY config_id",
         )
         .bind(task_id)
         .fetch_all(&self.pool)
@@ -517,10 +522,14 @@ impl TaskStore for PostgresTaskStore {
         .map_err(db_err)?
         .iter()
         .map(|row| {
+            let events: String = row.try_get("events").map_err(db_err)?;
             Ok(PushConfig {
                 config_id: row.try_get("config_id").map_err(db_err)?,
                 url: row.try_get("url").map_err(db_err)?,
                 auth_token: row.try_get("auth_token").map_err(db_err)?,
+                events: serde_json::from_str(&events).map_err(|e| {
+                    TaskStoreError::Backend(format!("parse push config events: {e}"))
+                })?,
             })
         })
         .collect()
