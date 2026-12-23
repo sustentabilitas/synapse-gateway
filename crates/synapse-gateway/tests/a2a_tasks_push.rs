@@ -35,7 +35,7 @@ use synapse::tasks::{TaskLimits, TasksMode};
 use synapse::telemetry::{scrape, test_metrics, MetricsExporter};
 use synapse_a2a::{A2aRegistration, A2aRegistry};
 use synapse_identity::{JwksVerifier, JwksVerifierConfig, StsSigner};
-use synapse_task_store::{EventFilter, PushConfig, TaskState, TaskStore};
+use synapse_task_store::{EventFilter, PushConfig, TaskEvent, TaskState, TaskStore};
 use tower::ServiceExt;
 use wiremock::{Match, Mock, MockServer, Request as WireRequest, ResponseTemplate};
 
@@ -603,6 +603,67 @@ fn push_config(url: String) -> PushConfig {
     }
 }
 
+/// Polls `task_id`'s event log (`TaskStore::read_events`) until it holds an
+/// event of `event_type`, or panics after 15s. Proves a delivery outcome
+/// (exhausted, dropped) is visible on the task record itself, not only on
+/// the metric — the task record is what an operator (or a future
+/// `tasks/get`-adjacent surface) would actually inspect for "what happened
+/// to this task's push deliveries."
+async fn wait_for_task_event(
+    store: &Arc<dyn TaskStore>,
+    task_id: &str,
+    event_type: &str,
+) -> TaskEvent {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let events = store.read_events(task_id, 0, 100).await.unwrap();
+            if let Some(ev) = events.into_iter().find(|e| e.event_type == event_type) {
+                return ev;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for task event: {event_type}"))
+}
+
+/// Decodes (without verifying) the `aud` claim of a compact JWT — used only
+/// to inspect what this gateway minted, never to trust an untrusted token.
+fn decode_jwt_aud(jwt: &str) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    let payload_b64 = jwt
+        .split('.')
+        .nth(1)
+        .expect("jwt must have a payload segment");
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .expect("jwt payload must be valid base64url");
+    let payload: Value =
+        serde_json::from_slice(&payload_bytes).expect("jwt payload must be valid JSON");
+    payload["aud"]
+        .as_str()
+        .expect("jwt must carry a string 'aud' claim")
+        .to_string()
+}
+
+/// The bearer token from the first request a mock server received.
+async fn extract_bearer(server: &MockServer) -> String {
+    let requests = server.received_requests().await.unwrap();
+    let auth = requests
+        .first()
+        .expect("server must have received a request")
+        .headers
+        .get("authorization")
+        .expect("request must carry an Authorization header")
+        .to_str()
+        .unwrap()
+        .to_string();
+    auth.strip_prefix("Bearer ")
+        .expect("Authorization must be a bearer token")
+        .to_string()
+}
+
 /// A `HostResolver` that always answers with the same fixed set of
 /// addresses, regardless of what host is asked about — used to simulate a
 /// host that resolves privately at delivery time without depending on real
@@ -970,5 +1031,318 @@ async fn host_resolving_to_private_address_at_delivery_is_refused() {
         decoy.received_requests().await.unwrap().len(),
         0,
         "no request may ever reach a target whose host resolves privately at delivery time"
+    );
+}
+
+// ===========================================================================
+// Review round 1 fix verification.
+// ===========================================================================
+
+/// Finding 2: an exhausted delivery must be visible on the task's own
+/// event log (`TaskStore::append_event`/`read_events`), not only on the
+/// `synapse_a2a_push_attempts_total{outcome="exhausted"}` metric — an
+/// operator looking at the metric alone cannot tell *which* task's
+/// delivery failed.
+#[tokio::test]
+async fn exhausted_delivery_is_recorded_on_the_task_record() {
+    let (store, broker) = build_store_and_broker().await;
+    let task_id = create_bare_task(&broker).await;
+
+    let receiver = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&receiver)
+        .await;
+
+    broker
+        .set_push_config(&task_id, &push_config(format!("{}/hook", receiver.uri())))
+        .await
+        .unwrap();
+
+    let signer = Arc::new(StsSigner::ephemeral("https://push-test.synapse.internal").unwrap());
+    let (metrics, exporter) = test_metrics();
+    let allowlist = PushAllowlist::new(vec!["127.0.0.1".to_string()]);
+    let handle = PushDispatcher::spawn(store.clone(), signer, allowlist, metrics);
+
+    handle.notify(&task_id, PushEvent::Terminal(TaskState::Completed));
+
+    wait_for_metric(
+        &exporter,
+        r#"synapse_a2a_push_attempts_total{outcome="exhausted"} 1"#,
+    )
+    .await;
+
+    let event = wait_for_task_event(&store, &task_id, "push_delivery_exhausted").await;
+    assert_eq!(event.details["configId"], "cfg-1");
+    assert_eq!(event.details["event"], "terminal");
+}
+
+/// Finding 2 (the other half): a notification dropped because the
+/// dispatcher's bounded channel was full must also be visible on the task
+/// record — otherwise a terminal/`InputRequired` signal for that task is
+/// lost with nothing recorded anywhere a human or later task could find it
+/// against that specific task.
+#[tokio::test]
+async fn dropped_notification_is_recorded_on_the_task_record() {
+    let (store, broker) = build_store_and_broker().await;
+    let task_id = create_bare_task(&broker).await;
+
+    let signer = Arc::new(StsSigner::ephemeral("https://push-test.synapse.internal").unwrap());
+    let (metrics, exporter) = test_metrics();
+    let handle = PushDispatcher::spawn(store.clone(), signer, PushAllowlist::default(), metrics);
+
+    // The dispatcher's bounded channel has capacity 1024. `#[tokio::test]`
+    // defaults to a single-threaded (current-thread) runtime, and this
+    // loop never awaits, so the background consumer task cannot run even
+    // once until this loop finishes — overflowing on the 1025th `notify`
+    // is deterministic here, not a timing-dependent flake.
+    for _ in 0..1025 {
+        handle.notify(&task_id, PushEvent::Terminal(TaskState::Completed));
+    }
+
+    wait_for_metric(
+        &exporter,
+        r#"synapse_a2a_push_attempts_total{outcome="dropped"} 1"#,
+    )
+    .await;
+
+    let event = wait_for_task_event(&store, &task_id, "push_delivery_dropped").await;
+    assert_eq!(event.details["event"], "terminal");
+}
+
+/// Finding 3: an IPv6-literal push target must actually be deliverable —
+/// `set`'s bracket-aware `canonical_host`/`literal_ip` (registration) and
+/// `attempt_delivery`'s matching fix (delivery) are only worth having if a
+/// real IPv6 loopback receiver on an allowlisted host actually receives
+/// the request, not merely if `is_blocked_ip` happens to classify the
+/// address correctly in isolation.
+#[tokio::test]
+async fn delivery_to_an_allowlisted_ipv6_literal_target_succeeds() {
+    let (store, broker) = build_store_and_broker().await;
+    let task_id = create_bare_task(&broker).await;
+
+    let listener = std::net::TcpListener::bind("[::1]:0").expect("bind an IPv6 loopback listener");
+    let receiver = MockServer::builder().listener(listener).start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&receiver)
+        .await;
+    let port = receiver.address().port();
+
+    broker
+        .set_push_config(&task_id, &push_config(format!("http://[::1]:{port}/hook")))
+        .await
+        .unwrap();
+
+    let signer = Arc::new(StsSigner::ephemeral("https://push-test.synapse.internal").unwrap());
+    let (metrics, exporter) = test_metrics();
+    let allowlist = PushAllowlist::new(vec!["::1".to_string()]);
+    let handle = PushDispatcher::spawn(store, signer, allowlist, metrics);
+
+    handle.notify(&task_id, PushEvent::Terminal(TaskState::Completed));
+    wait_for_requests(&receiver, 1).await;
+
+    assert!(
+        scrape(&exporter).contains(r#"synapse_a2a_push_attempts_total{outcome="success"} 1"#),
+        "delivery to the IPv6 literal must succeed, not merely reach the resolver"
+    );
+}
+
+/// Finding 5: `Notify` is opt-in (`EventFilter::default()` excludes it) —
+/// a config that never asked for it must never receive one, which the
+/// existing tests never actually exercised (every one of them fires
+/// `Terminal`, the direction the default filter already includes).
+#[tokio::test]
+async fn notify_event_does_not_reach_a_default_filter_subscriber() {
+    let (store, broker) = build_store_and_broker().await;
+    let task_id = create_bare_task(&broker).await;
+
+    let receiver = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&receiver)
+        .await;
+
+    // Default filter: terminal + input-required, deliberately NOT notify.
+    broker
+        .set_push_config(&task_id, &push_config(format!("{}/hook", receiver.uri())))
+        .await
+        .unwrap();
+
+    let signer = Arc::new(StsSigner::ephemeral("https://push-test.synapse.internal").unwrap());
+    let (metrics, exporter) = test_metrics();
+    let allowlist = PushAllowlist::new(vec!["127.0.0.1".to_string()]);
+    let handle = PushDispatcher::spawn(store, signer, allowlist, metrics);
+
+    // Both jobs are enqueued, in order, before the dispatcher's background
+    // loop (a separate tokio task) gets a chance to drain either one —
+    // `notify` never yields, and `#[tokio::test]` defaults to a single-
+    // threaded runtime. The `Notify` job is therefore dequeued, and (if
+    // ever mis-filtered into delivering) would start its own delivery
+    // attempt, strictly *before* the `Terminal` job is even looked at.
+    handle.notify(&task_id, PushEvent::Notify);
+    handle.notify(&task_id, PushEvent::Terminal(TaskState::Completed));
+
+    // Wait for the one delivery that must happen (Terminal, which the
+    // default filter includes), then give anything else in flight a brief
+    // window to land too — this does not need to guess a "long enough"
+    // absence timeout: if `Notify` were ever (incorrectly) delivered, its
+    // attempt started no later than Terminal's and uses the identical
+    // delivery path/speed, so it would already be sitting in
+    // `received_requests` well within this window, not still in flight.
+    wait_for_requests(&receiver, 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let requests = receiver.received_requests().await.unwrap();
+    assert_eq!(
+        requests.len(),
+        1,
+        "exactly one delivery may ever reach this receiver — a second request \
+         means the Notify event was (incorrectly) also delivered: {requests:?}"
+    );
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(
+        body["event"], "terminal",
+        "the one delivered request must be the Terminal one, not Notify: {body:?}"
+    );
+    assert!(
+        !scrape(&exporter).contains(r#"synapse_a2a_push_attempts_total{outcome="success"} 2"#),
+        "only one successful delivery may ever be recorded"
+    );
+}
+
+/// Finding 6: the push JWT must not be a credential a receiver can replay
+/// — against another receiver registered for the same task (closed by a
+/// per-receiver `aud`), or against this gateway's own protected API
+/// surface (closed by `rejected_audience_prefixes`, wired in
+/// `GatewayAuth::from_settings` the same way this test wires it).
+#[tokio::test]
+async fn push_jwt_audience_is_per_receiver_and_refused_by_the_gateways_own_verifier() {
+    let (store, broker) = build_store_and_broker().await;
+    let task_id = create_bare_task(&broker).await;
+
+    let receiver_a = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&receiver_a)
+        .await;
+    let receiver_b = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&receiver_b)
+        .await;
+
+    broker
+        .set_push_config(
+            &task_id,
+            &PushConfig {
+                config_id: "cfg-a".into(),
+                url: format!("{}/hook", receiver_a.uri()),
+                auth_token: None,
+                events: EventFilter::default(),
+            },
+        )
+        .await
+        .unwrap();
+    broker
+        .set_push_config(
+            &task_id,
+            &PushConfig {
+                config_id: "cfg-b".into(),
+                url: format!("{}/hook", receiver_b.uri()),
+                auth_token: None,
+                events: EventFilter::default(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let signer = Arc::new(StsSigner::ephemeral("https://push-test.synapse.internal").unwrap());
+    let (metrics, _exporter) = test_metrics();
+    let allowlist = PushAllowlist::new(vec!["127.0.0.1".to_string()]);
+    let handle = PushDispatcher::spawn(store, signer.clone(), allowlist, metrics);
+
+    handle.notify(&task_id, PushEvent::Terminal(TaskState::Completed));
+    wait_for_requests(&receiver_a, 1).await;
+    wait_for_requests(&receiver_b, 1).await;
+
+    let token_a = extract_bearer(&receiver_a).await;
+    let token_b = extract_bearer(&receiver_b).await;
+    let aud_a = decode_jwt_aud(&token_a);
+    let aud_b = decode_jwt_aud(&token_b);
+
+    assert_ne!(
+        aud_a, aud_b,
+        "each receiver's push JWT must carry a distinct, receiver-specific audience"
+    );
+    assert!(
+        aud_a.starts_with(synapse::auth::PUSH_JWT_AUDIENCE_PREFIX),
+        "got: {aud_a}"
+    );
+    assert!(
+        aud_b.starts_with(synapse::auth::PUSH_JWT_AUDIENCE_PREFIX),
+        "got: {aud_b}"
+    );
+
+    // The gateway's own general-purpose verifier, built the same way
+    // `GatewayAuth::from_settings` wires it (`rejected_audience_prefixes`
+    // seeded with the exact same constant), must refuse this token
+    // outright — even with no `required_audience` at all, the STS-only
+    // deployment shape where the gap was found.
+    let verifier = JwksVerifier::new(JwksVerifierConfig {
+        local_jwks: Some(signer.jwks_json()),
+        allowed_issuers: vec![signer.issuer().to_string()],
+        required_audience: None,
+        rejected_audience_prefixes: vec![synapse::auth::PUSH_JWT_AUDIENCE_PREFIX.to_string()],
+        ..JwksVerifierConfig::default()
+    })
+    .unwrap();
+    let err = verifier
+        .verify(&token_a)
+        .await
+        .expect_err("a push-delivery token must never verify at the gateway's own boundary");
+    assert!(
+        err.to_string().contains("reserved audience"),
+        "unexpected error: {err}"
+    );
+}
+
+/// Finding 7: the delivered body for a `Terminal` event must name which
+/// terminal state it is — `Completed`, `Failed`, `Canceled` and `Rejected`
+/// all share the same `event: "terminal"` wire name, so without the state
+/// in the body a receiver cannot distinguish them without a follow-up
+/// `tasks/get`.
+#[tokio::test]
+async fn terminal_delivery_body_names_the_resulting_state() {
+    let (store, broker) = build_store_and_broker().await;
+    let task_id = create_bare_task(&broker).await;
+
+    let receiver = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&receiver)
+        .await;
+
+    broker
+        .set_push_config(&task_id, &push_config(format!("{}/hook", receiver.uri())))
+        .await
+        .unwrap();
+
+    let signer = Arc::new(StsSigner::ephemeral("https://push-test.synapse.internal").unwrap());
+    let (metrics, _exporter) = test_metrics();
+    let allowlist = PushAllowlist::new(vec!["127.0.0.1".to_string()]);
+    let handle = PushDispatcher::spawn(store, signer, allowlist, metrics);
+
+    // Deliberately `Failed`, not `Completed`: a body that always happened
+    // to carry "completed" (e.g. hardcoded) must not pass this test.
+    handle.notify(&task_id, PushEvent::Terminal(TaskState::Failed));
+    wait_for_requests(&receiver, 1).await;
+
+    let requests = receiver.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(body["event"], "terminal");
+    assert_eq!(
+        body["state"], "failed",
+        "the body must name the specific resulting state: {body:?}"
     );
 }

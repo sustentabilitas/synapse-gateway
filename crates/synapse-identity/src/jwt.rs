@@ -87,6 +87,19 @@ pub struct JwksVerifierConfig {
     pub allowed_issuers: Vec<String>,
     /// Optional required audience (`aud` string or element of `aud` array).
     pub required_audience: Option<String>,
+    /// Audience *prefixes* this verifier refuses outright — checked
+    /// unconditionally, even when `required_audience` is `None`, and even
+    /// when `aud` is absent entirely (nothing to match, so nothing is
+    /// rejected by this check alone). Exists for a token minted for one
+    /// narrow, non-general purpose whose `aud` varies per issuance (e.g.
+    /// Synapse's own push-notification delivery JWTs, whose audience is the
+    /// receiving webhook's own origin) and so can't be excluded by a single
+    /// `required_audience` value: such a token must never be accepted at a
+    /// verifier meant for this gateway's own general-purpose protected
+    /// surface, regardless of whether that surface otherwise requires any
+    /// audience at all. Empty by default — purely additive, so a verifier
+    /// that never sets this behaves exactly as before.
+    pub rejected_audience_prefixes: Vec<String>,
     /// Clock-skew leeway in seconds applied to `exp` and `nbf` (default `60`).
     pub leeway_secs: i64,
     /// Normal in-memory TTL for remote JWKS responses (default `300s`).
@@ -103,6 +116,7 @@ impl Default for JwksVerifierConfig {
             http_client: None,
             allowed_issuers: Vec::new(),
             required_audience: None,
+            rejected_audience_prefixes: Vec::new(),
             leeway_secs: DEFAULT_LEEWAY_SECS,
             cache_ttl: Duration::from_secs(DEFAULT_CACHE_TTL_SECS),
             min_refresh_interval: Duration::from_secs(DEFAULT_MIN_REFRESH_SECS),
@@ -134,9 +148,30 @@ pub struct JwksVerifier {
     refresh_gate: AsyncMutex<()>,
     allowed_issuers: Vec<String>,
     required_audience: Option<String>,
+    rejected_audience_prefixes: Vec<String>,
     leeway_secs: i64,
     cache_ttl: Duration,
     min_refresh_interval: Duration,
+}
+
+/// `true` if `aud_val` (a JWT `aud` claim — a string, or an array of
+/// strings) contains any string whose value starts with one of `prefixes`.
+/// Tolerant of a malformed `aud` shape (anything but a string or array of
+/// strings, or a non-string array element): since this is a rejection
+/// check applied unconditionally regardless of `required_audience`, it must
+/// never itself become a new way for an otherwise-harmless, already-
+/// accepted token shape to start failing — it can only ever make a token
+/// *more* likely to be refused when something here actually matches, never
+/// error out on a shape this verifier didn't previously care about.
+fn aud_claim_matches_any_prefix(aud_val: &Value, prefixes: &[String]) -> bool {
+    match aud_val {
+        Value::String(s) => prefixes.iter().any(|p| s.starts_with(p.as_str())),
+        Value::Array(arr) => arr.iter().any(|item| {
+            item.as_str()
+                .is_some_and(|s| prefixes.iter().any(|p| s.starts_with(p.as_str())))
+        }),
+        _ => false,
+    }
 }
 
 impl JwksVerifier {
@@ -204,6 +239,7 @@ impl JwksVerifier {
             refresh_gate: AsyncMutex::new(()),
             allowed_issuers: config.allowed_issuers,
             required_audience: config.required_audience,
+            rejected_audience_prefixes: config.rejected_audience_prefixes,
             leeway_secs: config.leeway_secs.max(0),
             cache_ttl: config.cache_ttl,
             min_refresh_interval: config.min_refresh_interval,
@@ -539,6 +575,16 @@ impl JwksVerifier {
                     "JWT not valid before {nbf} (now {now_unix_secs}, leeway {}s)",
                     self.leeway_secs
                 )));
+            }
+        }
+
+        if !self.rejected_audience_prefixes.is_empty() {
+            if let Some(aud_val) = claims.get("aud") {
+                if aud_claim_matches_any_prefix(aud_val, &self.rejected_audience_prefixes) {
+                    return Err(IdentityError::InvalidToken(
+                        "JWT 'aud' claim matches a reserved audience this verifier refuses".into(),
+                    ));
+                }
             }
         }
 
@@ -1452,6 +1498,86 @@ mod tests {
             rsa_verifier.verify_at(&wrong_aud_arr_jwt, now).await,
             Err(IdentityError::InvalidToken(_))
         ));
+    }
+
+    /// `rejected_audience_prefixes` must refuse a token outright whenever its
+    /// `aud` starts with one of the configured prefixes — even when
+    /// `required_audience` is `None`, which is exactly the gap Synapse's own
+    /// push-notification delivery JWTs exploit if this check didn't exist:
+    /// a verifier with no required audience accepts any correctly-signed
+    /// token from a trusted issuer, including one minted for a narrow,
+    /// single-purpose use. A token whose `aud` does not match any prefix —
+    /// or that carries no `aud` at all — must be unaffected.
+    #[tokio::test]
+    async fn rejected_audience_prefixes_refuse_a_matching_aud_even_with_no_required_audience() {
+        let signer = StsSigner::ephemeral("https://sts.synapse.local").unwrap();
+        let verifier = JwksVerifier::new(JwksVerifierConfig {
+            local_jwks: Some(signer.jwks_json()),
+            allowed_issuers: vec!["https://sts.synapse.local".into()],
+            required_audience: None,
+            rejected_audience_prefixes: vec!["push:".into()],
+            ..JwksVerifierConfig::default()
+        })
+        .unwrap();
+        let now = 1_700_000_000i64;
+
+        // A push-shaped audience (the receiver's own origin, prefixed) must
+        // be refused outright, with no `required_audience` in play at all.
+        let (push_jwt, _) = signer
+            .mint_access_token_at(
+                &MintTokenParams {
+                    sub: "task:abc-123".into(),
+                    aud: Some("push:https://partner.example.com".into()),
+                    tenant: None,
+                    scopes: vec!["push".into()],
+                    agent_id: None,
+                    cnf_jkt: None,
+                    ttl_secs: 300,
+                },
+                now,
+            )
+            .unwrap();
+        let err = verifier.verify_at(&push_jwt, now).await.unwrap_err();
+        assert!(
+            matches!(err, IdentityError::InvalidToken(ref msg) if msg.contains("reserved audience")),
+            "unexpected error: {err:?}"
+        );
+
+        // An ordinary token with an unrelated `aud` must still be accepted —
+        // this check is purely additive, not a new general restriction.
+        let (ordinary_jwt, _) = signer
+            .mint_access_token_at(
+                &MintTokenParams {
+                    sub: "alice".into(),
+                    aud: Some("synapse-gateway".into()),
+                    tenant: None,
+                    scopes: vec![],
+                    agent_id: None,
+                    cnf_jkt: None,
+                    ttl_secs: 300,
+                },
+                now,
+            )
+            .unwrap();
+        assert!(verifier.verify_at(&ordinary_jwt, now).await.is_ok());
+
+        // A token with no `aud` claim at all must also still be accepted —
+        // nothing to match, so nothing is rejected by this check alone.
+        let (no_aud_jwt, _) = signer
+            .mint_access_token_at(
+                &MintTokenParams {
+                    sub: "alice".into(),
+                    aud: None,
+                    tenant: None,
+                    scopes: vec![],
+                    agent_id: None,
+                    cnf_jkt: None,
+                    ttl_secs: 300,
+                },
+                now,
+            )
+            .unwrap();
+        assert!(verifier.verify_at(&no_aud_jwt, now).await.is_ok());
     }
 
     async fn advance_clock(duration: Duration) {

@@ -33,7 +33,7 @@
 //! or deliberate rebinding between registration and delivery — the
 //! registration-time check only ever sees the URL as written, once.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde_json::{json, Value};
 use synapse_task_store::{EventFilter, PushConfig, TaskStoreError};
@@ -165,13 +165,39 @@ fn is_ipv6_unicast_link_local(v6: Ipv6Addr) -> bool {
     (v6.segments()[0] & 0xffc0) == 0xfe80
 }
 
+/// `true` for an address in the Shared Address Space / CGNAT range
+/// (`100.64.0.0/10`, RFC 6598) — cloud pod-network space, and the range
+/// hosting Alibaba Cloud's `100.100.100.200` metadata endpoint, the same
+/// class of target as the AWS link-local metadata address already refused
+/// by [`Ipv4Addr::is_link_local`].
+fn is_ipv4_cgnat(v4: Ipv4Addr) -> bool {
+    let [a, b, ..] = v4.octets();
+    a == 100 && (b & 0xC0) == 0x40
+}
+
+/// The IPv4 half of [`is_blocked_ip`], factored out so it can also be
+/// applied to an IPv6 address that maps or is compatible with an IPv4
+/// address (see [`is_blocked_ip`]'s own doc for why that matters).
+fn is_ipv4_blocked(v4: Ipv4Addr) -> bool {
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || is_ipv4_cgnat(v4)
+}
+
 /// Refuses loopback, RFC 1918 private, link-local (including the
 /// `169.254.169.254` cloud metadata address, which falls under IPv4
-/// link-local `169.254.0.0/16`) and IPv6 unique-local ranges, plus the
-/// unspecified address in both families. An IPv4-mapped IPv6 address
-/// (`::ffff:a.b.c.d`) is checked against the same IPv4 rules as its mapped
-/// address, so this cannot be bypassed by writing a blocked IPv4 target in
-/// its IPv6-mapped form.
+/// link-local `169.254.0.0/16`), CGNAT (`100.64.0.0/10`, including
+/// Alibaba Cloud's `100.100.100.200` metadata endpoint) and IPv6
+/// unique-local ranges, plus the unspecified address in both families.
+///
+/// An IPv6 address that maps (`::ffff:a.b.c.d`) or is *compatible with*
+/// (`::a.b.c.d`, the deprecated form) an IPv4 address is checked against
+/// the same IPv4 rules as that address — `Ipv6Addr::to_ipv4` (not
+/// `to_ipv4_mapped`, which only recognizes the mapped form) covers both,
+/// so this cannot be bypassed by writing a blocked IPv4 target in either
+/// IPv6-embedded form.
 ///
 /// This is the one authority both the registration-time check (`set`,
 /// literal IPs only) and the delivery-time check (`PushDispatcher`, every
@@ -179,17 +205,13 @@ fn is_ipv6_unicast_link_local(v6: Ipv6Addr) -> bool {
 /// of "blocked address range" in this module.
 fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-        }
+        IpAddr::V4(v4) => is_ipv4_blocked(v4),
         IpAddr::V6(v6) => {
             v6.is_loopback()
                 || v6.is_unspecified()
                 || is_ipv6_unique_local(v6)
                 || is_ipv6_unicast_link_local(v6)
-                || v6.to_ipv4_mapped().is_some_and(|v4| {
-                    v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-                })
+                || v6.to_ipv4().is_some_and(is_ipv4_blocked)
         }
     }
 }
@@ -203,6 +225,37 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
 /// operator-configured (`SYNAPSE_TASKS_PUSH_ALLOWLIST`), not request-sized.
 fn allowlist_permits(allowlist: &[String], host: &str) -> bool {
     allowlist.iter().any(|h| h.eq_ignore_ascii_case(host))
+}
+
+/// The URL's host exactly as an operator would write it in
+/// `SYNAPSE_TASKS_PUSH_ALLOWLIST`: a domain name as written (lowercased),
+/// or a literal IP address *without* the `[...]` RFC 3986 delimiter
+/// `Url::host_str()` keeps around an IPv6 literal. Reads `Url::host()`
+/// (`url::Host`) rather than `host_str()` for exactly this reason — the
+/// bracket is a URL-syntax artifact, not part of the host identity an
+/// allowlist entry or `IpAddr::from_str` ever deals in.
+fn canonical_host(url: &reqwest::Url) -> Option<String> {
+    match url.host()? {
+        url::Host::Domain(d) => Some(d.to_ascii_lowercase()),
+        url::Host::Ipv4(v4) => Some(v4.to_string()),
+        url::Host::Ipv6(v6) => Some(v6.to_string()),
+    }
+}
+
+/// The URL's host as a literal IP address, or `None` for a domain name.
+/// Reads `Url::host()` directly rather than re-parsing `Url::host_str()`:
+/// for an IPv6 literal, `host_str()` returns the bracketed form
+/// (`"[::1]"`), which `IpAddr::from_str` rejects outright — silently
+/// treating a real IPv6 target as "not a literal IP" and letting it fall
+/// through to the permissive hostname path. That bypass is exactly why
+/// this function exists rather than every call site parsing `host_str()`
+/// for itself.
+fn literal_ip(url: &reqwest::Url) -> Option<IpAddr> {
+    match url.host()? {
+        url::Host::Ipv4(v4) => Some(IpAddr::V4(v4)),
+        url::Host::Ipv6(v6) => Some(IpAddr::V6(v6)),
+        url::Host::Domain(_) => None,
+    }
 }
 
 /// Registration-time guard applied by `set`: refuses a `pushNotificationConfig.url`
@@ -221,11 +274,10 @@ fn validate_registration_target(url: &str, allowlist: &[String]) -> Result<(), G
     let parsed = reqwest::Url::parse(url).map_err(|e| {
         GatewayError::BadRequest(format!("invalid pushNotificationConfig.url: {e}"))
     })?;
-    let host = parsed.host_str();
-    if host.is_some_and(|h| allowlist_permits(allowlist, h)) {
+    if canonical_host(&parsed).is_some_and(|h| allowlist_permits(allowlist, &h)) {
         return Ok(());
     }
-    match host.and_then(|h| h.parse::<IpAddr>().ok()) {
+    match literal_ip(&parsed) {
         Some(ip) if is_blocked_ip(ip) => Err(GatewayError::BadRequest(format!(
             "pushNotificationConfig.url resolves to a disallowed address ({ip}); \
              private, loopback, link-local and unique-local targets are refused \
@@ -351,6 +403,138 @@ async fn delete(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayErr
     Ok(Value::Null)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_blocked_ip_blocks_every_reserved_ipv4_range() {
+        let blocked = [
+            "127.0.0.1",       // loopback
+            "10.0.0.1",        // RFC 1918 private
+            "172.16.0.1",      // RFC 1918 private
+            "192.168.1.1",     // RFC 1918 private
+            "169.254.169.254", // link-local / cloud metadata (AWS, GCP)
+            "169.254.0.1",     // link-local
+            "0.0.0.0",         // unspecified
+            "100.64.0.1",      // CGNAT lower bound
+            "100.100.100.200", // CGNAT (Alibaba Cloud metadata)
+            "100.127.255.255", // CGNAT upper bound
+        ];
+        for ip in blocked {
+            assert!(is_blocked_ip(ip.parse().unwrap()), "{ip} must be blocked");
+        }
+    }
+
+    #[test]
+    fn is_blocked_ip_allows_ordinary_public_ipv4() {
+        let allowed = [
+            "8.8.8.8",
+            "1.1.1.1",
+            "93.184.216.34",
+            "100.63.255.255", // just below the CGNAT range
+            "100.128.0.0",    // just above the CGNAT range
+        ];
+        for ip in allowed {
+            assert!(
+                !is_blocked_ip(ip.parse().unwrap()),
+                "{ip} must not be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn is_blocked_ip_blocks_every_reserved_ipv6_range_and_embedded_ipv4() {
+        let blocked = [
+            "::1",                    // loopback
+            "::",                     // unspecified
+            "fd00::1",                // unique local
+            "fdff:ffff::1",           // unique local, upper end of fc00::/7
+            "fe80::1",                // link-local unicast
+            "febf:ffff::1",           // link-local unicast, upper end of fe80::/10
+            "::ffff:127.0.0.1",       // IPv4-mapped loopback
+            "::ffff:169.254.169.254", // IPv4-mapped link-local metadata
+            "::ffff:100.100.100.200", // IPv4-mapped CGNAT metadata
+            "::127.0.0.1",            // IPv4-compatible (deprecated form) loopback
+        ];
+        for ip in blocked {
+            assert!(is_blocked_ip(ip.parse().unwrap()), "{ip} must be blocked");
+        }
+    }
+
+    #[test]
+    fn is_blocked_ip_allows_ordinary_public_ipv6() {
+        let allowed = [
+            "2001:4860:4860::8888",
+            "2606:4700:4700::1111",
+            "::ffff:8.8.8.8", // IPv4-mapped, but the mapped address is public
+        ];
+        for ip in allowed {
+            assert!(
+                !is_blocked_ip(ip.parse().unwrap()),
+                "{ip} must not be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn allowlist_permits_matches_case_insensitively_and_denies_by_default() {
+        let allow = vec!["Internal.Example.Corp".to_string(), "10.0.0.1".to_string()];
+        assert!(allowlist_permits(&allow, "internal.example.corp"));
+        assert!(allowlist_permits(&allow, "INTERNAL.EXAMPLE.CORP"));
+        assert!(allowlist_permits(&allow, "10.0.0.1"));
+        assert!(!allowlist_permits(&allow, "10.0.0.2"));
+        assert!(!allowlist_permits(&Vec::new(), "anything"));
+    }
+
+    #[test]
+    fn validate_registration_target_refuses_blocked_literals_in_both_address_families() {
+        let no_allowlist: &[String] = &[];
+        for url in [
+            "http://127.0.0.1/hook",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/hook",
+            "http://[fd00::1]/hook",
+            "http://[::ffff:169.254.169.254]/hook",
+        ] {
+            assert!(
+                validate_registration_target(url, no_allowlist).is_err(),
+                "{url} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_registration_target_allows_public_hosts_and_literals() {
+        let no_allowlist: &[String] = &[];
+        for url in [
+            "https://example.com/hook",
+            "http://8.8.8.8/hook",
+            "http://[2001:4860:4860::8888]/hook",
+        ] {
+            assert!(
+                validate_registration_target(url, no_allowlist).is_ok(),
+                "{url} must be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_registration_target_honors_allowlist_for_both_address_families() {
+        assert!(
+            validate_registration_target("http://10.0.0.1/hook", &["10.0.0.1".to_string()]).is_ok()
+        );
+        assert!(
+            validate_registration_target("http://[fd00::1]/hook", &["fd00::1".to_string()]).is_ok()
+        );
+        // An allowlist entry for a *different* host must not grant a pass.
+        assert!(
+            validate_registration_target("http://10.0.0.1/hook", &["10.0.0.2".to_string()])
+                .is_err()
+        );
+    }
+}
+
 // ===========================================================================
 // Delivery (Task 9): the signed JWT, per-attempt SSRF address checking, and
 // bounded retry. `#[cfg(feature = "server")]` because it needs
@@ -361,7 +545,7 @@ async fn delete(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayErr
 
 #[cfg(feature = "server")]
 mod delivery {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     use std::future::Future;
     use std::net::{IpAddr, SocketAddr};
     use std::pin::Pin;
@@ -369,10 +553,11 @@ mod delivery {
     use std::time::Duration;
 
     use backon::{ExponentialBuilder, Retryable};
-    use serde_json::json;
+    use chrono::Utc;
+    use serde_json::{json, Value};
     use synapse_identity::MintTokenParams;
     use synapse_identity::StsSigner;
-    use synapse_task_store::{EventFilter, PushConfig, TaskState, TaskStore};
+    use synapse_task_store::{EventFilter, NewTaskEvent, PushConfig, TaskState, TaskStore};
     use tokio::sync::mpsc;
 
     use super::is_blocked_ip;
@@ -384,8 +569,6 @@ mod delivery {
     /// rather than ever blocking the caller — see [`PushHandle::notify`].
     const PUSH_CHANNEL_CAPACITY: usize = 1024;
 
-    /// The audience minted into every push delivery's bearer JWT.
-    const PUSH_JWT_AUDIENCE: &str = "synapse-gateway-push";
     /// Lifetime of a push delivery's bearer JWT — long enough to outlast the
     /// retry budget below with room to spare.
     const PUSH_JWT_TTL_SECS: u64 = 300;
@@ -433,31 +616,23 @@ mod delivery {
     /// host string case-insensitively (not against a resolved address), so
     /// an allowlisted entry names the target the operator intends, not an
     /// IP that happens to be current today.
+    ///
+    /// Always built via [`PushAllowlist::new`] from `Config::tasks_push_allowlist`
+    /// (parsed and validated once, at boot, in `config.rs` — loudly, not
+    /// silently, on a malformed entry). This type does not parse
+    /// `SYNAPSE_TASKS_PUSH_ALLOWLIST` itself: an earlier revision had its own
+    /// `from_env` here, which read the env var again and silently dropped
+    /// blank entries — the exact failure mode `config.rs`'s parser now
+    /// refuses outright. That second, more lenient parser was dead code
+    /// (nothing called it) but `pub`, so nothing would have caught a future
+    /// caller reviving it and silently reintroducing the gap. Deleted
+    /// rather than left unused.
     #[derive(Debug, Clone, Default)]
     pub struct PushAllowlist(HashSet<String>);
 
     impl PushAllowlist {
-        /// Parses a comma-separated `SYNAPSE_TASKS_PUSH_ALLOWLIST` from an
-        /// env map, matching this crate's other `*_from_env` helpers (e.g.
-        /// `TaskLimits::from_env`, `tasks/mod.rs:140`). Blank and
-        /// whitespace-only entries are dropped; unset or empty is the empty
-        /// (deny-all-exceptions) allowlist.
-        pub fn from_env(env: &HashMap<String, String>) -> Self {
-            let hosts = env
-                .get("SYNAPSE_TASKS_PUSH_ALLOWLIST")
-                .map(|raw| {
-                    raw.split(',')
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-            Self(hosts)
-        }
-
-        /// Builds an allowlist directly from host strings (the construction
-        /// tests use, and any future caller that already has a parsed list
-        /// rather than a raw env map).
+        /// Builds an allowlist from already-parsed host strings — in
+        /// production, `Config::tasks_push_allowlist`.
         pub fn new(hosts: impl IntoIterator<Item = String>) -> Self {
             Self(hosts.into_iter().map(|h| h.to_ascii_lowercase()).collect())
         }
@@ -584,10 +759,16 @@ mod delivery {
         allowlist: &PushAllowlist,
         resolver: &dyn HostResolver,
     ) -> Result<(), DeliveryError> {
-        let host = url
-            .host_str()
-            .ok_or_else(|| DeliveryError::Blocked("push url has no host".to_string()))?
-            .to_string();
+        // `super::canonical_host`, not `url.host_str()`: for an IPv6
+        // literal, `host_str()` is bracketed (`"[::1]"`), which neither
+        // `resolve_checked`'s `IpAddr::from_str` fast path nor a real DNS
+        // resolver accepts — the exact bracket bypass `validate_registration_target`
+        // closed on the registration side (see its doc for the full
+        // explanation). Using the same canonicalization here means an
+        // IPv6 literal target is actually deliverable, not merely refused
+        // by resolver quirk and mislabelled `exhausted` instead of `blocked`.
+        let host = super::canonical_host(url)
+            .ok_or_else(|| DeliveryError::Blocked("push url has no host".to_string()))?;
         let port = url.port_or_known_default().unwrap_or(80);
 
         let resolved = resolve_checked(&host, resolver, allowlist).await?;
@@ -619,10 +800,32 @@ mod delivery {
     /// gateway's own `/.well-known/jwks.json` (`auth.rs`'s `jwks_handler`,
     /// served from the very same [`StsSigner`]) — deliberately the existing
     /// STS signer and JWKS endpoint, not a second key or a second endpoint.
-    fn mint_push_jwt(signer: &StsSigner, task_id: &str) -> Result<String, DeliveryError> {
+    ///
+    /// `aud` is `"{PUSH_JWT_AUDIENCE_PREFIX}{receiver_origin}"` — bound to
+    /// *this one delivery's* receiver, not a constant shared across every
+    /// push delivery this gateway ever makes. A constant audience would let
+    /// any one receiver that ever held a valid push JWT for a task replay
+    /// it against any *other* webhook registered for that same task within
+    /// the token's lifetime; binding `aud` to the receiver's own origin
+    /// means a receiver's copy of the token is useless anywhere else. The
+    /// `"push:"` prefix is the other half of this defense (see
+    /// `crate::auth::PUSH_JWT_AUDIENCE_PREFIX`'s own doc): it lets this
+    /// gateway's own general-purpose verifier recognize and refuse a push
+    /// token outright, regardless of which receiver's origin follows the
+    /// prefix, so a push token can never be replayed against this
+    /// gateway's own protected API surface either. Each half alone is
+    /// insufficient; together they close both replay directions.
+    fn mint_push_jwt(
+        signer: &StsSigner,
+        task_id: &str,
+        receiver_origin: &str,
+    ) -> Result<String, DeliveryError> {
         let params = MintTokenParams {
             sub: format!("task:{task_id}"),
-            aud: Some(PUSH_JWT_AUDIENCE.to_string()),
+            aud: Some(format!(
+                "{}{receiver_origin}",
+                crate::auth::PUSH_JWT_AUDIENCE_PREFIX
+            )),
             tenant: None,
             scopes: vec!["push".to_string()],
             agent_id: None,
@@ -635,6 +838,49 @@ mod delivery {
             .map_err(|e| DeliveryError::Sign(e.to_string()))
     }
 
+    /// Appends one entry to `task_id`'s event log (`TaskStore::append_event`)
+    /// recording a push-delivery outcome the task record must not lose
+    /// silently — `"push_delivery_exhausted"` (every retryable attempt
+    /// failed) and `"push_delivery_dropped"` (the dispatch channel was
+    /// full) are the two callers of this today. Best-effort: a failure to
+    /// append is logged, not propagated — the metric already recorded the
+    /// outcome, so this is additional visibility on the task record, not
+    /// the only record of what happened.
+    async fn record_push_event(
+        store: &dyn TaskStore,
+        task_id: &str,
+        event_type: &'static str,
+        details: Value,
+    ) {
+        let event = NewTaskEvent {
+            timestamp: Utc::now(),
+            event_type: event_type.to_string(),
+            details,
+        };
+        if let Err(e) = store.append_event(task_id, &event).await {
+            tracing::warn!(
+                task_id,
+                event_type,
+                error = %e,
+                "failed to record push delivery outcome on task record"
+            );
+        }
+    }
+
+    /// The dispatcher-level dependencies every delivery needs, identical
+    /// across every config a single `PushJob` fans out to — bundled so
+    /// `deliver_with_retry` takes one borrow per *kind* of dependency
+    /// rather than five, the same shared environment
+    /// `PushDispatcher::spawn_with_resolver`'s loop already clones once
+    /// per config.
+    struct DeliveryDeps<'a> {
+        signer: &'a StsSigner,
+        allowlist: &'a PushAllowlist,
+        resolver: &'a dyn HostResolver,
+        metrics: &'a GatewayMetrics,
+        store: &'a dyn TaskStore,
+    }
+
     /// Runs one config's delivery to exhaustion (bounded retry with
     /// backoff, `resilience::Profile::Aggressive`'s already-defined 5
     /// attempts — reused rather than a second set of magic numbers) and
@@ -643,16 +889,23 @@ mod delivery {
     /// (the SSRF check refused it — recorded once, since `Blocked` is never
     /// retried), or `"exhausted"` (every retryable attempt failed, or a
     /// single non-retryable-but-not-blocked failure like a malformed target
-    /// or a 4xx the receiver will not accept on resubmission).
+    /// or a 4xx the receiver will not accept on resubmission). An
+    /// `"exhausted"` outcome is also appended to `task_id`'s own event log
+    /// (`record_push_event`) — the metric alone names a count, not *which*
+    /// task's delivery failed.
     async fn deliver_with_retry(
         task_id: &str,
         event: PushEvent,
         cfg: &PushConfig,
-        signer: &StsSigner,
-        allowlist: &PushAllowlist,
-        resolver: &dyn HostResolver,
-        metrics: &GatewayMetrics,
+        deps: DeliveryDeps<'_>,
     ) {
+        let DeliveryDeps {
+            signer,
+            allowlist,
+            resolver,
+            metrics,
+            store,
+        } = deps;
         let url = match reqwest::Url::parse(&cfg.url) {
             Ok(u) => u,
             Err(e) => {
@@ -666,11 +919,21 @@ mod delivery {
                 return;
             }
         };
+        let receiver_origin = url.origin().ascii_serialization();
 
-        let body = json!({
+        let mut body = json!({
             "taskId": task_id,
             "event": event.wire_name(),
         });
+        // `Terminal` is the one event whose wire name alone is ambiguous:
+        // `Completed`, `Failed`, `Canceled` and `Rejected` all serialize as
+        // the same `"terminal"` `event` field, so without the resulting
+        // state in the body a receiver cannot tell them apart without a
+        // follow-up `tasks/get` — defeating much of the point of a
+        // terminal notification in the first place.
+        if let PushEvent::Terminal(state) = event {
+            body["state"] = serde_json::to_value(state).unwrap_or(Value::Null);
+        }
 
         let policy = crate::resilience::Profile::Aggressive.policy();
         let mut builder = ExponentialBuilder::default()
@@ -683,7 +946,7 @@ mod delivery {
         }
 
         let outcome = (|| async {
-            let jwt = mint_push_jwt(signer, task_id)?;
+            let jwt = mint_push_jwt(signer, task_id, &receiver_origin)?;
             attempt_delivery(
                 &url,
                 &jwt,
@@ -726,6 +989,17 @@ mod delivery {
                     "push delivery exhausted its retry budget"
                 );
                 metrics.push_attempt("exhausted");
+                record_push_event(
+                    store,
+                    task_id,
+                    "push_delivery_exhausted",
+                    json!({
+                        "configId": cfg.config_id,
+                        "event": event.wire_name(),
+                        "reason": e.to_string(),
+                    }),
+                )
+                .await;
             }
         }
     }
@@ -745,6 +1019,7 @@ mod delivery {
     pub struct PushHandle {
         tx: mpsc::Sender<PushJob>,
         metrics: Arc<GatewayMetrics>,
+        store: Arc<dyn TaskStore>,
     }
 
     impl PushHandle {
@@ -757,6 +1032,16 @@ mod delivery {
         /// notification and counts
         /// `synapse_a2a_push_attempts_total{outcome="dropped"}` rather than
         /// ever waiting, the same trade `LedgerHandle::enqueue` makes.
+        ///
+        /// A dropped notification also loses a terminal/`InputRequired`
+        /// signal for `task_id` with nothing recorded against it, so —
+        /// still without this method itself awaiting anything — it spawns
+        /// a detached task to append a `"push_delivery_dropped"` event to
+        /// `task_id`'s own log (`record_push_event`), the same visibility
+        /// an exhausted delivery gets. Which config(s) would have received
+        /// it is not yet known at this point (configs are only loaded once
+        /// the background dispatcher picks the job up), so this event
+        /// names the task and event only, not a `configId`.
         pub fn notify(&self, task_id: &str, event: PushEvent) {
             let job = PushJob {
                 task_id: task_id.to_string(),
@@ -764,6 +1049,20 @@ mod delivery {
             };
             if self.tx.try_send(job).is_err() {
                 self.metrics.push_attempt("dropped");
+                let store = self.store.clone();
+                let task_id = task_id.to_string();
+                tokio::spawn(async move {
+                    record_push_event(
+                        store.as_ref(),
+                        &task_id,
+                        "push_delivery_dropped",
+                        json!({
+                            "event": event.wire_name(),
+                            "reason": "push dispatch channel was full",
+                        }),
+                    )
+                    .await;
+                });
             }
         }
     }
@@ -813,10 +1112,11 @@ mod delivery {
         ) -> PushHandle {
             let (tx, mut rx) = mpsc::channel::<PushJob>(PUSH_CHANNEL_CAPACITY);
             let worker_metrics = metrics.clone();
+            let worker_store = store.clone();
 
             tokio::spawn(async move {
                 while let Some(job) = rx.recv().await {
-                    let configs = match store.push_configs(&job.task_id).await {
+                    let configs = match worker_store.push_configs(&job.task_id).await {
                         Ok(configs) => configs,
                         Err(e) => {
                             tracing::warn!(
@@ -834,6 +1134,7 @@ mod delivery {
                         let allowlist = allowlist.clone();
                         let resolver = resolver.clone();
                         let metrics = worker_metrics.clone();
+                        let store = worker_store.clone();
                         let task_id = job.task_id.clone();
                         let event = job.event;
                         tokio::spawn(async move {
@@ -841,10 +1142,13 @@ mod delivery {
                                 &task_id,
                                 event,
                                 &cfg,
-                                signer.as_ref(),
-                                &allowlist,
-                                resolver.as_ref(),
-                                metrics.as_ref(),
+                                DeliveryDeps {
+                                    signer: signer.as_ref(),
+                                    allowlist: &allowlist,
+                                    resolver: resolver.as_ref(),
+                                    metrics: metrics.as_ref(),
+                                    store: store.as_ref(),
+                                },
                             )
                             .await;
                         });
@@ -853,7 +1157,37 @@ mod delivery {
                 tracing::warn!("push dispatcher background writer stopped");
             });
 
-            PushHandle { tx, metrics }
+            PushHandle { tx, metrics, store }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn is_retryable_classifies_each_delivery_error_variant() {
+            assert!(
+                !is_retryable(&DeliveryError::Blocked("x".into())),
+                "a blocked attempt must never be retried"
+            );
+            assert!(
+                is_retryable(&DeliveryError::Resolve("x".into())),
+                "a resolution failure is transient and must be retried"
+            );
+            assert!(
+                !is_retryable(&DeliveryError::Sign("x".into())),
+                "a signing failure is not network-transient and must not be retried"
+            );
+            assert!(is_retryable(&DeliveryError::Status(500)));
+            assert!(is_retryable(&DeliveryError::Status(429)));
+            assert!(is_retryable(&DeliveryError::Status(408)));
+            assert!(
+                !is_retryable(&DeliveryError::Status(404)),
+                "a 4xx (other than 408/429) will not succeed on resubmission"
+            );
+            assert!(!is_retryable(&DeliveryError::Status(400)));
+            assert!(!is_retryable(&DeliveryError::Status(401)));
         }
     }
 }

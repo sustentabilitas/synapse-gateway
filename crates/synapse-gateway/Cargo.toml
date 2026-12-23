@@ -25,6 +25,7 @@ tokio = { workspace = true }
 tower = { workspace = true, optional = true }
 tower-http = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["rustls-tls-manual-roots-no-provider"] }
+url = { workspace = true }
 genai = "=0.6.0-beta.19"
 google-cloud-auth = "1.9"
 rustls = { workspace = true }
