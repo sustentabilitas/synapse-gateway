@@ -37,12 +37,28 @@
 //! every call rather than caching a local count — `TaskRecord.last_seq` is
 //! already the authoritative, store-maintained count of events appended, so
 //! no second piece of mutable state is needed to track it. This costs an
-//! extra round trip per frame but keeps the log honest under concurrent
-//! appends (e.g. a push-delivery event landing between two frames) at the
-//! cost of a narrow race if two writers both observe `last_seq == max`
-//! simultaneously and both append the truncation marker — acceptable here
-//! because `TasksMode::Broker` is a single-writer-per-task design (the lease
-//! CAS, Tasks 16-18); it is not a guarantee this module makes on its own.
+//! extra round trip per frame.
+//!
+//! **The `>= max` region must *ensure* a marker exists, not fire on one
+//! exact boundary value.** `append_event` is the only thing that bumps
+//! `last_seq`, and Task 9's push-delivery events (`push_delivery_exhausted`,
+//! `push_delivery_dropped`) share this task's own seq sequence — so a
+//! push-delivery event landing while `last_seq == max` steps `last_seq` to
+//! `max + 1` without ever appending a marker. A naive
+//! `last_seq.cmp(&max)` match that appends the marker only on `Equal` would
+//! then skip it forever on every later `Greater` call, leaving the log
+//! silently stopped at `max` entries with nothing recording the truncation
+//! — exactly the silently-partial-history outcome this module exists to
+//! forbid. Instead, every call in the `>= max` region checks whether the
+//! log's last entry is already a truncation marker
+//! ([`TaskBroker::read_events`] at `last_seq - 1`) and appends one if it
+//! is not — idempotent regardless of how far `last_seq` overshot `max`, and
+//! still at most one marker ever, since the first call to find none makes
+//! the next call's check true. This *is* a guarantee under concurrent
+//! appends to the same task (unlike the narrow two-writers-both-miss race a
+//! single-value-equality check would have), modulo `TasksMode::Broker`'s
+//! own single-writer-per-task design (the lease CAS, Tasks 16-18) for the
+//! read-then-write itself not being atomic.
 
 use std::sync::Arc;
 
@@ -113,11 +129,48 @@ impl EventLog {
         let max_events = u64::from(self.broker.limits().max_events_per_task);
         let last_seq = self.current_last_seq(task_id).await;
 
-        match last_seq.cmp(&max_events) {
-            std::cmp::Ordering::Greater => Ok(AppendOutcome::Truncated),
-            std::cmp::Ordering::Equal => self.append_truncation_marker(task_id).await,
-            std::cmp::Ordering::Less => self.append_frame(task_id, frame).await,
+        match last_seq < max_events {
+            true => self.append_frame(task_id, frame).await,
+            false => self.ensure_truncation_marker(task_id, last_seq).await,
         }
+    }
+
+    /// The `>= max` region's entry point — see the module docs on why this
+    /// must *ensure* a marker exists (idempotent, re-checked every call)
+    /// rather than fire once on `last_seq == max` and never again.
+    async fn ensure_truncation_marker(
+        &self,
+        task_id: &str,
+        last_seq: u64,
+    ) -> Result<AppendOutcome, GatewayError> {
+        match self
+            .last_event_is_truncation_marker(task_id, last_seq)
+            .await
+        {
+            true => Ok(AppendOutcome::Truncated),
+            false => self.append_truncation_marker(task_id).await,
+        }
+    }
+
+    /// Whether the event at `last_seq` (the most recently appended one, by
+    /// definition) is already a truncation marker — read via
+    /// `TaskBroker::read_events` at `last_seq - 1` rather than, say,
+    /// tracking a local flag, for the same reason `current_last_seq` itself
+    /// re-reads the store: a local flag would go stale the moment another
+    /// writer (Task 9's push-delivery events) appends anything else.
+    /// `last_seq == 0` (nothing appended yet) is defensively treated as
+    /// "no marker" without a store call, since `after_seq` has no valid
+    /// predecessor to ask the store about.
+    async fn last_event_is_truncation_marker(&self, task_id: &str, last_seq: u64) -> bool {
+        let Some(after_seq) = last_seq.checked_sub(1) else {
+            return false;
+        };
+        self.broker
+            .read_events(task_id, after_seq, 1)
+            .await
+            .ok()
+            .and_then(|events| events.into_iter().next())
+            .is_some_and(|event| event.event_type == TRUNCATED_EVENT_TYPE)
     }
 
     async fn current_last_seq(&self, task_id: &str) -> u64 {
@@ -460,6 +513,73 @@ mod tests {
         assert!(
             !record.degraded,
             "truncation is an expected limit, not a fault"
+        );
+    }
+
+    /// Regression for the CRITICAL finding on review round 1: an
+    /// out-of-band event (standing in for Task 9's `push_delivery_*`
+    /// events, which share this task's own seq sequence) lands exactly
+    /// when `last_seq == max`, stepping `last_seq` to `max + 1` without
+    /// ever going through `append_then_forward`'s own boundary. The next
+    /// frame must still get a marker — never silently skip it because
+    /// `last_seq` has already overshot `max` by the time this call sees it.
+    #[tokio::test]
+    async fn cap_boundary_skipped_by_an_intervening_event_still_gets_a_marker() {
+        let store: Arc<dyn TaskStore> =
+            Arc::new(synapse_task_store::memory::MemoryTaskStore::new());
+        let broker = Arc::new(TaskBroker::new(
+            store.clone(),
+            TasksMode::Broker,
+            limits_with_cap(3),
+        ));
+        let task_id = new_task(&broker).await;
+        let log = EventLog::new(broker.clone(), Arc::new(GatewayMetrics::default()));
+
+        // Reach the cap exactly (seq 1..=3), then let an out-of-band event
+        // (not through `EventLog` at all, exactly like Task 9's push
+        // delivery) land at seq 4 — `last_seq` is now `max + 1`, past the
+        // one boundary value a naive `Equal` check would have caught.
+        for i in 0..3u32 {
+            log.append_then_forward(&task_id, &Bytes::from(format!("data: {i}\n\n")))
+                .await
+                .unwrap();
+        }
+        broker
+            .append_event(
+                &task_id,
+                &NewTaskEvent {
+                    timestamp: Utc::now(),
+                    event_type: "push_delivery_exhausted".to_string(),
+                    details: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+
+        let outcome = log
+            .append_then_forward(&task_id, &Bytes::from_static(b"data: late\n\n"))
+            .await
+            .unwrap();
+        assert_eq!(outcome, AppendOutcome::Truncated);
+
+        let events = store.read_events(&task_id, 0, 100).await.unwrap();
+        // 3 frames + the intervening push-delivery event + exactly one
+        // truncation marker, appended now despite `last_seq` already
+        // having overshot `max_events_per_task` before this call started.
+        assert_eq!(events.len(), 5);
+        assert_eq!(events.last().unwrap().event_type, TRUNCATED_EVENT_TYPE);
+
+        // A second call after the marker exists must not write a second one.
+        let second = log
+            .append_then_forward(&task_id, &Bytes::from_static(b"data: later\n\n"))
+            .await
+            .unwrap();
+        assert_eq!(second, AppendOutcome::Truncated);
+        let events_after = store.read_events(&task_id, 0, 100).await.unwrap();
+        assert_eq!(
+            events_after.len(),
+            5,
+            "no second truncation marker is ever written"
         );
     }
 }

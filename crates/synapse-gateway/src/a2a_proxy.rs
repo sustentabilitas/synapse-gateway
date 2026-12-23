@@ -1047,6 +1047,7 @@ async fn proxy_a2a_agent(
             span: span_for_stream,
             trace_scope: Some(a2a_scope),
             finalized: false,
+            task_id: task_id_for_stream.clone(),
         };
         let sse_stream = A2aSseStream::new(
             resp.bytes_stream(),
@@ -1943,6 +1944,12 @@ struct A2aStreamFinalizer {
     span: Option<crate::trace_ctx::ActiveSpan>,
     trace_scope: Option<crate::trace_ctx::TaskTraceScope>,
     finalized: bool,
+    /// The Synapse task id this stream is brokered against, if any — set
+    /// once at construction (the SSE branch of `proxy_a2a_agent`) and
+    /// threaded into the ledger row by `finalize` below, the same way
+    /// `apply_task_mirroring` does for the unary path. `None` under
+    /// `TasksMode::Disabled` or for a method with no task semantics.
+    task_id: Option<String>,
 }
 
 impl A2aStreamFinalizer {
@@ -1991,7 +1998,7 @@ impl A2aStreamFinalizer {
             &self.route,
             &self.request_id,
             ledger_status,
-            None,
+            self.task_id.as_deref(),
         );
     }
 
@@ -2307,6 +2314,72 @@ type PersistResult = (
     Result<crate::tasks::events::AppendOutcome, GatewayError>,
 );
 
+/// Extracts the JSON-RPC `result` value from one already-delimited SSE
+/// frame, for the (bounded, at-most-once-per-stream) task-lifecycle checks
+/// in `A2aSseStream::lifecycle_work_for` — deliberately a standalone
+/// function rather than reusing `A2aStreamFinalizer::inspect_frame`'s own
+/// `data:`-line extraction, since that method's job is producing a
+/// `FrameVerdict` (forward/mask/block), not handing back the parsed value.
+/// Returns `None` for anything that isn't a single `data:` JSON-RPC object
+/// carrying a `result` — exactly the frames `derive_event_from_envelope`
+/// and `extract_upstream_task_id` are documented to treat as carrying no
+/// task signal at all.
+fn parse_sse_result(frame: &[u8]) -> Option<Value> {
+    let text = String::from_utf8_lossy(frame);
+    let data_lines: Vec<&str> = text
+        .split('\n')
+        .filter_map(|raw_line| {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            line.strip_prefix("data:")
+                .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))
+                .or(if line == "data" { Some("") } else { None })
+        })
+        .collect();
+    if data_lines.is_empty() {
+        return None;
+    }
+    let joined = data_lines.join("\n");
+    let parsed: Value = serde_json::from_str(joined.trim()).ok()?;
+    parsed.get("result").cloned()
+}
+
+/// The bounded (never-per-frame) task-lifecycle work one frame implies —
+/// see `A2aSseStream::lifecycle_work_for`'s docs. Each field is `apply`ed
+/// at most once across a stream's entire lifetime.
+struct LifecycleWork {
+    promote_working: bool,
+    learned_upstream_id: Option<String>,
+    terminal: Option<TaskState>,
+}
+
+impl LifecycleWork {
+    async fn apply(self, gateway: &Gateway, agent_id: &str, task_id: &str) {
+        if self.promote_working {
+            apply_broker_event_and_record_metrics(
+                gateway,
+                agent_id,
+                task_id,
+                UpstreamEvent::Frame(TaskState::Working),
+            )
+            .await;
+        }
+        if let Some(upstream_id) = self.learned_upstream_id {
+            if let Some(broker) = gateway.task_broker.as_ref() {
+                let _ = broker.set_upstream_task_id(task_id, &upstream_id).await;
+            }
+        }
+        if let Some(state) = self.terminal {
+            apply_broker_event_and_record_metrics(
+                gateway,
+                agent_id,
+                task_id,
+                UpstreamEvent::Frame(state),
+            )
+            .await;
+        }
+    }
+}
+
 struct A2aSseStream<S> {
     upstream: Option<S>,
     raw_buf: Vec<u8>,
@@ -2322,6 +2395,15 @@ struct A2aSseStream<S> {
     /// the front of `pending_persist`, if any. Polled every iteration of
     /// `poll_next`'s loop, the same way `in_flight` is.
     persist_in_flight: Option<BoxFuture<'static, PersistResult>>,
+    /// A synthesized terminal frame (`FrameVerdict::Block`'s `-32001`)
+    /// that arrived in the same `feed_chunk` call as one or more earlier
+    /// `Forward` frames still waiting in `pending_persist`/
+    /// `persist_in_flight`. Held here rather than pushed straight to
+    /// `pending_out`, so the client cannot observe it ahead of a frame
+    /// that was already forwardable before the block was ever detected —
+    /// `poll_next` only moves it to `pending_out` once persistence has
+    /// fully drained.
+    pending_terminal: Option<Bytes>,
     pending_out: VecDeque<Bytes>,
     rpc_id: Value,
     done: bool,
@@ -2332,6 +2414,20 @@ struct A2aSseStream<S> {
     /// which case frames are forwarded without ever being persisted.
     event_log: Option<Arc<EventLog>>,
     task_id: Option<String>,
+    /// Finding 3 (review round 1): whether this stream has already
+    /// promoted its task past `Submitted`. Set at most once, on the first
+    /// successfully-persisted frame, regardless of that frame's content —
+    /// see `lifecycle_work_for`'s docs for why this is bounded rather than
+    /// per-frame.
+    promoted_to_working: bool,
+    /// Whether a frame has already been seen deriving a terminal state.
+    /// Set at most once, so a buggy upstream repeating a terminal-looking
+    /// frame cannot re-trigger `apply` for every one of them.
+    reached_terminal: bool,
+    /// Whether the upstream agent's own task id has already been learned
+    /// and recorded (spec §5.6) for this stream. Set at most once, on the
+    /// first frame that carries one.
+    learned_upstream_id: bool,
 }
 
 impl<S> A2aSseStream<S> {
@@ -2349,12 +2445,16 @@ impl<S> A2aSseStream<S> {
             in_flight: None,
             pending_persist: VecDeque::new(),
             persist_in_flight: None,
+            pending_terminal: None,
             pending_out: VecDeque::new(),
             rpc_id,
             done: false,
             finalizer,
             event_log,
             task_id,
+            promoted_to_working: false,
+            reached_terminal: false,
+            learned_upstream_id: false,
         }
     }
 
@@ -2376,6 +2476,13 @@ impl<S> A2aSseStream<S> {
     /// `pending_persist`. Only called when `persist_in_flight` is `None`
     /// and `pending_persist` is non-empty, so frames are persisted (and
     /// therefore forwarded) strictly in arrival order, one at a time.
+    ///
+    /// Finding 3 (review round 1): also folds in `lifecycle_work_for`'s
+    /// bounded task-lifecycle bookkeeping (at most one `Working` promotion,
+    /// one terminal transition, and one upstream-id capture per *stream*,
+    /// never per frame) into the same future, awaited only when the append
+    /// itself succeeds — a `Broker`-mode append failure aborts the stream
+    /// anyway, so there is nothing left to apply lifecycle changes for.
     fn spawn_persist(&mut self, frame: Bytes) {
         let (Some(event_log), Some(task_id)) = (self.event_log.clone(), self.task_id.clone())
         else {
@@ -2385,10 +2492,59 @@ impl<S> A2aSseStream<S> {
             self.pending_out.push_back(frame);
             return;
         };
+        let lifecycle = self.lifecycle_work_for(&frame);
+        let gateway = self.finalizer.gateway.clone();
+        let agent_id = self.finalizer.agent_id.clone();
         self.persist_in_flight = Some(Box::pin(async move {
             let outcome = event_log.append_then_forward(&task_id, &frame).await;
+            if outcome.is_ok() {
+                lifecycle.apply(&gateway, &agent_id, &task_id).await;
+            }
             (frame, outcome)
         }));
+    }
+
+    /// Computes this frame's (at-most-once-per-stream) task-lifecycle
+    /// bookkeeping and marks the corresponding flags so later frames don't
+    /// repeat it. Finding 3 from the first review round requires that a
+    /// stream-minted task progress past `Submitted` and eventually reach a
+    /// terminal state, and that the upstream agent's own id be captured,
+    /// *without* adding a store write (an `apply` call) on every single
+    /// frame the way the event-log append already does. This method only
+    /// ever *decides* what to do, synchronously and cheaply (one SSE
+    /// `data:` parse, no I/O); `LifecycleWork::apply` is what actually
+    /// performs the bounded number of resulting store writes.
+    fn lifecycle_work_for(&mut self, frame: &Bytes) -> LifecycleWork {
+        let result = parse_sse_result(frame);
+
+        let promote_working = !self.promoted_to_working;
+        self.promoted_to_working = true;
+
+        let learned_upstream_id = result
+            .as_ref()
+            .filter(|_| !self.learned_upstream_id)
+            .and_then(extract_upstream_task_id);
+        if learned_upstream_id.is_some() {
+            self.learned_upstream_id = true;
+        }
+
+        let terminal = result
+            .as_ref()
+            .filter(|_| !self.reached_terminal)
+            .and_then(derive_event_from_envelope)
+            .and_then(|event| match event {
+                UpstreamEvent::Frame(state) if state.is_terminal() => Some(state),
+                _ => None,
+            });
+        if terminal.is_some() {
+            self.reached_terminal = true;
+        }
+
+        LifecycleWork {
+            promote_working,
+            learned_upstream_id,
+            terminal,
+        }
     }
 
     fn abort_with_upstream_error(&mut self, message: &str) {
@@ -2466,11 +2622,19 @@ impl<S> A2aSseStream<S> {
                         search_from = 0;
                     }
                     FrameVerdict::Block(err_frame) => {
+                        // Finding 2 (review round 1): an earlier `Forward`
+                        // frame from this same chunk may still be sitting
+                        // in `pending_persist`/`persist_in_flight`,
+                        // unpersisted. The terminal frame must never reach
+                        // the client ahead of it, so it is held in
+                        // `pending_terminal` rather than pushed to
+                        // `pending_out` directly — `poll_next` flushes it
+                        // only once persistence has fully drained.
                         self.raw_buf.clear();
                         self.upstream = None;
                         self.done = true;
                         self.finalizer.finalize("blocked", "blocked");
-                        self.pending_out.push_back(err_frame);
+                        self.pending_terminal = Some(err_frame);
                         return;
                     }
                 }
@@ -2589,10 +2753,23 @@ where
                 }
             }
 
+            // Reached only once `persist_in_flight` is confirmed `None`
+            // above. While a frame is still waiting to be persisted, that
+            // frame (and therefore ordering) takes priority over flushing
+            // `pending_terminal` — see Finding 2 (review round 1) and the
+            // field's own doc.
             if this.persist_in_flight.is_none() {
-                if let Some(frame) = this.pending_persist.pop_front() {
-                    this.spawn_persist(frame);
-                    continue;
+                match this.pending_persist.pop_front() {
+                    Some(frame) => {
+                        this.spawn_persist(frame);
+                        continue;
+                    }
+                    None => {
+                        if let Some(terminal) = this.pending_terminal.take() {
+                            this.pending_out.push_back(terminal);
+                            continue;
+                        }
+                    }
                 }
             }
 
@@ -2752,6 +2929,134 @@ mod tests {
         (Arc::new(builder.build().unwrap()), store, exporter)
     }
 
+    /// Regression for Finding 2 (review round 1): a single upstream chunk
+    /// can carry a `Forward` frame immediately followed by a `Block` frame
+    /// (`find_sse_frame_boundary_picks_earliest_mixed_crlf_or_lf_boundary`
+    /// and the trickled-slices test below both already prove multiple
+    /// complete frames can land in one chunk). The earlier, legitimately
+    /// forwardable frame must reach the client — and the store — before
+    /// the synthesized `-32001` block frame, even though the block frame
+    /// is detected and queued to `pending_out` candidates synchronously
+    /// within the same `feed_chunk` call.
+    #[tokio::test]
+    async fn forward_frame_ahead_of_a_later_blocked_frame_in_the_same_chunk_is_persisted_and_observed_first(
+    ) {
+        let guardrails_toml = r#"
+            [guardrails.block_policy]
+            scanners = []
+            output_scanners = [
+                { type = "ban_substrings", substrings = ["FORBIDDEN_SSE_LEAK"] }
+            ]
+        "#;
+        let (gw, _ledger, _exporter) = build_test_gateway(Some(guardrails_toml));
+
+        let task_store: Arc<dyn synapse_task_store::TaskStore> =
+            Arc::new(synapse_task_store::memory::MemoryTaskStore::new());
+        let broker = Arc::new(TaskBroker::new(
+            task_store,
+            crate::tasks::TasksMode::Broker,
+            crate::tasks::TaskLimits::default(),
+        ));
+        let task_id = broker
+            .create(NewTask {
+                agent_id: "block-agent".into(),
+                tenant: "tenant".into(),
+                workspace: None,
+                user: None,
+                context_id: None,
+            })
+            .await
+            .unwrap()
+            .task_id;
+        let event_log = Arc::new(crate::tasks::events::EventLog::new(
+            broker.clone(),
+            gw.metrics().clone(),
+        ));
+
+        let finalizer = A2aStreamFinalizer {
+            gateway: gw.clone(),
+            snap: gw.snapshot(),
+            ctx: RequestCtx::default(),
+            tenant: "tenant".into(),
+            agent_id: "block-agent".into(),
+            route: "a2a:block-agent".into(),
+            method: "message/stream".into(),
+            request_id: "req-block".into(),
+            policy: "block_policy".into(),
+            has_output: true,
+            has_output_model_armor: false,
+            started: Instant::now(),
+            agg_outcome: "pass",
+            total_scan_secs: 0.0,
+            matched_scanners: Vec::new(),
+            saw_rpc_error: false,
+            quota_lease: None,
+            span: None,
+            trace_scope: None,
+            finalized: false,
+            task_id: Some(task_id.clone()),
+        };
+
+        let safe_frame = format!(
+            "data: {}\n\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": { "kind": "message", "role": "agent", "parts": [{ "kind": "text", "text": "safe content" }] }
+            })
+        );
+        let blocked_frame = format!(
+            "data: {}\n\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": { "kind": "message", "role": "agent", "parts": [{ "kind": "text", "text": "FORBIDDEN_SSE_LEAK" }] }
+            })
+        );
+        // Both frames arrive in ONE chunk, exercising `feed_chunk`'s
+        // synchronous multi-frame-per-chunk loop rather than two separate
+        // `poll_next` iterations.
+        let combined = Bytes::from(format!("{safe_frame}{blocked_frame}"));
+        let upstream = futures::stream::iter(vec![Ok::<_, std::io::Error>(combined)]);
+
+        let mut sse = A2aSseStream::new(
+            upstream,
+            json!(1),
+            finalizer,
+            Some(event_log),
+            Some(task_id.clone()),
+        );
+
+        let mut outputs = Vec::new();
+        while let Some(Ok(chunk)) = sse.next().await {
+            outputs.push(chunk);
+        }
+
+        assert_eq!(
+            outputs.len(),
+            2,
+            "exactly the safe frame then the block error: {outputs:?}"
+        );
+        assert!(
+            std::str::from_utf8(&outputs[0])
+                .unwrap()
+                .contains("safe content"),
+            "the already-forwardable frame must be observed FIRST: {outputs:?}"
+        );
+        assert!(
+            std::str::from_utf8(&outputs[1]).unwrap().contains("-32001"),
+            "the block error must come second, after the earlier frame: {outputs:?}"
+        );
+
+        let events = broker.read_events(&task_id, 0, 10).await.unwrap();
+        assert_eq!(
+            events.len(),
+            1,
+            "only the forwarded frame is persisted, never the synthetic block frame"
+        );
+        assert_eq!(events[0].event_type, crate::tasks::events::FRAME_EVENT_TYPE);
+    }
+
     #[test]
     fn find_sse_frame_boundary_picks_earliest_mixed_crlf_or_lf_boundary() {
         assert_eq!(
@@ -2798,6 +3103,7 @@ mod tests {
             span: None,
             trace_scope: None,
             finalized: true,
+            task_id: None,
         };
         let mut multi_sse = A2aSseStream::new(
             futures::stream::empty::<Result<Bytes, std::io::Error>>(),
@@ -2837,6 +3143,7 @@ mod tests {
             span: None,
             trace_scope: None,
             finalized: false,
+            task_id: None,
         };
         let mut trickle_sse = A2aSseStream::new(
             futures::stream::empty::<Result<Bytes, std::io::Error>>(),
@@ -2886,6 +3193,7 @@ mod tests {
             span: None,
             trace_scope: None,
             finalized: false,
+            task_id: None,
         };
 
         let huge = Bytes::from(vec![b'a'; MAX_SSE_FRAME_BYTES + 128]);
@@ -2950,6 +3258,7 @@ mod tests {
             span: None,
             trace_scope: None,
             finalized: false,
+            task_id: None,
         };
         let tail_frame = format!(
             "data: {}",
@@ -2993,6 +3302,7 @@ mod tests {
                 span: None,
                 trace_scope: None,
                 finalized: false,
+                task_id: None,
             };
             let pending_upstream = futures::stream::pending::<Result<Bytes, std::io::Error>>();
             let _dropped_stream =

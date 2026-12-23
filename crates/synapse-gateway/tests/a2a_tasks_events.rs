@@ -17,6 +17,7 @@ use axum::body::{Body, Bytes};
 use axum::http::{header, Request, StatusCode};
 use axum::routing::post;
 use axum::Router;
+use base64::Engine as _;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use synapse::auth::GatewayAuth;
@@ -263,6 +264,93 @@ async fn spawn_upstream(frame_count: usize) -> SocketAddr {
     addr
 }
 
+/// Spawns an upstream whose `message/stream` response carries a genuine
+/// `status.state` lifecycle (`working` then `completed`) and its own
+/// upstream task id, unlike `spawn_upstream`'s plain `frame_index` frames —
+/// for exercising Finding 3's bounded state-progression fix (`Working`
+/// promotion, terminal transition, upstream-id capture, all without a
+/// store write per frame).
+async fn spawn_upstream_with_lifecycle() -> SocketAddr {
+    let router = Router::new().route(
+        "/a2a",
+        post(|body: Bytes| async move {
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let method = parsed["method"].as_str().unwrap_or_default();
+            let rpc_id = parsed["id"].clone();
+
+            if method == "message/stream" {
+                let frame1 = json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": { "id": "upstream-lifecycle-1", "status": { "state": "working" } },
+                });
+                let frame2 = json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": { "id": "upstream-lifecycle-1", "status": { "state": "completed" } },
+                });
+                let frames = vec![
+                    Ok::<_, std::convert::Infallible>(Bytes::from(format!("data: {frame1}\n\n"))),
+                    Ok(Bytes::from(format!("data: {frame2}\n\n"))),
+                ];
+                return axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(futures::stream::iter(frames)))
+                    .unwrap();
+            }
+
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "id": "upstream-x" } })
+                        .to_string(),
+                ))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    addr
+}
+
+/// Waits (polling) for at least `count` `"a2a"`-lane ledger rows — the
+/// ledger is written asynchronously (`LedgerHandle`'s own bounded
+/// channel), so a row enqueued by `finalize()` is not guaranteed visible
+/// in `store.entries` the instant the HTTP response finishes draining.
+/// Same pattern as `a2a_tasks_mirror.rs`'s own helper of the same name.
+async fn wait_for_a2a_ledger_rows(
+    store: &InMemoryLedger,
+    count: usize,
+) -> Vec<synapse::ledger::UsageEntry> {
+    for _ in 0..1_000 {
+        {
+            let entries: Vec<_> = store
+                .entries
+                .lock()
+                .iter()
+                .filter(|e| e.lane == "a2a")
+                .cloned()
+                .collect();
+            if entries.len() >= count {
+                return entries;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    store
+        .entries
+        .lock()
+        .iter()
+        .filter(|e| e.lane == "a2a")
+        .cloned()
+        .collect()
+}
+
 /// Creates a task via an ordinary `message/send` unary call and returns the
 /// Synapse-minted id, so later tests can continue it via `message/stream`
 /// (the `resolve_existing_task_context` continuation path) rather than
@@ -330,6 +418,31 @@ async fn open_stream(app: axum::Router, agent: &str, task_id: &str) -> axum::res
     resp
 }
 
+/// Opens a `message/stream` call carrying no task id at all — the *create*
+/// arm (Finding 5, review round 1), as opposed to `open_stream`'s
+/// continuation arm, which every other test in this file exercises.
+async fn open_stream_new(app: axum::Router, agent: &str) -> axum::response::Response {
+    app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri(format!("/a2a/agents/{agent}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "message/stream",
+                    "params": { "message": { "role": "user", "parts": [{ "text": "fresh" }] } }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn frames_are_persisted_before_they_reach_the_client() {
     let up_addr = spawn_upstream(4).await;
@@ -345,7 +458,7 @@ async fn frames_are_persisted_before_they_reach_the_client() {
     let resp = open_stream(app, "events-agent", &task_id).await;
     let mut body = resp.into_body();
 
-    let mut frames_seen = 0usize;
+    let mut observed_frames: Vec<Bytes> = Vec::new();
     loop {
         let Some(frame) = body.frame().await else {
             break;
@@ -356,7 +469,8 @@ async fn frames_are_persisted_before_they_reach_the_client() {
         if data.is_empty() {
             continue;
         }
-        frames_seen += 1;
+        observed_frames.push(data);
+        let frames_seen = observed_frames.len();
 
         // By the time this chunk reached the client, the store must
         // already have at least `frames_seen` frame events durably
@@ -372,14 +486,33 @@ async fn frames_are_persisted_before_they_reach_the_client() {
             "client observed frame {frames_seen} but store only has {stored_frames} frame events"
         );
     }
-    assert_eq!(frames_seen, 4);
+    assert_eq!(observed_frames.len(), 4);
 
     let events = store.read_events(&task_id, 0, 100).await.unwrap();
-    let stored_frames = events
+    let frame_events: Vec<_> = events
         .iter()
         .filter(|e| e.event_type == FRAME_EVENT_TYPE)
-        .count();
-    assert_eq!(stored_frames, 4);
+        .collect();
+    assert_eq!(frame_events.len(), 4);
+
+    // Finding 6 (review round 1): `details.frame_b64` must decode back to
+    // *exactly* the bytes the client observed, in order — not merely be
+    // present. An implementation that persisted an empty string, a
+    // truncated prefix, or the wrong frame would otherwise still pass
+    // every other assertion in this file.
+    for (observed, stored) in observed_frames.iter().zip(frame_events.iter()) {
+        let encoded = stored.details["frame_b64"]
+            .as_str()
+            .expect("frame_b64 must be a string");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("frame_b64 must be valid base64");
+        assert_eq!(
+            decoded.as_slice(),
+            observed.as_ref(),
+            "the persisted frame must byte-for-byte match what the client observed"
+        );
+    }
 }
 
 #[tokio::test]
@@ -535,5 +668,175 @@ async fn replay_after_truncation_reports_the_gap() {
         replay.last().map(|e| e.event_type.as_str()),
         Some(TRUNCATED_EVENT_TYPE),
         "the gap marker is the last thing a replay sees, never a silently partial history"
+    );
+}
+
+/// Finding 3 + Finding 4 (review round 1): a `message/stream` call
+/// carrying no existing task id mints a task (the *create* arm — see
+/// Finding 5 below for why this specific arm needed its own test), and
+/// that task must actually progress: `Submitted` on creation, `Working`
+/// on the first frame, `Completed` once a frame says so, and the
+/// `tasks_active` gauge must come back down rather than leak. The ledger
+/// row for the streaming call itself must also carry the task id, the
+/// same way the unary path already does.
+#[tokio::test]
+async fn stream_opened_without_existing_task_id_mints_a_task_that_reaches_its_terminal_state() {
+    let up_addr = spawn_upstream_with_lifecycle().await;
+    let store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let (gw, ledger, exporter) =
+        build_gateway(store, TasksMode::Broker, TaskLimits::default()).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(
+        &registry,
+        "lifecycle-agent",
+        &format!("http://{up_addr}/a2a"),
+    );
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let resp = open_stream_new(app, "lifecycle-agent").await;
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.contains(r#""state":"working""#), "{text}");
+    assert!(text.contains(r#""state":"completed""#), "{text}");
+
+    // By the time the HTTP body has fully drained, every frame's
+    // lifecycle work (awaited inline, never fire-and-forget) has already
+    // resolved — no polling wait needed for these metrics, unlike the
+    // ledger row below.
+    let metrics_text = scrape(&exporter);
+    assert!(
+        metrics_text
+            .contains(r#"synapse_a2a_tasks_total{agent="lifecycle-agent",state="submitted"} 1"#),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text
+            .contains(r#"synapse_a2a_tasks_total{agent="lifecycle-agent",state="working"} 1"#),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text
+            .contains(r#"synapse_a2a_tasks_total{agent="lifecycle-agent",state="completed"} 1"#),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains(r#"synapse_a2a_tasks_active{agent="lifecycle-agent"} 0"#),
+        "a stream-minted task reaching a terminal state must not leak the active-tasks gauge: {metrics_text}"
+    );
+
+    let rows = wait_for_a2a_ledger_rows(&ledger, 1).await;
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0].task_id.is_some(),
+        "the streaming call's own ledger row must carry the task id: {:?}",
+        rows[0]
+    );
+}
+
+/// Finding 5 (review round 1): every other test in this file drives
+/// `message/stream` through `open_stream`'s *continuation* arm (an
+/// existing `taskId` in `params`), which never exercises
+/// `create_task_after_admission`'s post-admission creation gate — the half
+/// of Task 10's `STREAM_OPENING_METHODS` wiring that is ordering-sensitive
+/// and that leaked the gauge before this round's fix. This proves the
+/// create arm does NOT fire when admission itself is denied: a quota
+/// rejection must leave no task record at all, same as the existing
+/// `quota_denied_new_message_send_creates_no_task_record` proves for
+/// `message/send`.
+#[tokio::test]
+async fn quota_denied_message_stream_with_no_task_id_creates_no_task_record() {
+    let up_addr = spawn_upstream_with_lifecycle().await;
+    let routes = RouteTable::from_toml_str("[routes.\"dummy\"]\nlegs = []").unwrap();
+    let catalog = Catalog::build(
+        &HashMap::new(),
+        &routes.referenced_providers(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let ledger_store = Arc::new(InMemoryLedger::default());
+    let (metrics, exporter) = test_metrics();
+    let ledger = LedgerHandle::spawn_with_metrics(
+        ledger_store.clone() as Arc<dyn LedgerStore>,
+        128,
+        metrics.clone(),
+    );
+    // Exactly one A2A call per minute for this tenant/agent — the first
+    // `message/stream` consumes it, so the second is denied before
+    // `create_task_after_admission` ever runs.
+    let quota_policy = synapse::quotas::QuotaPolicy::from_toml_str(
+        r#"
+        [[quotas]]
+        name = "lifecycle-agent-rpm"
+        scope_by = "tenant"
+        surfaces = ["a2a"]
+        tenants = ["default-org"]
+        a2a_agents = ["lifecycle-agent"]
+        requests_per_minute = 1
+        burst_requests = 1
+        "#,
+    )
+    .unwrap();
+
+    let store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let broker = Arc::new(TaskBroker::new(
+        store.clone(),
+        TasksMode::Broker,
+        TaskLimits::default(),
+    ));
+    let gw = Arc::new(
+        Gateway::builder()
+            .routes(routes)
+            .catalog(catalog)
+            .pricing(PricingTable::default())
+            .ledger(ledger)
+            .default_tenant("default-org")
+            .quota_policy(quota_policy)
+            .task_broker(broker)
+            .metrics(metrics)
+            .build()
+            .unwrap(),
+    );
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(
+        &registry,
+        "lifecycle-agent",
+        &format!("http://{up_addr}/a2a"),
+    );
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    // First call consumes the one-per-minute allowance and mints a task.
+    let first = open_stream_new(app.clone(), "lifecycle-agent").await;
+    let _ = first.into_body().collect().await.unwrap().to_bytes();
+
+    // Second call is quota-denied before admission — no second task.
+    let second = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/a2a/agents/lifecycle-agent")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "text/event-stream")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "message/stream",
+                        "params": { "message": { "role": "user", "parts": [{ "text": "denied" }] } }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let metrics_text = scrape(&exporter);
+    assert!(
+        metrics_text
+            .contains(r#"synapse_a2a_tasks_total{agent="lifecycle-agent",state="submitted"} 1"#),
+        "exactly one task minted (the first call), none for the denied second: {metrics_text}"
     );
 }
