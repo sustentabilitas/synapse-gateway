@@ -232,6 +232,7 @@ mod tests {
                 confidence: None,
                 tier: None,
                 outcome: None,
+                task_id: None,
             })
             .await
             .unwrap();
@@ -272,6 +273,7 @@ mod tests {
             confidence: None,
             tier: None,
             outcome: None,
+            task_id: None,
         };
         store.record(&entry).await.unwrap();
         store.record(&entry).await.unwrap();

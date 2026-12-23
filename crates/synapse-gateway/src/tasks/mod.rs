@@ -39,10 +39,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use synapse_task_store::TaskStore;
-
-#[cfg(any(feature = "tasks-sqlite", feature = "tasks-postgres"))]
-use synapse_task_store::TaskState;
+use synapse_task_store::{TaskState, TaskStore};
 
 /// Startup mode for the A2A durable task store (`SYNAPSE_TASKS_MODE`).
 ///
@@ -261,7 +258,12 @@ pub(crate) const TERMINAL_STATES_SQL: &str = "'completed','canceled','failed','r
 
 /// Maps a `TaskState` to its stored string representation (the same kebab-case
 /// spelling as the type's A2A wire serialization, for readability in the DB).
-#[cfg(any(feature = "tasks-sqlite", feature = "tasks-postgres"))]
+/// Unconditional (not gated behind a backend feature): `a2a_proxy.rs`'s
+/// metric labels (spec §5.2's `TaskBroker` integration, Task 7) use this same
+/// mapping regardless of which store backend, if any, is compiled in.
+/// `a2a_proxy.rs`'s own call site is itself `server`-feature gated, so this
+/// is otherwise unused under `--no-default-features`.
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
 pub(crate) fn state_to_str(state: TaskState) -> &'static str {
     match state {
         TaskState::Submitted => "submitted",

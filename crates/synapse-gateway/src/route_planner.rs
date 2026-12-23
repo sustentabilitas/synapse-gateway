@@ -254,6 +254,7 @@ impl Gateway {
             confidence: Some(d.answers.confidence),
             tier: Some(tier.to_string()),
             outcome: Some(outcome.metric_label().to_string()),
+            task_id: None,
         });
         (d.input_tokens.saturating_add(d.output_tokens), cost)
     }

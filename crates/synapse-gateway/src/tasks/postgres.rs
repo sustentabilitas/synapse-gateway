@@ -568,6 +568,24 @@ impl TaskStore for PostgresTaskStore {
         }
     }
 
+    async fn set_upstream_task_id(
+        &self,
+        task_id: &str,
+        upstream_task_id: &str,
+    ) -> Result<(), TaskStoreError> {
+        let result = sqlx::query("UPDATE a2a_tasks SET upstream_task_id = $1 WHERE task_id = $2")
+            .bind(upstream_task_id)
+            .bind(task_id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+
+        match result.rows_affected() {
+            0 => Err(TaskStoreError::NotFound),
+            _ => Ok(()),
+        }
+    }
+
     fn supports_broker_mode(&self) -> bool {
         true
     }

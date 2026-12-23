@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
     score         REAL,
     confidence    REAL,
     tier          TEXT,
-    outcome       TEXT
+    outcome       TEXT,
+    task_id       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_usage_tenant ON usage_events (tenant, workspace);

@@ -157,6 +157,17 @@ pub trait TaskStore: Send + Sync {
         cost_usd: f64,
     ) -> Result<(), TaskStoreError>;
 
+    /// Records the upstream agent's own task id, learned from its first
+    /// response (spec §5.6: Synapse mints its own id at creation, with
+    /// `upstream_task_id` unknown until the upstream agent's first reply names
+    /// it). Callers are expected to call this only once per task, on first
+    /// contact; a later call simply overwrites the column.
+    async fn set_upstream_task_id(
+        &self,
+        task_id: &str,
+        upstream_task_id: &str,
+    ) -> Result<(), TaskStoreError>;
+
     /// Whether the backend supports broker mode (many readers, one writer).
     fn supports_broker_mode(&self) -> bool;
 

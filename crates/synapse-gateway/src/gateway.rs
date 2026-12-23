@@ -219,6 +219,14 @@ pub struct Gateway {
     pub(crate) metrics: Arc<GatewayMetrics>,
     pub(crate) tracer: crate::trace_ctx::GatewayTracer,
     pub(crate) access_log: bool,
+    /// The A2A durable task broker (spec §5.2), present whenever
+    /// `SYNAPSE_TASKS_MODE` is not `disabled` and a store connected
+    /// successfully at boot. `None` under `TasksMode::Disabled` (the
+    /// default) — `a2a_proxy.rs` gates every task-aware code path behind
+    /// this being `Some` so `Disabled` stays byte-identical to pre-Task-7
+    /// behaviour.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) task_broker: Option<Arc<crate::tasks::machine::TaskBroker>>,
 }
 
 /// Per-call identity for an in-process request (replaces HTTP headers).
@@ -367,6 +375,7 @@ pub struct GatewayBuilder {
     metrics: Option<Arc<GatewayMetrics>>,
     tracer: Option<crate::trace_ctx::GatewayTracer>,
     access_log: Option<bool>,
+    task_broker: Option<Arc<crate::tasks::machine::TaskBroker>>,
 }
 
 impl Gateway {
@@ -553,6 +562,7 @@ impl Gateway {
             confidence: None,
             tier: None,
             outcome: None,
+            task_id: None,
         });
         (s.input_tokens.saturating_add(s.output_tokens), cost)
     }
@@ -592,6 +602,7 @@ impl Gateway {
             confidence: None,
             tier: None,
             outcome: None,
+            task_id: None,
         });
     }
 
@@ -678,6 +689,7 @@ impl Gateway {
             confidence: None,
             tier: None,
             outcome: None,
+            task_id: None,
         });
         let span_lane = match lane {
             "native" => Lane::NativeVertex,
@@ -1667,6 +1679,7 @@ impl Gateway {
             confidence: None,
             tier: None,
             outcome: None,
+            task_id: None,
         });
         cost
     }
@@ -1919,6 +1932,14 @@ impl GatewayBuilder {
         self
     }
 
+    /// The A2A durable task broker (spec §5.2). Defaults to `None`
+    /// (`TasksMode::Disabled`'s zero-change guarantee): `a2a_proxy.rs` never
+    /// allocates a task id or touches a store when this is unset.
+    pub fn task_broker(mut self, broker: Arc<crate::tasks::machine::TaskBroker>) -> Self {
+        self.task_broker = Some(broker);
+        self
+    }
+
     pub fn build(self) -> anyhow::Result<Gateway> {
         let metrics = self.metrics.unwrap_or_else(GatewayMetrics::noop);
         let routes = self
@@ -1999,6 +2020,7 @@ impl GatewayBuilder {
                 .tracer
                 .unwrap_or_else(crate::trace_ctx::GatewayTracer::noop),
             access_log: self.access_log.unwrap_or(false),
+            task_broker: self.task_broker,
         })
     }
 }
@@ -2151,6 +2173,7 @@ impl StreamSideEffects {
             confidence: None,
             tier: None,
             outcome: None,
+            task_id: None,
         });
 
         // Metrics + OTel span attributes via GenAiSpan for parity with the buffered path.

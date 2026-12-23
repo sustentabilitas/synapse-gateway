@@ -59,6 +59,10 @@ pub struct UsageEvent {
     pub tier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
+    /// The Synapse-minted A2A task id this event is attributed to (`op =
+    /// "a2a_call"` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
 }
 
 impl From<&UsageEntry> for UsageEvent {
@@ -88,6 +92,7 @@ impl From<&UsageEntry> for UsageEvent {
             confidence: e.confidence,
             tier: e.tier.clone(),
             outcome: e.outcome.clone(),
+            task_id: e.task_id.clone(),
         }
     }
 }
@@ -138,6 +143,7 @@ mod tests {
             confidence: None,
             tier: None,
             outcome: None,
+            task_id: None,
         }
     }
 
@@ -229,6 +235,15 @@ mod tests {
         e.op = "embedding".into();
         let v = serde_json::to_value(UsageEvent::from(&e)).unwrap();
         assert_eq!(v["op"], "embedding");
+    }
+
+    #[test]
+    fn serializes_task_id_when_present() {
+        let mut e = entry();
+        e.task_id = Some("task-123".into());
+        let v = serde_json::to_value(UsageEvent::from(&e)).unwrap();
+        assert_eq!(v["taskId"], "task-123");
+        assert!(v.get("task_id").is_none());
     }
 
     #[test]

@@ -278,6 +278,17 @@ impl TaskStore for MemoryTaskStore {
         Ok(())
     }
 
+    async fn set_upstream_task_id(
+        &self,
+        task_id: &str,
+        upstream_task_id: &str,
+    ) -> Result<(), TaskStoreError> {
+        let mut tasks = self.tasks.write();
+        let entry = tasks.get_mut(task_id).ok_or(TaskStoreError::NotFound)?;
+        entry.record.upstream_task_id = Some(upstream_task_id.to_string());
+        Ok(())
+    }
+
     fn supports_broker_mode(&self) -> bool {
         true
     }

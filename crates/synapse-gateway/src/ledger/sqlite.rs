@@ -70,6 +70,9 @@ impl SqliteLedger {
         let _ = sqlx::query("ALTER TABLE usage_events ADD COLUMN outcome TEXT")
             .execute(&pool)
             .await;
+        let _ = sqlx::query("ALTER TABLE usage_events ADD COLUMN task_id TEXT")
+            .execute(&pool)
+            .await;
 
         Ok(Self { pool })
     }
@@ -82,8 +85,8 @@ impl LedgerStore for SqliteLedger {
             "INSERT INTO usage_events \
              (ts, tenant, workspace, user_id, agent_id, thread_id, message_id, route, provider, model, lane, \
               input_tokens, output_tokens, cost_usd, request_id, status, user_task_type, ai_task_type, \
-              score, confidence, tier, outcome) \
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              score, confidence, tier, outcome, task_id) \
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(e.ts.to_rfc3339())
         .bind(&e.tenant)
@@ -107,6 +110,7 @@ impl LedgerStore for SqliteLedger {
         .bind(e.confidence)
         .bind(&e.tier)
         .bind(&e.outcome)
+        .bind(&e.task_id)
         .execute(&self.pool)
         .await
         .map_err(|e| LedgerError::Backend(e.to_string()))?;
@@ -145,6 +149,7 @@ mod tests {
             confidence: None,
             tier: None,
             outcome: None,
+            task_id: None,
         }
     }
 
@@ -283,5 +288,18 @@ mod tests {
             Some("spiffe://prod.acme/ns/ai/sa/worker".to_string())
         );
         assert_eq!(stored_column(&entry(), "agent_id").await, None);
+    }
+
+    #[tokio::test]
+    async fn persists_task_id_column_and_null_when_absent() {
+        let with_task = UsageEntry {
+            task_id: Some("019...task-1".into()),
+            ..entry()
+        };
+        assert_eq!(
+            stored_column(&with_task, "task_id").await,
+            Some("019...task-1".to_string())
+        );
+        assert_eq!(stored_column(&entry(), "task_id").await, None);
     }
 }

@@ -229,11 +229,18 @@ impl ReloadCoordinator {
             crate::trace_ctx::GatewayTracer::noop(),
             overlay,
             uhp_runner,
+            None,
         )
         .await
     }
 
-    /// Like [`Self::bootstrap_with_uhp_runner`], attaching an OpenTelemetry [`crate::trace_ctx::GatewayTracer`].
+    /// Like [`Self::bootstrap_with_uhp_runner`], attaching an OpenTelemetry
+    /// [`crate::trace_ctx::GatewayTracer`] and an optional A2A durable task
+    /// broker (spec §5.2). `task_broker` is connected once, at boot, and
+    /// lives on the one persistent [`Gateway`] this constructs — `reload()`
+    /// only ever swaps that `Gateway`'s [`GatewaySnapshot`], never rebuilds
+    /// the `Gateway` itself, so the broker (and the store connection behind
+    /// it) survives every config reload untouched.
     pub async fn bootstrap_with_tracer(
         config: Config,
         ledger: LedgerHandle,
@@ -241,6 +248,7 @@ impl ReloadCoordinator {
         tracer: crate::trace_ctx::GatewayTracer,
         overlay: Option<Arc<dyn OverlaySource>>,
         uhp_runner: Option<Arc<dyn crate::harness_planner::UhpRunner>>,
+        task_broker: Option<Arc<crate::tasks::machine::TaskBroker>>,
     ) -> anyhow::Result<Arc<Self>> {
         let seed_http_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -318,6 +326,9 @@ impl ReloadCoordinator {
                 }
                 if let Some(cfg) = parsed.guardrails {
                     builder = builder.guardrails(cfg);
+                }
+                if let Some(broker) = task_broker {
+                    builder = builder.task_broker(broker);
                 }
 
                 let gateway = Arc::new(

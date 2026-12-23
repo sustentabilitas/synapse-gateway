@@ -2,6 +2,7 @@
 //! [`GatewayMetrics`], passed explicitly (there is no global recorder). The
 //! Prometheus and OTLP exporters sit behind the `server` feature.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use opentelemetry::metrics::{
@@ -116,6 +117,17 @@ pub struct GatewayMetrics {
     config_last_reload_timestamp: Gauge<u64>,
     quota_decisions: Counter<u64>,
     quota_syncs: Counter<u64>,
+    a2a_tasks_total: Counter<u64>,
+    a2a_tasks_active: Gauge<f64>,
+    a2a_task_duration: Histogram<f64>,
+    a2a_task_late_frames: Counter<u64>,
+    /// Per-agent active-task count backing `a2a_tasks_active`'s gauge, since
+    /// an OTel `Gauge` records an absolute value rather than a delta: this is
+    /// the running count the delta is computed against. `task_id` threading
+    /// (ledger rows, `UsageEntry`) all lives on the request path in
+    /// `a2a_proxy.rs`; this is the one piece of bookkeeping state that must
+    /// live here because the gauge instrument does.
+    active_tasks_by_agent: parking_lot::Mutex<HashMap<String, i64>>,
 }
 
 impl Default for GatewayMetrics {
@@ -195,6 +207,13 @@ impl GatewayMetrics {
                 .build(),
             quota_decisions: meter.u64_counter("synapse_quota_decisions_total").build(),
             quota_syncs: meter.u64_counter("synapse_quota_sync_total").build(),
+            a2a_tasks_total: meter.u64_counter("synapse_a2a_tasks_total").build(),
+            a2a_tasks_active: meter.f64_gauge("synapse_a2a_tasks_active").build(),
+            a2a_task_duration: seconds_histogram(meter, "synapse_a2a_task_duration_seconds"),
+            a2a_task_late_frames: meter
+                .u64_counter("synapse_a2a_task_late_frames_total")
+                .build(),
+            active_tasks_by_agent: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -457,6 +476,55 @@ impl GatewayMetrics {
                 KeyValue::new("method", method.to_string()),
             ],
         );
+    }
+
+    /// A task reaching (or being created in) `state`, for
+    /// `synapse_a2a_tasks_total{agent,state}`.
+    pub fn task_transition(&self, agent: &str, state: &'static str) {
+        self.a2a_tasks_total.add(
+            1,
+            &[
+                KeyValue::new("agent", agent.to_string()),
+                KeyValue::new("state", state),
+            ],
+        );
+    }
+
+    /// A task entering a non-terminal state, for `synapse_a2a_tasks_active{agent}`.
+    pub fn task_active_inc(&self, agent: &str) {
+        self.record_active_delta(agent, 1);
+    }
+
+    /// A task leaving the active set (reaching a terminal state), for
+    /// `synapse_a2a_tasks_active{agent}`.
+    pub fn task_active_dec(&self, agent: &str) {
+        self.record_active_delta(agent, -1);
+    }
+
+    fn record_active_delta(&self, agent: &str, delta: i64) {
+        let mut counts = self.active_tasks_by_agent.lock();
+        let count = counts.entry(agent.to_string()).or_insert(0);
+        *count = (*count + delta).max(0);
+        self.a2a_tasks_active
+            .record(*count as f64, &[KeyValue::new("agent", agent.to_string())]);
+    }
+
+    /// A task's lifetime from creation to a terminal state, for
+    /// `synapse_a2a_task_duration_seconds{agent,state}`.
+    pub fn task_duration(&self, agent: &str, state: &'static str, secs: f64) {
+        self.a2a_task_duration.record(
+            secs,
+            &[
+                KeyValue::new("agent", agent.to_string()),
+                KeyValue::new("state", state),
+            ],
+        );
+    }
+
+    /// An upstream frame absorbed because it arrived after the task's terminal
+    /// state (spec §5.3), for `synapse_a2a_task_late_frames_total`.
+    pub fn task_late_frame(&self) {
+        self.a2a_task_late_frames.add(1, &[]);
     }
 
     /// One governed MCP request (`tools/call` or `tools/list` as `tool = "_list"`).

@@ -1652,6 +1652,7 @@ impl PassthroughUsageGuard {
             confidence: None,
             tier: None,
             outcome: None,
+            task_id: None,
         });
     }
 

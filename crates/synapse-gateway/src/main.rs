@@ -116,6 +116,13 @@ async fn main() -> Result<()> {
             "A2A task store connected"
         );
     }
+    let task_broker = task_store.map(|store| {
+        Arc::new(synapse::tasks::machine::TaskBroker::new(
+            store,
+            config.tasks_mode,
+            config.tasks_limits,
+        ))
+    });
 
     let k8s_controller = if config.k8s_watch {
         let controller =
@@ -140,6 +147,7 @@ async fn main() -> Result<()> {
         tracer_handle.tracer(),
         overlay,
         None,
+        task_broker,
     )
     .await
     .context("bootstrapping gateway configuration")?;

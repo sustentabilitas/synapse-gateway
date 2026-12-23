@@ -58,6 +58,10 @@ pub struct UsageEntry {
     pub tier: Option<String>,
     /// Decision outcome label (`decided` or `low_confidence`; `op = "route_decision"` only).
     pub outcome: Option<String>,
+    /// The Synapse-minted A2A task id this row is attributed to (`op =
+    /// "a2a_call"`, `SYNAPSE_TASKS_MODE` other than `disabled` only). `None`
+    /// for every other `op` and for A2A calls made while tasks are disabled.
+    pub task_id: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -244,6 +248,7 @@ mod tests {
             confidence: None,
             tier: None,
             outcome: None,
+            task_id: None,
         }
     }
 

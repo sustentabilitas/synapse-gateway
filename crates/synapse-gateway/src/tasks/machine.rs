@@ -228,6 +228,27 @@ impl TaskBroker {
     /// `traceparent` if one is active on this Tokio task, and persists
     /// `Submitted` with no `upstream_task_id` — representable before any
     /// upstream call exists, which is the whole point.
+    /// Fetches the current record for a task id, for the proxy's own
+    /// pre-dispatch lookups (resolving an inbound Synapse id to its upstream
+    /// id, deciding whether an id was ever brokered at all). Not part of the
+    /// state machine itself — a plain passthrough to the store.
+    pub async fn get(&self, task_id: &str) -> Result<Option<TaskRecord>, TaskStoreError> {
+        self.store.get(task_id).await
+    }
+
+    /// Records the upstream agent's own task id on first contact (spec
+    /// §5.6). A plain passthrough to the store, kept on the broker so callers
+    /// never need the underlying `Arc<dyn TaskStore>` directly.
+    pub async fn set_upstream_task_id(
+        &self,
+        task_id: &str,
+        upstream_task_id: &str,
+    ) -> Result<(), TaskStoreError> {
+        self.store
+            .set_upstream_task_id(task_id, upstream_task_id)
+            .await
+    }
+
     pub async fn create(&self, spec: NewTask) -> Result<TaskRecord, TaskStoreError> {
         let now = Utc::now();
         let record = TaskRecord {

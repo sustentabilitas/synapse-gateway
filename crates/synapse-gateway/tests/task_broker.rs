@@ -246,6 +246,16 @@ impl TaskStore for RaceInjectingStore {
         self.inner.add_usage(task_id, input, output, cost_usd).await
     }
 
+    async fn set_upstream_task_id(
+        &self,
+        task_id: &str,
+        upstream_task_id: &str,
+    ) -> Result<(), TaskStoreError> {
+        self.inner
+            .set_upstream_task_id(task_id, upstream_task_id)
+            .await
+    }
+
     fn supports_broker_mode(&self) -> bool {
         self.inner.supports_broker_mode()
     }
