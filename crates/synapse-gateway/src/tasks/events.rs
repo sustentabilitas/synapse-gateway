@@ -199,6 +199,7 @@ impl EventLog {
             last_seq: after_seq,
             caught_up: false,
             finished: false,
+            checked_initial_truncation: false,
         };
 
         futures::stream::unfold(initial, move |mut state| {
@@ -321,13 +322,83 @@ impl EventLog {
 /// the brief's own warning about the replay-to-tail handover), whether the
 /// most recent page came back shorter than [`REPLAY_PAGE_SIZE`] (meaning
 /// this cursor has caught up to the live edge and should wait
-/// `tail_poll_interval` before its next read rather than busy-poll), and
+/// `tail_poll_interval` before its next read rather than busy-poll),
 /// whether the stream is finished (a truncation marker was just emitted, or
-/// the task is terminal and there is nothing further to wait for).
+/// the task is terminal and there is nothing further to wait for), and
+/// whether the one-time "is this log truncated at or before `after_seq`"
+/// check (review round 1, Finding 6) has already run.
 struct TailState {
     last_seq: u64,
     caught_up: bool,
     finished: bool,
+    checked_initial_truncation: bool,
+}
+
+/// How many attempts [`retry_transient`] makes before giving up.
+const TRANSIENT_READ_ATTEMPTS: u32 = 3;
+/// The delay between [`retry_transient`]'s attempts.
+const TRANSIENT_READ_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// JSON-RPC error code [`store_unavailable_frame`] reports after
+/// [`retry_transient`] exhausts its attempts — the fault-triggered
+/// counterpart of [`TRUNCATION_GAP_JSONRPC_CODE`]'s cap-triggered one.
+const STORE_UNAVAILABLE_JSONRPC_CODE: i64 = -32012;
+
+/// Retries a store read up to [`TRANSIENT_READ_ATTEMPTS`] times, waiting
+/// [`TRANSIENT_READ_RETRY_DELAY`] between attempts, collapsing every
+/// failure into `Err(())` once exhausted — review round 1, Critical 2: a
+/// transient fault must never be allowed to read as "nothing new" or "the
+/// task is gone" the way a bare `.unwrap_or_default()` / `.ok().flatten()`
+/// would; the caller's only job is to tell "exhausted" apart from
+/// "succeeded", never to inspect *why* a `TaskStoreError` happened.
+async fn retry_transient<T, F, Fut>(mut attempt: F) -> Result<T, ()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, synapse_task_store::TaskStoreError>>,
+{
+    for remaining in (0..TRANSIENT_READ_ATTEMPTS).rev() {
+        match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(_) if remaining > 0 => tokio::time::sleep(TRANSIENT_READ_RETRY_DELAY).await,
+            Err(_) => return Err(()),
+        }
+    }
+    Err(())
+}
+
+/// Review round 1, Finding 6: the truncation marker is permanently the
+/// log's last frame-related entry (module docs) and no frame is ever
+/// stored after it, so a resubscribe whose `after_seq` is already at or
+/// past the marker would otherwise read nothing but empty pages forever
+/// and close cleanly once the task goes terminal — a truncated task's
+/// *empty* history served as though it were complete. Checked once,
+/// before the main tail loop's own per-page detection ever gets a chance
+/// to run, by paging forward from the very start of the log — a plain
+/// scan loop rather than a combinator, since it runs at most once per
+/// stream and a store fault here must not itself abort replay (the main
+/// loop's own [`retry_transient`]-backed handling covers a persistent
+/// fault on the very next real read regardless).
+async fn truncated_at_or_before(broker: &TaskBroker, task_id: &str, after_seq: u64) -> bool {
+    let mut scanned = 0u64;
+    loop {
+        let page = match retry_transient(|| broker.read_events(task_id, scanned, REPLAY_PAGE_SIZE))
+            .await
+        {
+            Ok(page) => page,
+            Err(()) => return false,
+        };
+        if page.is_empty() {
+            return false;
+        }
+        if page.iter().any(|e| e.event_type == TRUNCATED_EVENT_TYPE) {
+            return true;
+        }
+        let last_seq = page.last().map(|e| e.seq).unwrap_or(scanned);
+        if last_seq >= after_seq || page.len() < REPLAY_PAGE_SIZE {
+            return false;
+        }
+        scanned = last_seq;
+    }
 }
 
 /// One step of [`EventLog::replay_then_tail`]'s `unfold`: waits out
@@ -348,25 +419,64 @@ async fn tail_step(
     if state.finished {
         return None;
     }
+
+    if !state.checked_initial_truncation {
+        state.checked_initial_truncation = true;
+        if truncated_at_or_before(broker, task_id, state.last_seq).await {
+            state.finished = true;
+            return Some(vec![truncation_gap_frame()]);
+        }
+    }
+
     if state.caught_up {
         tokio::time::sleep(poll_interval).await;
     }
 
-    let page = broker
-        .read_events(task_id, state.last_seq, REPLAY_PAGE_SIZE)
-        .await
-        .unwrap_or_default();
+    // Review round 1, Critical 1: the record snapshot is read *before*
+    // the page, not after. The live writer always appends a frame, then —
+    // only once that append has durably landed — applies the resulting
+    // state transition (`A2aSseStream::spawn_persist` in `a2a_proxy.rs`:
+    // `event_log.append_then_forward(...).await` strictly precedes
+    // `lifecycle.apply(...)`), so "the record read at time T shows
+    // terminal" implies every frame that will ever be appended was
+    // already appended before T. Taking this snapshot first means the
+    // page read below — which runs strictly after it — is guaranteed, by
+    // the store's own read-your-writes guarantee (spec §5.15 guarantee
+    // 4), to see every frame a terminal snapshot could possibly be
+    // reporting on. A snapshot that still reads non-terminal here simply
+    // means this step does not finish yet — never a lost frame, only one
+    // extra, harmless round trip before a later step's fresher snapshot
+    // does see terminal.
+    let record = match retry_transient(|| broker.get(task_id)).await {
+        Ok(record) => record,
+        Err(()) => {
+            state.finished = true;
+            return Some(vec![store_unavailable_frame()]);
+        }
+    };
+
+    // Review round 1, Critical 2: a transient fault on this read must
+    // never be allowed to read as "caught up, nothing new" — `handle_
+    // broker_resubscribe` has already proven this task exists before
+    // `replay_then_tail` is ever constructed, so a failure here is
+    // unambiguously a fault, never an absence.
+    let page =
+        match retry_transient(|| broker.read_events(task_id, state.last_seq, REPLAY_PAGE_SIZE))
+            .await
+        {
+            Ok(page) => page,
+            Err(()) => {
+                state.finished = true;
+                return Some(vec![store_unavailable_frame()]);
+            }
+        };
+
     state.caught_up = page.len() < REPLAY_PAGE_SIZE;
     if let Some(last) = page.last() {
         state.last_seq = last.seq;
     }
 
-    // Needed both for translation (every page) and, once caught up, for
-    // the terminal check below — one extra store read per page, the same
-    // trade-off `current_last_seq` already makes for the append path.
-    let record = broker.get(task_id).await.ok().flatten();
     let upstream_id = record.as_ref().and_then(|r| r.upstream_task_id.clone());
-
     let frames = translate_page(&page, task_id, upstream_id.as_deref());
     let truncated = page.iter().any(|e| e.event_type == TRUNCATED_EVENT_TYPE);
 
@@ -374,6 +484,22 @@ async fn tail_step(
         truncated || (state.caught_up && record.map(|r| r.state.is_terminal()).unwrap_or(true));
 
     Some(frames)
+}
+
+/// The explicit "a fault happened; this replay could not continue" signal
+/// (review round 1, Critical 2) — the fault-triggered counterpart of
+/// [`truncation_gap_frame`]'s cap-triggered one. Emitted, and the stream
+/// ended, only after [`retry_transient`] has exhausted its attempts.
+fn store_unavailable_frame() -> Bytes {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": Value::Null,
+        "error": {
+            "code": STORE_UNAVAILABLE_JSONRPC_CODE,
+            "message": "task event log unavailable; replay could not continue",
+        },
+    });
+    Bytes::from(format!("data: {payload}\n\n"))
 }
 
 /// Translates one page of raw [`TaskEvent`]s into forwardable SSE frames:
@@ -424,20 +550,70 @@ fn decode_frame(event: &TaskEvent) -> Option<Bytes> {
 /// path never needed this because the client only ever saw frames in their
 /// original upstream-id form — a *replay* is where it becomes acute, since
 /// the client is resubscribing with the Synapse id it was given and must
-/// never see a different one come back). Reconstructs the frame as a
-/// single `data: {json}\n\n` block; a frame this module itself never wrote
-/// (unparseable as a single JSON-RPC `data:` payload) passes through
-/// byte-for-byte unchanged rather than inventing a translation.
+/// never see a different one come back).
+///
+/// Review round 1, Finding 5: rewrites only the frame's `data:` payload in
+/// place — every other SSE line (`event:`, `id:`, `retry:`, a comment
+/// line, and the delimiter itself) is carried through byte-for-byte
+/// unchanged. The first version of this function discarded everything but
+/// the `data:` line(s) by reconstructing the whole frame as a single
+/// `data: {json}\n\n` block, silently dropping a named `event:` line the
+/// live path would have forwarded verbatim (`feed_chunk` persists whole
+/// frames) — a client dispatching via `addEventListener('status-update')`
+/// rather than `onmessage` would receive nothing from a replay of a
+/// named-event stream. A frame this module itself never wrote
+/// (unparseable as a JSON-RPC `data:` payload) passes through entirely
+/// unchanged rather than inventing a translation.
 fn translate_frame(raw: &[u8], synapse_id: &str, upstream_id: Option<&str>) -> Bytes {
-    match parse_sse_envelope(raw) {
-        None => Bytes::copy_from_slice(raw),
-        Some(mut envelope) => {
-            if let Some(result) = envelope.get_mut("result") {
-                rewrite_outbound(result, synapse_id, upstream_id);
-            }
-            Bytes::from(format!("data: {envelope}\n\n"))
-        }
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return Bytes::copy_from_slice(raw);
+    };
+    let Some(mut envelope) = parse_sse_envelope(raw) else {
+        return Bytes::copy_from_slice(raw);
+    };
+    if let Some(result) = envelope.get_mut("result") {
+        rewrite_outbound(result, synapse_id, upstream_id);
     }
+    let rewritten = envelope.to_string();
+
+    let mut out = String::with_capacity(raw.len() + rewritten.len());
+    let mut replaced = false;
+    for line in text.split_inclusive('\n') {
+        let (content, terminator) = split_line_terminator(line);
+        let is_data_line = content == "data" || content.starts_with("data:");
+        if !is_data_line {
+            out.push_str(line);
+            continue;
+        }
+        if !replaced {
+            replaced = true;
+            out.push_str("data: ");
+            out.push_str(&rewritten);
+            out.push_str(terminator);
+        }
+        // A multi-line `data:` payload's later lines were already folded
+        // into `rewritten` above (`parse_sse_envelope` joins every
+        // `data:` line before parsing) — dropped here rather than
+        // re-emitted as stale, untranslated fragments.
+    }
+
+    if replaced {
+        Bytes::from(out)
+    } else {
+        Bytes::copy_from_slice(raw)
+    }
+}
+
+/// Splits one `split_inclusive('\n')` line into its content and the exact
+/// terminator it carried (`"\r\n"`, `"\n"`, or `""` for a final line with
+/// none) — [`translate_frame`]'s own line-by-line reconstruction needs to
+/// put back precisely what it took off, never assume every line in this
+/// crate's own SSE framing ends the same way another's does.
+fn split_line_terminator(line: &str) -> (&str, &str) {
+    line.strip_suffix("\r\n")
+        .map(|stripped| (stripped, "\r\n"))
+        .or_else(|| line.strip_suffix('\n').map(|stripped| (stripped, "\n")))
+        .unwrap_or((line, ""))
 }
 
 /// Extracts the full JSON-RPC envelope from one already-delimited SSE
@@ -828,5 +1004,507 @@ mod tests {
             5,
             "no second truncation marker is ever written"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // Task 11 review round 1: `tail_step` regressions.
+    // -----------------------------------------------------------------
+
+    /// Wraps a real `TaskStore`; its `get` call, the *first* time it is
+    /// asked about an armed task id, captures a pre-race snapshot from
+    /// `inner` to return, then — as a side effect, still inside that same
+    /// `get` call, so it has durably landed on `inner` by the time this
+    /// call returns — appends the armed frame and transitions the task to
+    /// `Completed`. This deterministically reproduces Critical 1 (review
+    /// round 1): "the live writer's terminal transition lands in the
+    /// window between this step's record snapshot and its page read,"
+    /// without depending on real concurrency or timing.
+    struct RaceOnFirstGetStore {
+        inner: Arc<dyn TaskStore>,
+        armed: parking_lot::Mutex<Option<(String, Value)>>,
+        fired: std::sync::atomic::AtomicBool,
+    }
+
+    impl RaceOnFirstGetStore {
+        fn new(inner: Arc<dyn TaskStore>) -> Self {
+            Self {
+                inner,
+                armed: parking_lot::Mutex::new(None),
+                fired: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn arm(&self, task_id: String, frame_payload: Value) {
+            *self.armed.lock() = Some((task_id, frame_payload));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TaskStore for RaceOnFirstGetStore {
+        async fn create(&self, record: &TaskRecord) -> Result<(), TaskStoreError> {
+            self.inner.create(record).await
+        }
+        async fn get(&self, task_id: &str) -> Result<Option<TaskRecord>, TaskStoreError> {
+            let pre_race = self.inner.get(task_id).await?;
+
+            let matches_armed_target = self
+                .armed
+                .lock()
+                .as_ref()
+                .is_some_and(|(id, _)| id == task_id);
+            let should_race =
+                matches_armed_target && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst);
+
+            if should_race {
+                let payload = self.armed.lock().as_ref().unwrap().1.clone();
+                let frame = format!("data: {payload}\n\n");
+                self.inner
+                    .append_event(
+                        task_id,
+                        &NewTaskEvent {
+                            timestamp: Utc::now(),
+                            event_type: FRAME_EVENT_TYPE.to_string(),
+                            details: json!({ "frame_b64": B64.encode(frame.as_bytes()) }),
+                        },
+                    )
+                    .await?;
+                self.inner
+                    .transition(task_id, TaskState::Completed, None)
+                    .await?;
+            }
+
+            Ok(pre_race)
+        }
+        async fn transition(
+            &self,
+            task_id: &str,
+            to: TaskState,
+            reason: Option<&str>,
+        ) -> Result<TaskRecord, TaskStoreError> {
+            self.inner.transition(task_id, to, reason).await
+        }
+        async fn mark_degraded(&self, task_id: &str) -> Result<TaskRecord, TaskStoreError> {
+            self.inner.mark_degraded(task_id).await
+        }
+        async fn append_event(
+            &self,
+            task_id: &str,
+            event: &NewTaskEvent,
+        ) -> Result<u64, TaskStoreError> {
+            self.inner.append_event(task_id, event).await
+        }
+        async fn read_events(
+            &self,
+            task_id: &str,
+            after_seq: u64,
+            limit: usize,
+        ) -> Result<Vec<TaskEvent>, TaskStoreError> {
+            self.inner.read_events(task_id, after_seq, limit).await
+        }
+        async fn claim_lease(
+            &self,
+            task_id: &str,
+            owner: &str,
+            expected: Option<&str>,
+            ttl: Duration,
+        ) -> Result<LeaseClaim, TaskStoreError> {
+            self.inner.claim_lease(task_id, owner, expected, ttl).await
+        }
+        async fn heartbeat(
+            &self,
+            task_id: &str,
+            owner: &str,
+            ttl: Duration,
+        ) -> Result<(), TaskStoreError> {
+            self.inner.heartbeat(task_id, owner, ttl).await
+        }
+        async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
+            self.inner.expired_leases(limit).await
+        }
+        async fn park(&self, task_id: &str, request: &ParkedRequest) -> Result<(), TaskStoreError> {
+            self.inner.park(task_id, request).await
+        }
+        async fn take_parked(
+            &self,
+            task_id: &str,
+        ) -> Result<Option<ParkedRequest>, TaskStoreError> {
+            self.inner.take_parked(task_id).await
+        }
+        async fn set_push_config(
+            &self,
+            task_id: &str,
+            cfg: &PushConfig,
+        ) -> Result<(), TaskStoreError> {
+            self.inner.set_push_config(task_id, cfg).await
+        }
+        async fn push_configs(&self, task_id: &str) -> Result<Vec<PushConfig>, TaskStoreError> {
+            self.inner.push_configs(task_id).await
+        }
+        async fn delete_push_config(
+            &self,
+            task_id: &str,
+            config_id: &str,
+        ) -> Result<bool, TaskStoreError> {
+            self.inner.delete_push_config(task_id, config_id).await
+        }
+        async fn add_usage(
+            &self,
+            task_id: &str,
+            input: u64,
+            output: u64,
+            cost_usd: f64,
+        ) -> Result<(), TaskStoreError> {
+            self.inner.add_usage(task_id, input, output, cost_usd).await
+        }
+        async fn set_upstream_task_id(
+            &self,
+            task_id: &str,
+            upstream_task_id: &str,
+        ) -> Result<(), TaskStoreError> {
+            self.inner
+                .set_upstream_task_id(task_id, upstream_task_id)
+                .await
+        }
+        fn supports_broker_mode(&self) -> bool {
+            self.inner.supports_broker_mode()
+        }
+        fn backend_name(&self) -> &'static str {
+            "race-on-first-get-test-double"
+        }
+    }
+
+    /// Critical 1 (review round 1): with the fix (the record snapshot read
+    /// *before* the page, not after), a terminal transition that races to
+    /// land exactly inside this one `get` call must never cost the final
+    /// frame — at worst, one harmless extra round trip before a later
+    /// step's fresher snapshot sees `Completed`.
+    ///
+    /// Mutation check: reverting to the pre-fix order (page read, *then*
+    /// record read) makes this test fail — see the Task 11 fix report for
+    /// the pasted failure.
+    #[tokio::test]
+    async fn tail_step_sees_the_final_frame_even_when_its_terminal_transition_races_the_record_snapshot(
+    ) {
+        let inner: Arc<dyn TaskStore> =
+            Arc::new(synapse_task_store::memory::MemoryTaskStore::new());
+        let race_store = Arc::new(RaceOnFirstGetStore::new(inner.clone()));
+        let broker = Arc::new(TaskBroker::new(
+            race_store.clone() as Arc<dyn TaskStore>,
+            TasksMode::Broker,
+            TaskLimits::default(),
+        ));
+        let task_id = new_task(&broker).await;
+        let log = EventLog::new(broker.clone(), Arc::new(GatewayMetrics::default()));
+        log.append_then_forward(&task_id, &Bytes::from_static(b"data: {\"n\":1}\n\n"))
+            .await
+            .unwrap();
+
+        race_store.arm(task_id.clone(), json!({ "n": 2 }));
+
+        let mut state = TailState {
+            last_seq: 0,
+            caught_up: false,
+            finished: false,
+            checked_initial_truncation: true,
+        };
+        let frames = tail_step(&broker, &task_id, &mut state, Duration::from_millis(5))
+            .await
+            .expect("tail_step must still return frames while racing, not bail out");
+
+        let texts: Vec<String> = frames
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).to_string())
+            .collect();
+        assert!(texts.iter().any(|t| t.contains(r#""n":1"#)), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains(r#""n":2"#)),
+            "the frame appended during the record snapshot's own race window \
+             must not be lost: {texts:?}"
+        );
+    }
+
+    /// Wraps a real `TaskStore` whose `read_events` fails exactly
+    /// `failures_remaining` times before passing every subsequent call
+    /// straight through — for proving [`retry_transient`]'s bounded retry
+    /// actually recovers from a transient fault rather than needing one.
+    struct FlakyReadEventsStore {
+        inner: Arc<dyn TaskStore>,
+        failures_remaining: std::sync::atomic::AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl TaskStore for FlakyReadEventsStore {
+        async fn create(&self, record: &TaskRecord) -> Result<(), TaskStoreError> {
+            self.inner.create(record).await
+        }
+        async fn get(&self, task_id: &str) -> Result<Option<TaskRecord>, TaskStoreError> {
+            self.inner.get(task_id).await
+        }
+        async fn transition(
+            &self,
+            task_id: &str,
+            to: TaskState,
+            reason: Option<&str>,
+        ) -> Result<TaskRecord, TaskStoreError> {
+            self.inner.transition(task_id, to, reason).await
+        }
+        async fn mark_degraded(&self, task_id: &str) -> Result<TaskRecord, TaskStoreError> {
+            self.inner.mark_degraded(task_id).await
+        }
+        async fn append_event(
+            &self,
+            task_id: &str,
+            event: &NewTaskEvent,
+        ) -> Result<u64, TaskStoreError> {
+            self.inner.append_event(task_id, event).await
+        }
+        async fn read_events(
+            &self,
+            task_id: &str,
+            after_seq: u64,
+            limit: usize,
+        ) -> Result<Vec<TaskEvent>, TaskStoreError> {
+            let still_failing = self
+                .failures_remaining
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok();
+            if still_failing {
+                return Err(TaskStoreError::Backend(
+                    "injected transient read failure".into(),
+                ));
+            }
+            self.inner.read_events(task_id, after_seq, limit).await
+        }
+        async fn claim_lease(
+            &self,
+            task_id: &str,
+            owner: &str,
+            expected: Option<&str>,
+            ttl: Duration,
+        ) -> Result<LeaseClaim, TaskStoreError> {
+            self.inner.claim_lease(task_id, owner, expected, ttl).await
+        }
+        async fn heartbeat(
+            &self,
+            task_id: &str,
+            owner: &str,
+            ttl: Duration,
+        ) -> Result<(), TaskStoreError> {
+            self.inner.heartbeat(task_id, owner, ttl).await
+        }
+        async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
+            self.inner.expired_leases(limit).await
+        }
+        async fn park(&self, task_id: &str, request: &ParkedRequest) -> Result<(), TaskStoreError> {
+            self.inner.park(task_id, request).await
+        }
+        async fn take_parked(
+            &self,
+            task_id: &str,
+        ) -> Result<Option<ParkedRequest>, TaskStoreError> {
+            self.inner.take_parked(task_id).await
+        }
+        async fn set_push_config(
+            &self,
+            task_id: &str,
+            cfg: &PushConfig,
+        ) -> Result<(), TaskStoreError> {
+            self.inner.set_push_config(task_id, cfg).await
+        }
+        async fn push_configs(&self, task_id: &str) -> Result<Vec<PushConfig>, TaskStoreError> {
+            self.inner.push_configs(task_id).await
+        }
+        async fn delete_push_config(
+            &self,
+            task_id: &str,
+            config_id: &str,
+        ) -> Result<bool, TaskStoreError> {
+            self.inner.delete_push_config(task_id, config_id).await
+        }
+        async fn add_usage(
+            &self,
+            task_id: &str,
+            input: u64,
+            output: u64,
+            cost_usd: f64,
+        ) -> Result<(), TaskStoreError> {
+            self.inner.add_usage(task_id, input, output, cost_usd).await
+        }
+        async fn set_upstream_task_id(
+            &self,
+            task_id: &str,
+            upstream_task_id: &str,
+        ) -> Result<(), TaskStoreError> {
+            self.inner
+                .set_upstream_task_id(task_id, upstream_task_id)
+                .await
+        }
+        fn supports_broker_mode(&self) -> bool {
+            self.inner.supports_broker_mode()
+        }
+        fn backend_name(&self) -> &'static str {
+            "flaky-read-events-test-double"
+        }
+    }
+
+    /// Critical 2 (review round 1): a bounded number of transient read
+    /// failures (fewer than [`TRANSIENT_READ_ATTEMPTS`]) must be fully
+    /// absorbed by [`retry_transient`] — the caller never sees them, and
+    /// the stored frame is still delivered.
+    #[tokio::test]
+    async fn tail_step_recovers_from_a_bounded_number_of_transient_read_failures() {
+        let inner: Arc<dyn TaskStore> =
+            Arc::new(synapse_task_store::memory::MemoryTaskStore::new());
+        let flaky: Arc<dyn TaskStore> = Arc::new(FlakyReadEventsStore {
+            inner: inner.clone(),
+            failures_remaining: std::sync::atomic::AtomicU64::new(
+                u64::from(TRANSIENT_READ_ATTEMPTS) - 1,
+            ),
+        });
+        let broker = Arc::new(TaskBroker::new(
+            flaky,
+            TasksMode::Broker,
+            TaskLimits::default(),
+        ));
+        let task_id = new_task(&broker).await;
+        let log = EventLog::new(broker.clone(), Arc::new(GatewayMetrics::default()));
+        log.append_then_forward(&task_id, &Bytes::from_static(b"data: {\"n\":1}\n\n"))
+            .await
+            .unwrap();
+
+        let mut state = TailState {
+            last_seq: 0,
+            caught_up: false,
+            finished: false,
+            checked_initial_truncation: true,
+        };
+        let frames = tail_step(&broker, &task_id, &mut state, Duration::from_millis(5))
+            .await
+            .expect("a bounded number of transient failures must be retried away");
+
+        assert_eq!(frames.len(), 1);
+        assert!(String::from_utf8_lossy(&frames[0]).contains(r#""n":1"#));
+    }
+
+    /// Critical 2 (review round 1): a transient fault that *exceeds* the
+    /// retry budget must end the stream with an explicit error frame —
+    /// never silently as though nothing were new (`unwrap_or_default`)
+    /// or as though the task were simply gone (`.ok().flatten()`
+    /// collapsing `Err` into `None`), both of which would serve a
+    /// truncated prefix (or nothing at all) as a complete history.
+    ///
+    /// Mutation check: reverting `read_events(...).unwrap_or_default()`
+    /// makes this test fail by returning `Some(vec![])` with `state.
+    /// finished == true` and no error frame — see the Task 11 fix report.
+    #[tokio::test]
+    async fn tail_step_reports_an_explicit_error_after_persistent_store_failures_instead_of_closing_silently(
+    ) {
+        let inner: Arc<dyn TaskStore> =
+            Arc::new(synapse_task_store::memory::MemoryTaskStore::new());
+        let flaky: Arc<dyn TaskStore> = Arc::new(FlakyReadEventsStore {
+            inner: inner.clone(),
+            failures_remaining: std::sync::atomic::AtomicU64::new(u64::MAX),
+        });
+        let broker = Arc::new(TaskBroker::new(
+            flaky,
+            TasksMode::Broker,
+            TaskLimits::default(),
+        ));
+        let task_id = new_task(&broker).await;
+
+        let mut state = TailState {
+            last_seq: 0,
+            caught_up: false,
+            finished: false,
+            checked_initial_truncation: true,
+        };
+        let frames = tail_step(&broker, &task_id, &mut state, Duration::from_millis(5))
+            .await
+            .expect("a persistent fault still emits one explicit frame before ending");
+
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert!(
+            String::from_utf8_lossy(&frames[0]).contains("task event log unavailable"),
+            "{:?}",
+            String::from_utf8_lossy(&frames[0])
+        );
+        assert!(
+            state.finished,
+            "a persistent store fault must end the stream, not spin forever"
+        );
+    }
+
+    /// Finding 6 (review round 1): a resubscribe whose `after_seq` is
+    /// already at the truncation marker's own seq (the log's last
+    /// frame-related entry) must still report the gap — the marker is
+    /// unconditional, not contingent on whether the per-page scan happens
+    /// to include it.
+    ///
+    /// Mutation check: skipping `truncated_at_or_before`'s initial check
+    /// makes this test fail by delivering an empty history with no gap
+    /// frame — see the Task 11 fix report.
+    #[tokio::test]
+    async fn replay_then_tail_reports_truncation_gap_even_when_after_seq_is_at_the_marker() {
+        let store: Arc<dyn TaskStore> =
+            Arc::new(synapse_task_store::memory::MemoryTaskStore::new());
+        let broker = Arc::new(TaskBroker::new(
+            store.clone(),
+            TasksMode::Broker,
+            limits_with_cap(2),
+        ));
+        let task_id = new_task(&broker).await;
+        let log = EventLog::new(broker.clone(), Arc::new(GatewayMetrics::default()));
+        for i in 0..4u32 {
+            log.append_then_forward(&task_id, &Bytes::from(format!("data: {{\"n\":{i}}}\n\n")))
+                .await
+                .unwrap();
+        }
+        let marker_seq = broker.get(&task_id).await.unwrap().unwrap().last_seq;
+
+        // Bounded so a regression (the gap going undetected) fails fast
+        // with a clear panic instead of hanging forever polling an empty,
+        // non-terminal task's tail.
+        let frames: Vec<Bytes> = tokio::time::timeout(
+            Duration::from_secs(5),
+            log.replay_then_tail(&task_id, marker_seq)
+                .take(1)
+                .map(|r| r.unwrap())
+                .collect(),
+        )
+        .await
+        .expect("a truncated log must report the gap immediately, never hang tailing it");
+
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert!(
+            String::from_utf8_lossy(&frames[0]).contains("truncat"),
+            "a resubscribe resuming at or past the marker must still report the gap: {:?}",
+            String::from_utf8_lossy(&frames[0])
+        );
+    }
+
+    /// Finding 5 (review round 1): `translate_frame` must rewrite only the
+    /// `data:` payload, carrying every other SSE line through byte-for-byte
+    /// — a client dispatching via `addEventListener('status-update')`
+    /// rather than `onmessage` must still see the frame on replay.
+    ///
+    /// Mutation check: reconstructing the frame as a bare `data: {json}
+    /// \n\n` block (discarding `event:`/`id:`/`retry:`) makes this test
+    /// fail — see the Task 11 fix report for the pasted output.
+    #[test]
+    fn translate_frame_preserves_event_and_id_lines_and_only_rewrites_the_data_payload() {
+        let raw = b"event: status-update\nid: 42\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"id\":\"upstream-123\",\"status\":{\"state\":\"working\"}}}\nretry: 3000\n\n";
+
+        let out = translate_frame(raw, "synapse-abc", Some("upstream-123"));
+        let text = String::from_utf8(out.to_vec()).unwrap();
+
+        assert!(text.starts_with("event: status-update\n"), "{text}");
+        assert!(text.contains("id: 42\n"), "{text}");
+        assert!(text.contains("retry: 3000\n"), "{text}");
+        assert!(text.contains(r#""id":"synapse-abc""#), "{text}");
+        assert!(!text.contains("upstream-123"), "{text}");
     }
 }

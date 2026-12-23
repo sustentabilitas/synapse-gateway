@@ -344,6 +344,23 @@ async fn spawn_upstream_with_lifecycle() -> SocketAddr {
     addr
 }
 
+/// Sums the *values* of every Prometheus-text line whose metric name is
+/// `name`, across every label combination — review round 1, Finding 3: a
+/// line-count (`metrics_text.matches(name).count()`) counts `# HELP`/`#
+/// TYPE` lines and one line per label set, but is blind to a counter's
+/// *value* changing on an already-existing line (e.g. a `tasks/get`
+/// deliberately denied earlier in the same test bumps the same
+/// `outcome="rejected"` series a quota-gated replay would also land on);
+/// summing values is what actually proves "no new decision was recorded."
+fn sum_counter_values(metrics_text: &str, name: &str) -> f64 {
+    metrics_text
+        .lines()
+        .filter(|line| line.starts_with(name))
+        .filter_map(|line| line.rsplit(' ').next())
+        .filter_map(|value| value.parse::<f64>().ok())
+        .sum()
+}
+
 /// Waits (polling) for at least `count` `"a2a"`-lane ledger rows — the
 /// ledger is written asynchronously (`LedgerHandle`'s own bounded
 /// channel), so a row enqueued by `finalize()` is not guaranteed visible
@@ -1059,9 +1076,13 @@ async fn resubscribe_replays_from_requested_seq_then_follows_live_frames() {
         "already-observed frame 2 must not be replayed: {text}"
     );
     for n in 3..=5u32 {
-        assert!(
-            text.contains(&format!(r#""n":{n}"#)),
-            "live frame {n} missing: {text}"
+        let marker = format!(r#""n":{n}"#);
+        assert_eq!(
+            text.matches(&marker).count(),
+            1,
+            "live frame {n} must appear exactly once (review round 1, Finding 4: a \
+             cursor bug that duplicates only the tailed frames would still pass a \
+             bare `contains` check): {text}"
         );
     }
     assert!(
@@ -1398,9 +1419,8 @@ async fn replay_acquires_no_quota_lease_and_writes_no_ledger_row() {
 
     let ledger_rows_before = ledger_store.entries.lock().len();
     let metrics_before = scrape(&exporter);
-    let quota_decisions_before = metrics_before
-        .matches("synapse_quota_decisions_total")
-        .count();
+    let quota_decisions_before =
+        sum_counter_values(&metrics_before, "synapse_quota_decisions_total");
 
     let resp = call_resubscribe(app, "resub-quota-agent", &task_id, None).await;
     assert_eq!(
@@ -1415,9 +1435,7 @@ async fn replay_acquires_no_quota_lease_and_writes_no_ledger_row() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let ledger_rows_after = ledger_store.entries.lock().len();
     let metrics_after = scrape(&exporter);
-    let quota_decisions_after = metrics_after
-        .matches("synapse_quota_decisions_total")
-        .count();
+    let quota_decisions_after = sum_counter_values(&metrics_after, "synapse_quota_decisions_total");
 
     assert_eq!(
         ledger_rows_before, ledger_rows_after,
@@ -1425,7 +1443,7 @@ async fn replay_acquires_no_quota_lease_and_writes_no_ledger_row() {
     );
     assert_eq!(
         quota_decisions_before, quota_decisions_after,
-        "a replay must acquire no quota lease"
+        "a replay must acquire no quota lease: {metrics_before}\n---\n{metrics_after}"
     );
 }
 
@@ -1470,5 +1488,62 @@ async fn resubscribe_reports_truncation_gap_instead_of_silent_partial_history() 
     assert!(
         text.contains("truncat"),
         "a replay across a truncated log must say so explicitly, not silently stop short: {text}"
+    );
+}
+
+/// Review round 1, Finding 7: a task is looked up by id *and* scoped to
+/// the requesting agent — never found by id alone. Registers two agents
+/// under the same tenant, creates a task through the first, then attempts
+/// `tasks/resubscribe` for that exact task id through the *second*
+/// agent's endpoint: it must 404 exactly like a genuinely unknown id
+/// (never a distinct error that would confirm the task exists elsewhere),
+/// leak no frame content, and never even reach the (wrong) upstream
+/// agent.
+#[tokio::test]
+async fn resubscribe_is_scoped_to_the_requesting_agent_not_looked_up_by_id_alone() {
+    let up_addr_a = spawn_upstream(1).await;
+    let (up_addr_b, agent_b_calls) = spawn_counting_upstream().await;
+
+    let store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let (gw, _ledger, _exporter) =
+        build_gateway(store.clone(), TasksMode::Broker, TaskLimits::default()).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "agent-a", &format!("http://{up_addr_a}/a2a"));
+    register_test_agent(&registry, "agent-b", &format!("http://{up_addr_b}/a2a"));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let task_id = create_task(app.clone(), "agent-a").await;
+    append_frame(
+        store.as_ref(),
+        &task_id,
+        &json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": {
+                "id": "upstream-task-1",
+                "status": { "state": "working" },
+                "secret": "agent-a-only",
+            },
+        }),
+    )
+    .await;
+
+    // Attempt to resubscribe to agent-a's task through agent-b's endpoint.
+    let resp = call_resubscribe(app, "agent-b", &task_id, None).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "a task must never be resolvable through an agent endpoint it wasn't brokered under"
+    );
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(
+        !text.contains("agent-a-only"),
+        "no frame content may leak across the agent boundary: {text}"
+    );
+    assert_eq!(
+        agent_b_calls.load(Ordering::SeqCst),
+        0,
+        "a cross-agent resubscribe attempt must not even reach the (wrong) upstream agent"
     );
 }

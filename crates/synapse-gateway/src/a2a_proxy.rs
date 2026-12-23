@@ -667,6 +667,7 @@ async fn proxy_a2a_agent(
                     &state.gateway,
                     broker,
                     &id,
+                    &tenant,
                     &request_id,
                     rpc_id,
                     &params,
@@ -697,7 +698,7 @@ async fn proxy_a2a_agent(
     if let Some(broker) = state.gateway.task_broker.as_ref() {
         let mut null_params = Value::Null;
         let params_mut = obj.get_mut("params").unwrap_or(&mut null_params);
-        match resolve_existing_task_context(broker, &method, params_mut).await {
+        match resolve_existing_task_context(broker, &method, &tenant, &id, params_mut).await {
             ExistingTaskLookup::Found(task) => telemetry.set_task(task),
             ExistingTaskLookup::NoIdPresent => no_id_present = true,
             ExistingTaskLookup::UnknownId => {}
@@ -1565,9 +1566,21 @@ enum ExistingTaskLookup {
 /// Mirror-mode bookkeeping must never be the reason a real A2A call fails,
 /// and "the store errored" is no more grounds to mint a substitute task
 /// than "the store said no" is.
+///
+/// Review round 1, Finding 7: a record found by id alone, with no check
+/// that it belongs to `tenant`/`agent_id`, would let any authenticated
+/// caller who merely *knows* a task id read (`tasks/get`) or drive
+/// (`tasks/cancel`, a `message/send` continuation) a task that isn't
+/// theirs — the lookup must be scoped to both before anything built on
+/// top of it (translation, `-32602`/`-32001` shaping) ever runs. A
+/// tenant/agent mismatch is reported exactly like `UnknownId`, never a
+/// distinct outcome: the client must not be able to tell "wrong tenant"
+/// apart from "no such task" by its response shape.
 async fn resolve_existing_task_context(
     broker: &TaskBroker,
     method: &str,
+    tenant: &str,
+    agent_id: &str,
     params: &mut Value,
 ) -> ExistingTaskLookup {
     let (synapse_id, apply_on_response, is_cancel) = match method {
@@ -1599,7 +1612,13 @@ async fn resolve_existing_task_context(
         return ExistingTaskLookup::NoIdPresent;
     };
 
-    let Some(record) = broker.get(&synapse_id).await.ok().flatten() else {
+    let Some(record) = broker
+        .get(&synapse_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|record| record.tenant == tenant && record.agent_id == agent_id)
+    else {
         return ExistingTaskLookup::UnknownId;
     };
     let task = TaskCallCtx {
@@ -1627,6 +1646,7 @@ async fn handle_broker_resubscribe(
     gateway: &Gateway,
     broker: &Arc<TaskBroker>,
     agent_id: &str,
+    tenant: &str,
     request_id: &str,
     rpc_id: Value,
     params: &Value,
@@ -1646,7 +1666,20 @@ async fn handle_broker_resubscribe(
         );
     };
 
-    if broker.get(&task_id).await.ok().flatten().is_none() {
+    // Review round 1, Finding 7: scoped to `tenant`/`agent_id`, not looked
+    // up by id alone — otherwise any authenticated caller who knows a task
+    // id could replay another tenant's entire frame history (full message
+    // and artifact content), a strictly worse disclosure than `tasks/get`'s
+    // own single state field. A mismatch reports the same not-found shape
+    // as a genuinely unknown id, never a distinct error — the response
+    // must not confirm that someone else's task exists.
+    let scoped = broker
+        .get(&task_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|record| record.tenant == tenant && record.agent_id == agent_id);
+    if scoped.is_none() {
         telemetry.finish_span("not_found");
         return jsonrpc_error_response(
             StatusCode::NOT_FOUND,
