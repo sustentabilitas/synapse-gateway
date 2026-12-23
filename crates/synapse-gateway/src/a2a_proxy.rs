@@ -589,11 +589,19 @@ async fn proxy_a2a_agent(
     // brand-new `message/send` is minted only after admission succeeds —
     // see the `create_task_after_admission` call below, and its own docs
     // for why creation cannot happen here.
+    // `no_id_present` gates the creation fallback below: only a call that
+    // carried no task id at all (a fresh `message/send` turn) may mint one.
+    // An id that *was* present but unknown to the store (`UnknownId`) must
+    // never fall into that fallback — see `ExistingTaskLookup`'s docs for
+    // the regression this distinction fixes.
+    let mut no_id_present = false;
     if let Some(broker) = state.gateway.task_broker.as_ref() {
         let mut null_params = Value::Null;
         let params_mut = obj.get_mut("params").unwrap_or(&mut null_params);
-        if let Some(task) = resolve_existing_task_context(broker, &method, params_mut).await {
-            telemetry.set_task(task);
+        match resolve_existing_task_context(broker, &method, params_mut).await {
+            ExistingTaskLookup::Found(task) => telemetry.set_task(task),
+            ExistingTaskLookup::NoIdPresent => no_id_present = true,
+            ExistingTaskLookup::UnknownId => {}
         }
     }
 
@@ -737,11 +745,15 @@ async fn proxy_a2a_agent(
 
     // Mirror-mode task creation (spec §5.2/§5.3, Finding 1): only now, after
     // both quota and guard admission have succeeded, does a `message/send`
-    // carrying no id Synapse already knew about get a record at all —
-    // `resolve_existing_task_context` above only ever looked one up. A
-    // request that never gets brokered (blocked, rate-limited) must leave
-    // no trace in `a2a_tasks`, because nothing was ever brokered.
-    if telemetry.task().is_none() {
+    // carrying no id at all get a record — `resolve_existing_task_context`
+    // above only ever looked one up. A request that never gets brokered
+    // (blocked, rate-limited) must leave no trace in `a2a_tasks`, because
+    // nothing was ever brokered. Gated on `no_id_present`, not merely
+    // `telemetry.task().is_none()`: a `message/send` carrying an id that is
+    // simply unknown to the store (stale, evicted, or never Synapse's to
+    // begin with) must pass through untranslated, never mint a substitute
+    // task the client never asked for.
+    if telemetry.task().is_none() && no_id_present {
         if let Some(broker) = state.gateway.task_broker.as_ref() {
             if method == "message/send" {
                 if let Some(task) = create_task_after_admission(broker, &agent.id, &tenant).await {
@@ -1367,43 +1379,64 @@ fn extract_request_task_id(params: &Value) -> Option<String> {
 
 /// Resolves (or mints) this call's [`TaskCallCtx`] and rewrites `params` in
 /// place from the Synapse id to the upstream id the agent recognizes (spec
-/// §5.6) — all before the request is serialized and sent upstream.
+/// Outcome of [`resolve_existing_task_context`] — a three-way result,
+/// deliberately not `Option<TaskCallCtx>`, because its two "nothing found"
+/// cases must be told apart by the caller:
 ///
-/// `None` when `method` carries no task semantics (anything other than
-/// `message/send`, `tasks/get`, `tasks/cancel`). A task-store error is
-/// logged and treated the same as "no task semantics": Mirror-mode
-/// bookkeeping must never be the reason a real A2A call fails.
+/// - [`Self::NoIdPresent`]: `params` carried no task id at all (a fresh
+///   `message/send` turn, or a malformed `tasks/get` / `tasks/cancel`).
+///   The only one of the three where a `message/send` creation fallback
+///   may run.
+/// - [`Self::UnknownId`]: `params` carried a task id, but `broker.get`
+///   found no record for it — stale, evicted, TTL'd, or an id Synapse
+///   never brokered in the first place (an agent-minted id). Synapse must
+///   not claim authority over a task it never brokered, and must
+///   certainly not substitute a *different* one: collapsing this into
+///   `NoIdPresent` was exactly the regression this type exists to
+///   prevent — it minted an unrelated task and returned its id to a
+///   client that sent a specific one. `params` is left byte-for-byte
+///   untouched (no rewrite), so the original id passes straight through
+///   to the upstream agent, which may well recognize it even though
+///   Synapse's own store does not.
+/// - [`Self::Found`]: a task Synapse already brokered.
+enum ExistingTaskLookup {
+    NoIdPresent,
+    UnknownId,
+    Found(TaskCallCtx),
+}
+
 /// Resolves this call's [`TaskCallCtx`] against a task Synapse already
 /// brokered — never creates one. Called before quota/guard admission so a
 /// deny/block event has an *existing* record to apply to (a continuation
-/// turn), while leaving a brand-new `message/send` to be created only after
-/// admission succeeds (see [`create_task_after_admission`]) — a cheap
+/// turn), while leaving a brand-new `message/send` (spec §5.6:
+/// [`ExistingTaskLookup::NoIdPresent`] only) to be created after admission
+/// succeeds (see [`create_task_after_admission`]) — a cheap
 /// denial-of-service otherwise: hammering a blocked policy or exhausted
 /// quota would durably INSERT into `a2a_tasks` on every rejected call, and
 /// nothing in `TaskLimits`/`TaskBroker::create` caps that table's size.
 ///
-/// Returns `None` — not a [`TaskCallCtx`] with `upstream_id: None` — when
-/// `broker.get` finds no record for the id the client sent: an id Synapse
-/// never brokered is not merely "unknown upstream mapping", it is *no task
-/// at all* from this call's perspective. This matters beyond id
-/// translation (already a no-op either way for an untranslated id): it is
-/// what keeps a later unary timeout on this same call from treating
-/// `is_cancel` as true and synthesizing a terminal answer about a task
-/// that was never recorded anywhere (spec §5.6's unknown-id pass-through
-/// guarantee, and Mirror's never-answer-locally rule).
+/// A task-store error on the `get` is treated the same as `UnknownId`:
+/// Mirror-mode bookkeeping must never be the reason a real A2A call fails,
+/// and "the store errored" is no more grounds to mint a substitute task
+/// than "the store said no" is.
 async fn resolve_existing_task_context(
     broker: &TaskBroker,
     method: &str,
     params: &mut Value,
-) -> Option<TaskCallCtx> {
+) -> ExistingTaskLookup {
     let (synapse_id, apply_on_response, is_cancel) = match method {
-        "tasks/get" => (extract_request_task_id(params)?, false, false),
-        "tasks/cancel" => (extract_request_task_id(params)?, true, true),
-        "message/send" => (extract_request_task_id(params)?, true, false),
-        _ => return None,
+        "tasks/get" => (extract_request_task_id(params), false, false),
+        "tasks/cancel" => (extract_request_task_id(params), true, true),
+        "message/send" => (extract_request_task_id(params), true, false),
+        _ => (None, false, false),
+    };
+    let Some(synapse_id) = synapse_id else {
+        return ExistingTaskLookup::NoIdPresent;
     };
 
-    let record = broker.get(&synapse_id).await.ok().flatten()?;
+    let Some(record) = broker.get(&synapse_id).await.ok().flatten() else {
+        return ExistingTaskLookup::UnknownId;
+    };
     let task = TaskCallCtx {
         synapse_id,
         upstream_id: record.upstream_task_id,
@@ -1411,7 +1444,7 @@ async fn resolve_existing_task_context(
         is_cancel,
     };
     rewrite_inbound(params, &task.synapse_id, task.upstream_id.as_deref());
-    Some(task)
+    ExistingTaskLookup::Found(task)
 }
 
 /// Mints a brand-new task for a `message/send` that carried no id Synapse

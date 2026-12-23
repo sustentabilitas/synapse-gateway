@@ -1356,3 +1356,74 @@ async fn upstream_http_error_fails_the_task_instead_of_orphaning_it() {
         "an upstream HTTP error on a continuation turn must fail the task, not orphan it"
     );
 }
+
+/// The `message/send` counterpart to
+/// `mirror_passes_through_unknown_task_id_untranslated`, covering the
+/// regression introduced while fixing Finding 1: a `message/send` carrying
+/// a `taskId` the store has no record of (stale, evicted, TTL'd, or an id
+/// Synapse never brokered to begin with) is a *different* case from
+/// carrying no id at all, and the creation fallback must not conflate
+/// them. Collapsing both into "no existing task found" made the fallback
+/// mint an unrelated new task and hand the client back a task id it never
+/// sent — Synapse must not claim authority over a task it never brokered,
+/// and must certainly not substitute a different one.
+#[tokio::test]
+async fn mirror_passes_through_unknown_message_send_task_id_and_creates_no_task() {
+    let upstream = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/a2a"))
+        .and(MethodIs("message/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "id": "agent-minted-id", "status": { "state": "completed" } }
+        })))
+        .mount(&upstream)
+        .await;
+
+    let (gw, ledger, task_store) = build_gateway(true, Duration::from_secs(5)).await;
+    let task_store = task_store.unwrap();
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    // `params.message.taskId` is present but Synapse has no record of it —
+    // never looked up by `resolve_existing_task_context` as `Found`, and
+    // must not be treated as `NoIdPresent` either.
+    let (status, body) = post_a2a(
+        app,
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "role": "user",
+                    "taskId": "agent-minted-id",
+                    "parts": [{ "kind": "text", "text": "hi" }]
+                }
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    // The client gets back its own id, verbatim — never a minted one.
+    assert_eq!(body["result"]["id"], "agent-minted-id");
+
+    let received = upstream.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    let forwarded: Value = serde_json::from_slice(&received[0].body).unwrap();
+    // The id reaches upstream untranslated — Synapse never had a mapping
+    // to translate it with.
+    assert_eq!(forwarded["params"]["message"]["taskId"], "agent-minted-id");
+
+    // No task record was created for this call at all.
+    assert!(task_store.get("agent-minted-id").await.unwrap().is_none());
+
+    // The ledger row for this call carries no task_id: nothing was ever
+    // brokered for it to be attributed to.
+    let rows = wait_for_a2a_ledger_rows(&ledger, 1).await;
+    assert_eq!(rows[0].task_id, None);
+}
