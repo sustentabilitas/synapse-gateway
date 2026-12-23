@@ -30,6 +30,11 @@ pub mod postgres;
 // unconditional dependencies of this crate — so it carries no feature gate.
 pub mod machine;
 
+// Unconditional, for the same reason: the id-rewriting pass (spec §5.6) runs
+// on every brokered response regardless of which store backend (if any) is
+// compiled in, and depends only on `serde_json`.
+pub mod rewrite;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
