@@ -60,18 +60,33 @@
 //! own single-writer-per-task design (the lease CAS, Tasks 16-18) for the
 //! read-then-write itself not being atomic.
 
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use bytes::Bytes;
 use chrono::Utc;
-use serde_json::json;
-use synapse_task_store::NewTaskEvent;
+use futures::{Stream, StreamExt};
+use serde_json::{json, Value};
+use synapse_task_store::{NewTaskEvent, TaskEvent};
 
 use super::machine::TaskBroker;
+use super::rewrite::rewrite_outbound;
 use super::TasksMode;
 use crate::error::GatewayError;
 use crate::telemetry::GatewayMetrics;
+
+/// Pages read from the store per poll, both during replay (draining the
+/// backlog) and the live tail. A page shorter than this is how
+/// [`EventLog::replay_then_tail`] decides it has caught up to the live edge
+/// and should start waiting [`super::TaskLimits::tail_poll_interval`]
+/// between reads rather than hammering the store.
+const REPLAY_PAGE_SIZE: usize = 500;
+
+/// JSON-RPC error code `tasks/resubscribe`'s replay uses to report a
+/// truncated log (see the module docs on [`TRUNCATED_EVENT_TYPE`]) — the
+/// gap itself, never a silently-partial history.
+const TRUNCATION_GAP_JSONRPC_CODE: i64 = -32011;
 
 /// `event_type` for a persisted SSE frame — the base64-encoded raw bytes
 /// (delimiter included) the client was forwarded, in `details.frame_b64`.
@@ -133,6 +148,69 @@ impl EventLog {
             true => self.append_frame(task_id, frame).await,
             false => self.ensure_truncation_marker(task_id, last_seq).await,
         }
+    }
+
+    /// `tasks/resubscribe` (Task 11, spec §5.14): replays `task_id`'s event
+    /// log starting after `after_seq`, then — once caught up to the live
+    /// edge — tails it by polling
+    /// [`super::TaskLimits::tail_poll_interval`] until the task reaches a
+    /// terminal state or the caller drops this stream (a client
+    /// disconnect). The store is the only source of truth for what "live"
+    /// means here: this deliberately polls `read_events` rather than
+    /// subscribing to anything, so a single SQLite-backed pod needs no
+    /// message bus to support resumable streams.
+    ///
+    /// Every item is an already-delimited SSE `data:` frame, translated from
+    /// the upstream agent's own task id to `task_id` (the Synapse id) via
+    /// [`rewrite_outbound`] exactly like the live streaming path — a client
+    /// resubscribing with the Synapse id it was given must never see a
+    /// frame stamped with a different one. Non-frame log entries (Task 9's
+    /// `push_delivery_*` events, [`TRUNCATED_EVENT_TYPE`]'s own marker) are
+    /// never forwarded as-is; a truncation marker instead becomes one
+    /// synthesized JSON-RPC error frame naming the gap, and ends the stream
+    /// immediately — a replay across a truncated log must say so
+    /// explicitly, never silently serve the surviving frames as though they
+    /// were the whole history.
+    ///
+    /// Threads its cursor (`TailState`: `last_seq`, whether it has caught up
+    /// to the live edge, and whether it is finished) through
+    /// `futures::stream::unfold` rather than a mutable loop variable owned
+    /// by this function — `unfold`, not `.scan()`, because each step is
+    /// genuinely asynchronous (it awaits a store read) and must *update*
+    /// the cursor across that await: `scan`'s closure borrows its state as
+    /// `&mut S` for a `Future` type that is one fixed associated type across
+    /// every call, which cannot name the per-call borrow's lifetime, so an
+    /// async block capturing it does not type-check (confirmed: `error:
+    /// lifetime may not live long enough` on the `&mut TailState` crossing
+    /// the `.await`). `unfold` sidesteps this by passing the cursor *by
+    /// value* into and back out of each step instead of by mutable
+    /// reference, which is what actually makes a `.await` in the middle
+    /// sound. Still no hand-rolled mutable variable in this function's own
+    /// body — the combinator owns the threading either way.
+    pub fn replay_then_tail(
+        &self,
+        task_id: &str,
+        after_seq: u64,
+    ) -> impl Stream<Item = Result<Bytes, Infallible>> {
+        let broker = self.broker.clone();
+        let task_id = task_id.to_string();
+        let poll_interval = self.broker.limits().tail_poll_interval;
+        let initial = TailState {
+            last_seq: after_seq,
+            caught_up: false,
+            finished: false,
+        };
+
+        futures::stream::unfold(initial, move |mut state| {
+            let broker = broker.clone();
+            let task_id = task_id.clone();
+            async move {
+                tail_step(&broker, &task_id, &mut state, poll_interval)
+                    .await
+                    .map(|frames| (frames, state))
+            }
+        })
+        .flat_map(|frames: Vec<Bytes>| futures::stream::iter(frames.into_iter().map(Ok)))
     }
 
     /// The `>= max` region's entry point — see the module docs on why this
@@ -234,6 +312,175 @@ impl EventLog {
             }
         }
     }
+}
+
+/// [`EventLog::replay_then_tail`]'s own cursor, threaded through its
+/// `futures::stream::unfold` call rather than a loop variable owned by
+/// that function: the last seq actually read (never a separately-tracked
+/// `last_seq`, per
+/// the brief's own warning about the replay-to-tail handover), whether the
+/// most recent page came back shorter than [`REPLAY_PAGE_SIZE`] (meaning
+/// this cursor has caught up to the live edge and should wait
+/// `tail_poll_interval` before its next read rather than busy-poll), and
+/// whether the stream is finished (a truncation marker was just emitted, or
+/// the task is terminal and there is nothing further to wait for).
+struct TailState {
+    last_seq: u64,
+    caught_up: bool,
+    finished: bool,
+}
+
+/// One step of [`EventLog::replay_then_tail`]'s `unfold`: waits out
+/// `poll_interval` only when the previous step already caught up to the
+/// live edge (never before the very first read, so replay drains
+/// immediately), reads the next page, translates/filters it into
+/// forwardable SSE frames, and decides whether the stream is finished.
+///
+/// Returns `None` only once a previous step already set `state.finished` —
+/// `Some` (even `Some(vec![])`, an empty page while still tailing) every
+/// other time, so the outer stream keeps polling until that happens.
+async fn tail_step(
+    broker: &TaskBroker,
+    task_id: &str,
+    state: &mut TailState,
+    poll_interval: std::time::Duration,
+) -> Option<Vec<Bytes>> {
+    if state.finished {
+        return None;
+    }
+    if state.caught_up {
+        tokio::time::sleep(poll_interval).await;
+    }
+
+    let page = broker
+        .read_events(task_id, state.last_seq, REPLAY_PAGE_SIZE)
+        .await
+        .unwrap_or_default();
+    state.caught_up = page.len() < REPLAY_PAGE_SIZE;
+    if let Some(last) = page.last() {
+        state.last_seq = last.seq;
+    }
+
+    // Needed both for translation (every page) and, once caught up, for
+    // the terminal check below — one extra store read per page, the same
+    // trade-off `current_last_seq` already makes for the append path.
+    let record = broker.get(task_id).await.ok().flatten();
+    let upstream_id = record.as_ref().and_then(|r| r.upstream_task_id.clone());
+
+    let frames = translate_page(&page, task_id, upstream_id.as_deref());
+    let truncated = page.iter().any(|e| e.event_type == TRUNCATED_EVENT_TYPE);
+
+    state.finished =
+        truncated || (state.caught_up && record.map(|r| r.state.is_terminal()).unwrap_or(true));
+
+    Some(frames)
+}
+
+/// Translates one page of raw [`TaskEvent`]s into forwardable SSE frames:
+/// a [`FRAME_EVENT_TYPE`] event becomes its id-translated frame; the
+/// [`TRUNCATED_EVENT_TYPE`] marker (at most one, always last — see the
+/// module docs) becomes one synthesized gap frame, and nothing in the page
+/// after it is considered; every other event type (Task 9's
+/// `push_delivery_*` events among them) is dropped — the replay must
+/// distinguish frames from the log's other entries, never forward them to
+/// the client as though they were SSE data.
+fn translate_page(page: &[TaskEvent], synapse_id: &str, upstream_id: Option<&str>) -> Vec<Bytes> {
+    page.iter()
+        .scan(false, |truncated_seen, event| {
+            if *truncated_seen {
+                return None;
+            }
+            if event.event_type == TRUNCATED_EVENT_TYPE {
+                *truncated_seen = true;
+            }
+            Some(event)
+        })
+        .filter_map(|event| match event.event_type.as_str() {
+            FRAME_EVENT_TYPE => {
+                decode_frame(event).map(|raw| translate_frame(&raw, synapse_id, upstream_id))
+            }
+            TRUNCATED_EVENT_TYPE => Some(truncation_gap_frame()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Base64-decodes a [`FRAME_EVENT_TYPE`] event's `details.frame_b64` back
+/// into the exact raw SSE bytes a client would have been forwarded
+/// (`append_frame`'s own encoding). `None` for anything malformed — never
+/// reachable for an event this module itself wrote, but a replay reading
+/// back untrusted-by-construction stored data must not panic on it.
+fn decode_frame(event: &TaskEvent) -> Option<Bytes> {
+    event
+        .details
+        .get("frame_b64")?
+        .as_str()
+        .and_then(|b64| B64.decode(b64).ok())
+        .map(Bytes::from)
+}
+
+/// Replaces the upstream agent's own task id with `synapse_id` in one raw
+/// SSE frame (spec §5.6, gap 1 from the Task 11 brief: the live streaming
+/// path never needed this because the client only ever saw frames in their
+/// original upstream-id form — a *replay* is where it becomes acute, since
+/// the client is resubscribing with the Synapse id it was given and must
+/// never see a different one come back). Reconstructs the frame as a
+/// single `data: {json}\n\n` block; a frame this module itself never wrote
+/// (unparseable as a single JSON-RPC `data:` payload) passes through
+/// byte-for-byte unchanged rather than inventing a translation.
+fn translate_frame(raw: &[u8], synapse_id: &str, upstream_id: Option<&str>) -> Bytes {
+    match parse_sse_envelope(raw) {
+        None => Bytes::copy_from_slice(raw),
+        Some(mut envelope) => {
+            if let Some(result) = envelope.get_mut("result") {
+                rewrite_outbound(result, synapse_id, upstream_id);
+            }
+            Bytes::from(format!("data: {envelope}\n\n"))
+        }
+    }
+}
+
+/// Extracts the full JSON-RPC envelope from one already-delimited SSE
+/// frame's `data:` line(s) — the replay-path counterpart of
+/// `a2a_proxy.rs`'s own `parse_sse_result`, duplicated rather than shared
+/// across the two modules (this one needs the whole envelope to rewrite in
+/// place; that one only ever needed `.get("result")`) since `events.rs`
+/// sits below `a2a_proxy.rs` in this crate's dependency direction and must
+/// not depend on it.
+fn parse_sse_envelope(raw: &[u8]) -> Option<Value> {
+    let text = String::from_utf8_lossy(raw);
+    let data_lines: Vec<&str> = text
+        .split('\n')
+        .filter_map(|raw_line| {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            line.strip_prefix("data:")
+                .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))
+                .or(if line == "data" { Some("") } else { None })
+        })
+        .collect();
+    if data_lines.is_empty() {
+        return None;
+    }
+    serde_json::from_str(data_lines.join("\n").trim()).ok()
+}
+
+/// The synthesized SSE frame a replay emits in place of
+/// [`TRUNCATED_EVENT_TYPE`]'s marker — the explicit gap report the module
+/// docs require, never a silent stop short of the full history. Carries no
+/// JSON-RPC request `id` (`replay_then_tail` is never handed the
+/// `tasks/resubscribe` call's own `rpc_id`, only `task_id`/`after_seq`):
+/// the client's own retry/error handling keys off `error.code`, not `id`,
+/// for a gap report with no corresponding request to echo.
+fn truncation_gap_frame() -> Bytes {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": Value::Null,
+        "error": {
+            "code": TRUNCATION_GAP_JSONRPC_CODE,
+            "message": "task event log truncated; replay is incomplete",
+        },
+    });
+    Bytes::from(format!("data: {payload}\n\n"))
 }
 
 #[cfg(test)]

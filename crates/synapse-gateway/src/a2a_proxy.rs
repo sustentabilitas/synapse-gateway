@@ -646,6 +646,38 @@ async fn proxy_a2a_agent(
         };
     }
 
+    // `tasks/resubscribe` (Task 11, spec §5.14): under `TasksMode::Broker`,
+    // served entirely from Synapse's own event log — never forwarded
+    // upstream, never guard-scanned (there is no new content to screen,
+    // only stored frames already screened the first time they were
+    // forwarded), and never metered: a replay must acquire no quota lease
+    // and write no ledger row, so this returns before either the quota
+    // lease (below) or the guard decision is ever reached. Gated on
+    // `broker.mode() == TasksMode::Broker` specifically, not merely
+    // `task_broker.is_some()`: `Mirror` falls through to
+    // `resolve_existing_task_context`'s own `"tasks/resubscribe"` arm
+    // (above) and the ordinary forwarding path below, exactly like
+    // `tasks/get` — Mirror keeps no replay log, so there is nothing here to
+    // serve locally.
+    if method == "tasks/resubscribe" {
+        if let Some(broker) = state.gateway.task_broker.as_ref() {
+            if broker.mode() == crate::tasks::TasksMode::Broker {
+                let params = obj.get("params").cloned().unwrap_or(Value::Null);
+                return handle_broker_resubscribe(
+                    &state.gateway,
+                    broker,
+                    &id,
+                    &request_id,
+                    rpc_id,
+                    &params,
+                    &telemetry,
+                    started,
+                )
+                .await;
+            }
+        }
+    }
+
     // Mirror-mode task resolution (spec §5.2/§5.6): gated entirely behind
     // `task_broker` being `Some`, which is itself `None` under
     // `TasksMode::Disabled` (the default) — so `Disabled` allocates no task
@@ -1541,13 +1573,24 @@ async fn resolve_existing_task_context(
     let (synapse_id, apply_on_response, is_cancel) = match method {
         "tasks/get" => (extract_request_task_id(params), false, false),
         "tasks/cancel" => (extract_request_task_id(params), true, true),
+        // Task 11 (spec §5.14): reached only when `tasks/resubscribe` falls
+        // through to this ordinary forwarding path — `TasksMode::Broker`
+        // never does (it is served entirely from the event log, before
+        // this function ever runs; see `handle_broker_resubscribe`).
+        // `Mirror` keeps no promise of resumability and must forward
+        // upstream, resolved and id-translated exactly like `tasks/get`:
+        // never answered locally, never mutates state (`apply_on_response:
+        // false`) — a locally-served answer carrying state but no history
+        // is the "resumability that silently isn't" anti-goal this mode
+        // must not fall into.
+        "tasks/resubscribe" => (extract_request_task_id(params), false, false),
         // A stream-opening call (`message/stream` and its
         // `STREAM_OPENING_METHODS` aliases) is resolved exactly like
         // `message/send`: Task 10 needs every opened stream tied to a task
         // id so `EventLog::append_then_forward` has somewhere to append
-        // frames. `tasks/resubscribe` is excluded by construction — it is
-        // not in `STREAM_OPENING_METHODS` — since resuming from a stored
-        // seq is Task 11's job.
+        // frames. `tasks/resubscribe` is excluded from
+        // `STREAM_OPENING_METHODS` by construction — it resumes a stream
+        // already tied to an existing task id rather than opening one.
         "message/send" => (extract_request_task_id(params), true, false),
         m if STREAM_OPENING_METHODS.contains(&m) => (extract_request_task_id(params), true, false),
         _ => (None, false, false),
@@ -1567,6 +1610,93 @@ async fn resolve_existing_task_context(
     };
     rewrite_inbound(params, &task.synapse_id, task.upstream_id.as_deref());
     ExistingTaskLookup::Found(task)
+}
+
+/// `tasks/resubscribe`'s `Broker`-mode call site (spec §5.14) — see the
+/// call site's own comment for why this runs before quota/guard/ledger.
+/// Looks up `task_id` from `params` the same way `tasks/get` does
+/// (`extract_request_task_id`, A2A v1.0's `params.taskId` or v0.3's
+/// `params.id`), and a missing or unknown id is reported exactly like
+/// `tasks/get`'s own `-32602`/`-32001` — a replay is still a lookup, and an
+/// id Synapse never brokered is no more "found" here than it is there.
+/// `rpc_id`/`request_id` are used only for that error shape; the streamed
+/// SSE frames themselves carry no JSON-RPC `id` at all (see
+/// `EventLog::replay_then_tail`'s own docs on why it is never handed one).
+#[allow(clippy::too_many_arguments)]
+async fn handle_broker_resubscribe(
+    gateway: &Gateway,
+    broker: &Arc<TaskBroker>,
+    agent_id: &str,
+    request_id: &str,
+    rpc_id: Value,
+    params: &Value,
+    telemetry: &A2aTelemetryCtx<'_>,
+    started: Instant,
+) -> Response {
+    let Some(task_id) = extract_request_task_id(params) else {
+        telemetry.finish_span("error");
+        return jsonrpc_error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            rpc_id,
+            -32602,
+            "tasks/resubscribe requires a task id",
+            None,
+            None,
+        );
+    };
+
+    if broker.get(&task_id).await.ok().flatten().is_none() {
+        telemetry.finish_span("not_found");
+        return jsonrpc_error_response(
+            StatusCode::NOT_FOUND,
+            request_id,
+            rpc_id,
+            -32001,
+            &format!("Task '{task_id}' not found"),
+            None,
+            None,
+        );
+    }
+
+    let after_seq = extract_after_seq(params);
+    let event_log = Arc::new(EventLog::new(broker.clone(), gateway.metrics.clone()));
+    let stream = event_log.replay_then_tail(&task_id, after_seq);
+
+    telemetry.finish_span("ok");
+    gateway.metrics.a2a_request(
+        agent_id,
+        "tasks/resubscribe",
+        "stream",
+        "ok",
+        started.elapsed().as_secs_f64(),
+    );
+
+    let mut resp = (StatusCode::OK, Body::from_stream(stream)).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(hv) = HeaderValue::from_str(request_id) {
+        resp.headers_mut().insert("x-request-id", hv);
+    }
+    resp
+}
+
+/// The resumption cursor `tasks/resubscribe` carries — a Synapse extension,
+/// not part of standard A2A, so there is no existing key name to match;
+/// accepts both `afterSeq` (A2A's own camelCase convention) and `after_seq`
+/// (snake_case), the same dual-spelling tolerance `rewrite.rs`'s wrapper
+/// keys use elsewhere in this crate. Missing or non-numeric defaults to
+/// `0` — replay the task's entire history.
+fn extract_after_seq(params: &Value) -> u64 {
+    params
+        .as_object()
+        .and_then(|obj| obj.get("afterSeq").or_else(|| obj.get("after_seq")))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
 }
 
 /// Mints a brand-new task for a `message/send` that carried no id Synapse

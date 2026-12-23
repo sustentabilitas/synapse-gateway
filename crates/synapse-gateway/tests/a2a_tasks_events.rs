@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use axum::body::{Body, Bytes};
 use axum::http::{header, Request, StatusCode};
 use axum::routing::post;
 use axum::Router;
+use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -28,11 +30,11 @@ use synapse::providers::Catalog;
 use synapse::routing::executor::StreamTimeouts;
 use synapse::routing::table::RouteTable;
 use synapse::server::apps_with_auth;
-use synapse::tasks::events::{FRAME_EVENT_TYPE, TRUNCATED_EVENT_TYPE};
-use synapse::tasks::machine::TaskBroker;
+use synapse::tasks::events::{EventLog, FRAME_EVENT_TYPE, TRUNCATED_EVENT_TYPE};
+use synapse::tasks::machine::{TaskBroker, UpstreamEvent};
 use synapse::tasks::sqlite::SqliteTaskStore;
 use synapse::tasks::{TaskLimits, TasksMode};
-use synapse::telemetry::{scrape, test_metrics, MetricsExporter};
+use synapse::telemetry::{scrape, test_metrics, GatewayMetrics, MetricsExporter};
 use synapse_a2a::{A2aRegistration, A2aRegistry};
 use synapse_task_store::{
     LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskEvent, TaskRecord, TaskState,
@@ -150,14 +152,21 @@ impl TaskStore for FailAppendStore {
 }
 
 /// Builds a `Gateway` wired for the A2A proxy with `mode`'s task broker
-/// (backed by `store`) and `limits`. Returns the gateway, the in-memory
-/// ledger it writes to, and the live `MetricsExporter` for Prometheus-text
-/// assertions.
-async fn build_gateway(
+/// (backed by `store`) and `limits`. Returns the gateway, the broker itself
+/// (`Gateway::task_broker` is `pub(crate)`, so a test crate outside this one
+/// needs its own handle to call `TaskBroker::get`/`apply` directly), the
+/// in-memory ledger the gateway writes to, and the live `MetricsExporter`
+/// for Prometheus-text assertions.
+async fn build_gateway_with_broker(
     store: Arc<dyn TaskStore>,
     mode: TasksMode,
     limits: TaskLimits,
-) -> (Arc<Gateway>, Arc<InMemoryLedger>, MetricsExporter) {
+) -> (
+    Arc<Gateway>,
+    Arc<TaskBroker>,
+    Arc<InMemoryLedger>,
+    MetricsExporter,
+) {
     let routes = RouteTable::from_toml_str("[routes.\"dummy\"]\nlegs = []").unwrap();
     let catalog = Catalog::build(
         &HashMap::new(),
@@ -185,9 +194,26 @@ async fn build_gateway(
             idle: Duration::from_secs(5),
         })
         .metrics(metrics)
-        .task_broker(broker);
+        .task_broker(broker.clone());
 
-    (Arc::new(builder.build().unwrap()), ledger_store, exporter)
+    (
+        Arc::new(builder.build().unwrap()),
+        broker,
+        ledger_store,
+        exporter,
+    )
+}
+
+/// As [`build_gateway_with_broker`], for the (majority of) existing tests
+/// that never need their own handle to the broker.
+async fn build_gateway(
+    store: Arc<dyn TaskStore>,
+    mode: TasksMode,
+    limits: TaskLimits,
+) -> (Arc<Gateway>, Arc<InMemoryLedger>, MetricsExporter) {
+    let (gw, _broker, ledger_store, exporter) =
+        build_gateway_with_broker(store, mode, limits).await;
+    (gw, ledger_store, exporter)
 }
 
 fn register_test_agent(registry: &A2aRegistry, id: &str, endpoint_url: &str) {
@@ -838,5 +864,611 @@ async fn quota_denied_message_stream_with_no_task_id_creates_no_task_record() {
         metrics_text
             .contains(r#"synapse_a2a_tasks_total{agent="lifecycle-agent",state="submitted"} 1"#),
         "exactly one task minted (the first call), none for the denied second: {metrics_text}"
+    );
+}
+
+// ---------------------------------------------------------------------
+// Task 11: `tasks/resubscribe` — replay then live tail.
+// ---------------------------------------------------------------------
+
+/// Appends a `FRAME_EVENT_TYPE` event straight to the store, bypassing the
+/// live SSE pipeline entirely — the direct-store-write shape a *different*
+/// gateway replica's own `EventLog::append_then_forward` call would have
+/// produced (`details.frame_b64` encoding the exact raw SSE bytes a client
+/// would have been forwarded). Used to build up a task's event log without
+/// driving it through a real upstream stream, and to simulate a live frame
+/// landing from elsewhere while a `tasks/resubscribe` tail is polling.
+async fn append_frame(store: &dyn TaskStore, task_id: &str, payload: &Value) -> u64 {
+    let frame = format!("data: {payload}\n\n");
+    store
+        .append_event(
+            task_id,
+            &NewTaskEvent {
+                timestamp: chrono::Utc::now(),
+                event_type: FRAME_EVENT_TYPE.to_string(),
+                details: json!({ "frame_b64": B64.encode(frame.as_bytes()) }),
+            },
+        )
+        .await
+        .unwrap()
+}
+
+/// Calls `tasks/resubscribe` for `task_id`, optionally carrying an
+/// `afterSeq` cursor — Synapse's own (non-standard-A2A) resumption
+/// parameter for "replay everything after this seq, then tail".
+async fn call_resubscribe(
+    app: axum::Router,
+    agent: &str,
+    task_id: &str,
+    after_seq: Option<u64>,
+) -> axum::response::Response {
+    let mut params = json!({ "id": task_id });
+    if let Some(seq) = after_seq {
+        params["afterSeq"] = json!(seq);
+    }
+    app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri(format!("/a2a/agents/{agent}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tasks/resubscribe",
+                    "params": params,
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
+/// Spawns an upstream that counts every request it receives (regardless of
+/// method) and answers everything with a minimal successful `Task` result —
+/// enough for `create_task` to mint a task via `message/send`. Used to prove
+/// a Broker-mode `tasks/resubscribe` never reaches the upstream agent at
+/// all.
+async fn spawn_counting_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_clone = count.clone();
+    let router = Router::new().route(
+        "/a2a",
+        post(move |body: Bytes| {
+            let count = count_clone.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let rpc_id = parsed["id"].clone();
+                let payload = json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": { "id": "upstream-task-1", "status": { "state": "working" } },
+                });
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (addr, count)
+}
+
+/// Resumes from a seq the client already observed (2 of what will
+/// eventually be 5 frames) and must receive exactly the remainder (3..=5)
+/// as they land live — simulating another gateway replica persisting them
+/// directly to the store while this resubscribe's tail is polling — never
+/// re-observing 1 or 2, and must see them carrying the Synapse task id, not
+/// the upstream agent's own id (gap 1 from the task brief: replay must be
+/// id-translated).
+#[tokio::test]
+async fn resubscribe_replays_from_requested_seq_then_follows_live_frames() {
+    let up_addr = spawn_upstream(1).await;
+    let store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let limits = TaskLimits {
+        tail_poll_interval: Duration::from_millis(20),
+        ..TaskLimits::default()
+    };
+    let (gw, broker, _ledger, _exporter) =
+        build_gateway_with_broker(store.clone(), TasksMode::Broker, limits).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "resub-agent", &format!("http://{up_addr}/a2a"));
+    let (app, _) = apps_with_auth(gw.clone(), registry, false, GatewayAuth::disabled());
+
+    let task_id = create_task(app.clone(), "resub-agent").await;
+    let upstream_id = broker
+        .get(&task_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .upstream_task_id
+        .expect("create_task's own unary response must have learned the upstream id");
+
+    for n in 1..=2u32 {
+        append_frame(
+            store.as_ref(),
+            &task_id,
+            &json!({
+                "jsonrpc": "2.0", "id": 2,
+                "result": { "id": upstream_id, "status": { "state": "working" }, "n": n },
+            }),
+        )
+        .await;
+    }
+
+    let store_bg = store.clone();
+    let task_id_bg = task_id.clone();
+    let upstream_id_bg = upstream_id.clone();
+    let broker_bg = broker.clone();
+    let producer = tokio::spawn(async move {
+        for n in 3..=4u32 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            append_frame(
+                store_bg.as_ref(),
+                &task_id_bg,
+                &json!({
+                    "jsonrpc": "2.0", "id": 2,
+                    "result": { "id": upstream_id_bg, "status": { "state": "working" }, "n": n },
+                }),
+            )
+            .await;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        append_frame(
+            store_bg.as_ref(),
+            &task_id_bg,
+            &json!({
+                "jsonrpc": "2.0", "id": 2,
+                "result": { "id": upstream_id_bg, "status": { "state": "completed" }, "n": 5 },
+            }),
+        )
+        .await;
+        broker_bg
+            .apply(&task_id_bg, UpstreamEvent::Frame(TaskState::Completed))
+            .await
+            .unwrap();
+    });
+
+    let resp = call_resubscribe(app, "resub-agent", &task_id, Some(2)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = tokio::time::timeout(Duration::from_secs(5), resp.into_body().collect())
+        .await
+        .expect("resubscribe stream must close once the task reaches a terminal state")
+        .unwrap()
+        .to_bytes();
+    producer.await.unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+
+    assert!(
+        !text.contains(r#""n":1"#),
+        "already-observed frame 1 must not be replayed: {text}"
+    );
+    assert!(
+        !text.contains(r#""n":2"#),
+        "already-observed frame 2 must not be replayed: {text}"
+    );
+    for n in 3..=5u32 {
+        assert!(
+            text.contains(&format!(r#""n":{n}"#)),
+            "live frame {n} missing: {text}"
+        );
+    }
+    assert!(
+        !text.contains(upstream_id.as_str()),
+        "replayed/tailed frames must never carry the upstream agent's own id: {text}"
+    );
+    assert!(
+        text.contains(&task_id),
+        "replayed/tailed frames must carry the Synapse task id: {text}"
+    );
+}
+
+/// A task that is already terminal before `tasks/resubscribe` is even
+/// called must still serve its full history, then close — not hang waiting
+/// for a live frame that will never come.
+#[tokio::test]
+async fn resubscribe_on_terminal_task_replays_and_closes() {
+    let up_addr = spawn_upstream(1).await;
+    let store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let (gw, broker, _ledger, _exporter) =
+        build_gateway_with_broker(store.clone(), TasksMode::Broker, TaskLimits::default()).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(
+        &registry,
+        "resub-term-agent",
+        &format!("http://{up_addr}/a2a"),
+    );
+    let (app, _) = apps_with_auth(gw.clone(), registry, false, GatewayAuth::disabled());
+
+    let task_id = create_task(app.clone(), "resub-term-agent").await;
+    let upstream_id = broker
+        .get(&task_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .upstream_task_id
+        .unwrap();
+
+    for n in 1..=2u32 {
+        append_frame(
+            store.as_ref(),
+            &task_id,
+            &json!({
+                "jsonrpc": "2.0", "id": 2,
+                "result": { "id": upstream_id, "status": { "state": "working" }, "n": n },
+            }),
+        )
+        .await;
+    }
+    append_frame(
+        store.as_ref(),
+        &task_id,
+        &json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": { "id": upstream_id, "status": { "state": "completed" }, "n": 3 },
+        }),
+    )
+    .await;
+    broker
+        .apply(&task_id, UpstreamEvent::Frame(TaskState::Completed))
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let resp = call_resubscribe(app, "resub-term-agent", &task_id, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = tokio::time::timeout(Duration::from_secs(5), resp.into_body().collect())
+        .await
+        .expect("resubscribe on an already-terminal task must still close")
+        .unwrap()
+        .to_bytes();
+    let elapsed = started.elapsed();
+    let text = std::str::from_utf8(&bytes).unwrap();
+
+    for n in 1..=3u32 {
+        assert!(
+            text.contains(&format!(r#""n":{n}"#)),
+            "full history frame {n} missing: {text}"
+        );
+    }
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "an already-terminal task's full history must close without waiting out a poll \
+         interval (default 250ms): {elapsed:?}"
+    );
+}
+
+/// `tasks/resubscribe` in `Broker` mode must be answered entirely from
+/// Synapse's own event log — the upstream agent must never see the call.
+#[tokio::test]
+async fn resubscribe_is_served_by_synapse_not_forwarded_upstream() {
+    let (up_addr, call_count) = spawn_counting_upstream().await;
+    let store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let (gw, broker, _ledger, _exporter) =
+        build_gateway_with_broker(store.clone(), TasksMode::Broker, TaskLimits::default()).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(
+        &registry,
+        "resub-count-agent",
+        &format!("http://{up_addr}/a2a"),
+    );
+    let (app, _) = apps_with_auth(gw.clone(), registry, false, GatewayAuth::disabled());
+
+    let task_id = create_task(app.clone(), "resub-count-agent").await;
+    assert_eq!(
+        call_count.load(Ordering::SeqCst),
+        1,
+        "only create_task's own message/send should have reached upstream so far"
+    );
+
+    append_frame(
+        store.as_ref(),
+        &task_id,
+        &json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": { "id": "upstream-task-1", "status": { "state": "completed" } },
+        }),
+    )
+    .await;
+    broker
+        .apply(&task_id, UpstreamEvent::Frame(TaskState::Completed))
+        .await
+        .unwrap();
+
+    let resp = call_resubscribe(app, "resub-count-agent", &task_id, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.into_body().collect().await.unwrap().to_bytes();
+
+    assert_eq!(
+        call_count.load(Ordering::SeqCst),
+        1,
+        "tasks/resubscribe in Broker mode must never reach the upstream agent"
+    );
+}
+
+/// Mirror mode keeps no replay log, so `tasks/resubscribe` must be
+/// forwarded upstream, with its *request* id-translated exactly like
+/// `tasks/get`'s own inbound leg — never answered locally.
+///
+/// Does not assert anything about the *response* frame's id: that leg
+/// depends on gap 1 from the Task 11 brief (SSE frames are never
+/// id-translated on the live streaming path, for any mode — only
+/// `EventLog::replay_then_tail`'s own replay path does this, per this same
+/// file's `resubscribe_replays_from_requested_seq_then_follows_live_frames`),
+/// which the brief explicitly carves out of this task unless it "falls out
+/// cheaply" from the replay path's own machinery. It does not: translating
+/// a live SSE frame needs the stream's current upstream id available
+/// synchronously inside `A2aSseStream::queue_forward` (today a plain,
+/// non-async method with no such field), not a fresh async store read per
+/// frame — a change to `A2aSseStream`'s own fields and constructor, not
+/// something this task's replay-path helpers hand it for free. Reported in
+/// the task 11 report rather than silently asserted here or silently
+/// worked around by widening this task's scope.
+#[tokio::test]
+async fn resubscribe_in_mirror_mode_is_forwarded_upstream() {
+    let resubscribe_count = Arc::new(AtomicUsize::new(0));
+    let last_resubscribe_params = Arc::new(parking_lot::Mutex::new(None::<Value>));
+    let resub_clone = resubscribe_count.clone();
+    let params_clone = last_resubscribe_params.clone();
+    let router = Router::new().route(
+        "/a2a",
+        post(move |body: Bytes| {
+            let resub = resub_clone.clone();
+            let params_slot = params_clone.clone();
+            async move {
+                let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let method = parsed["method"].as_str().unwrap_or_default();
+                let rpc_id = parsed["id"].clone();
+                if method == "tasks/resubscribe" {
+                    resub.fetch_add(1, Ordering::SeqCst);
+                    *params_slot.lock() = Some(parsed["params"].clone());
+                    let payload = json!({
+                        "jsonrpc": "2.0", "id": rpc_id,
+                        "result": { "id": "upstream-task-1", "status": { "state": "working" } },
+                    });
+                    return axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(format!("data: {payload}\n\n")))
+                        .unwrap();
+                }
+                let payload = json!({
+                    "jsonrpc": "2.0", "id": rpc_id,
+                    "result": { "id": "upstream-task-1", "status": { "state": "working" } },
+                });
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let (gw, _ledger, _exporter) =
+        build_gateway(store.clone(), TasksMode::Mirror, TaskLimits::default()).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(
+        &registry,
+        "resub-mirror-agent",
+        &format!("http://{up_addr}/a2a"),
+    );
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let task_id = create_task(app.clone(), "resub-mirror-agent").await;
+
+    let resp = call_resubscribe(app, "resub-mirror-agent", &task_id, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.into_body().collect().await.unwrap().to_bytes();
+
+    assert_eq!(
+        resubscribe_count.load(Ordering::SeqCst),
+        1,
+        "Mirror mode has no replay log; tasks/resubscribe must be forwarded upstream"
+    );
+    let sent_params = last_resubscribe_params
+        .lock()
+        .clone()
+        .expect("upstream must have received the forwarded tasks/resubscribe call");
+    assert_eq!(
+        sent_params["id"], "upstream-task-1",
+        "the forwarded request must carry the upstream id, not the Synapse id: {sent_params}"
+    );
+}
+
+/// Spec §5.14: a replay is not billable. Even with the tenant's quota fully
+/// exhausted, `tasks/resubscribe` in `Broker` mode must still serve the
+/// stored history, acquiring no quota lease and writing no new ledger row.
+#[tokio::test]
+async fn replay_acquires_no_quota_lease_and_writes_no_ledger_row() {
+    let up_addr = spawn_upstream(1).await;
+    let routes = RouteTable::from_toml_str("[routes.\"dummy\"]\nlegs = []").unwrap();
+    let catalog = Catalog::build(
+        &HashMap::new(),
+        &routes.referenced_providers(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let ledger_store = Arc::new(InMemoryLedger::default());
+    let (metrics, exporter) = test_metrics();
+    let ledger = LedgerHandle::spawn_with_metrics(
+        ledger_store.clone() as Arc<dyn LedgerStore>,
+        128,
+        metrics.clone(),
+    );
+    let quota_policy = synapse::quotas::QuotaPolicy::from_toml_str(
+        r#"
+        [[quotas]]
+        name = "resub-quota-agent-rpm"
+        scope_by = "tenant"
+        surfaces = ["a2a"]
+        tenants = ["default-org"]
+        a2a_agents = ["resub-quota-agent"]
+        requests_per_minute = 1
+        burst_requests = 1
+        "#,
+    )
+    .unwrap();
+
+    let store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let broker = Arc::new(TaskBroker::new(
+        store.clone(),
+        TasksMode::Broker,
+        TaskLimits::default(),
+    ));
+    let gw = Arc::new(
+        Gateway::builder()
+            .routes(routes)
+            .catalog(catalog)
+            .pricing(PricingTable::default())
+            .ledger(ledger)
+            .default_tenant("default-org")
+            .quota_policy(quota_policy)
+            .task_broker(broker.clone())
+            .metrics(metrics)
+            .build()
+            .unwrap(),
+    );
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(
+        &registry,
+        "resub-quota-agent",
+        &format!("http://{up_addr}/a2a"),
+    );
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    // Consumes the one-per-minute allowance.
+    let task_id = create_task(app.clone(), "resub-quota-agent").await;
+
+    // Prove the quota really is exhausted: an ordinary call is denied.
+    let denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/a2a/agents/resub-quota-agent")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0", "id": 5, "method": "tasks/get",
+                        "params": { "id": task_id },
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    append_frame(
+        store.as_ref(),
+        &task_id,
+        &json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": { "id": "upstream-task-1", "status": { "state": "completed" } },
+        }),
+    )
+    .await;
+    broker
+        .apply(&task_id, UpstreamEvent::Frame(TaskState::Completed))
+        .await
+        .unwrap();
+
+    let ledger_rows_before = ledger_store.entries.lock().len();
+    let metrics_before = scrape(&exporter);
+    let quota_decisions_before = metrics_before
+        .matches("synapse_quota_decisions_total")
+        .count();
+
+    let resp = call_resubscribe(app, "resub-quota-agent", &task_id, None).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "replay must succeed even though the tenant's quota is exhausted"
+    );
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.contains("completed"), "{text}");
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let ledger_rows_after = ledger_store.entries.lock().len();
+    let metrics_after = scrape(&exporter);
+    let quota_decisions_after = metrics_after
+        .matches("synapse_quota_decisions_total")
+        .count();
+
+    assert_eq!(
+        ledger_rows_before, ledger_rows_after,
+        "a replay must write no new ledger row"
+    );
+    assert_eq!(
+        quota_decisions_before, quota_decisions_after,
+        "a replay must acquire no quota lease"
+    );
+}
+
+/// The behaviour easy to get subtly wrong (task brief): a replay across a
+/// truncated log must say so explicitly, never silently serve the
+/// surviving frames as though they were the whole history.
+#[tokio::test]
+async fn resubscribe_reports_truncation_gap_instead_of_silent_partial_history() {
+    let up_addr = spawn_upstream(1).await;
+    let store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let limits = TaskLimits {
+        max_events_per_task: 2,
+        ..TaskLimits::default()
+    };
+    let (gw, broker, _ledger, _exporter) =
+        build_gateway_with_broker(store.clone(), TasksMode::Broker, limits).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(
+        &registry,
+        "resub-trunc-agent",
+        &format!("http://{up_addr}/a2a"),
+    );
+    let (app, _) = apps_with_auth(gw.clone(), registry, false, GatewayAuth::disabled());
+
+    let task_id = create_task(app.clone(), "resub-trunc-agent").await;
+
+    // Drive the cap through `EventLog` itself — the same machinery Task 10
+    // wires into the live SSE path — rather than hand-rolling a marker.
+    let log = EventLog::new(broker.clone(), Arc::new(GatewayMetrics::default()));
+    for i in 0..4u32 {
+        log.append_then_forward(&task_id, &Bytes::from(format!("data: {{\"n\":{i}}}\n\n")))
+            .await
+            .unwrap();
+    }
+
+    let resp = call_resubscribe(app, "resub-trunc-agent", &task_id, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes_out = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = std::str::from_utf8(&bytes_out).unwrap();
+
+    assert!(
+        text.contains("truncat"),
+        "a replay across a truncated log must say so explicitly, not silently stop short: {text}"
     );
 }
