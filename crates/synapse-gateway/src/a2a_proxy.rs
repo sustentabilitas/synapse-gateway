@@ -607,7 +607,10 @@ async fn proxy_a2a_agent(
         let params = obj.get("params").cloned().unwrap_or(Value::Null);
         let outcome = match state.gateway.task_broker.as_ref() {
             Some(broker) => {
-                crate::tasks::push::handle_push_config_method(broker, &method, &params).await
+                crate::tasks::push::handle_push_config_method(
+                    broker, &method, &tenant, &id, &params,
+                )
+                .await
             }
             None => Err(GatewayError::TaskNotFound(
                 crate::tasks::push::extract_task_id(&params)

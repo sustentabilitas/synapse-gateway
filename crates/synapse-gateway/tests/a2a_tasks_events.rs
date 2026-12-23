@@ -1485,9 +1485,34 @@ async fn resubscribe_reports_truncation_gap_instead_of_silent_partial_history() 
     let bytes_out = resp.into_body().collect().await.unwrap().to_bytes();
     let text = std::str::from_utf8(&bytes_out).unwrap();
 
+    // Review round 2, Critical: this used to assert only `contains("truncat")`,
+    // which could not tell "survivors, then the gap" apart from "the gap
+    // alone, with the two surviving frames silently dropped" — exactly the
+    // bug the round found. Assert both survivors are present, the gap
+    // frame names its own code, and the gap comes *after* the survivors.
+    assert!(
+        text.contains(r#""n":0"#),
+        "the surviving frame before the cap must still be delivered: {text}"
+    );
+    assert!(
+        text.contains(r#""n":1"#),
+        "the surviving frame before the cap must still be delivered: {text}"
+    );
+    assert!(
+        text.contains("-32011"),
+        "the gap frame must carry its own JSON-RPC error code: {text}"
+    );
     assert!(
         text.contains("truncat"),
         "a replay across a truncated log must say so explicitly, not silently stop short: {text}"
+    );
+    let last_survivor_pos = text
+        .find(r#""n":1"#)
+        .expect("already asserted present above");
+    let gap_pos = text.find("-32011").expect("already asserted present above");
+    assert!(
+        last_survivor_pos < gap_pos,
+        "the gap frame must be last, after the surviving frames, never before them: {text}"
     );
 }
 

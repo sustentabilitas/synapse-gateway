@@ -56,19 +56,56 @@ pub const PUSH_CONFIG_METHODS: &[&str] = &[
 /// JSON-RPC `result` value for the caller to wrap in an envelope. Never
 /// touches the network: every arm below is a store round trip through
 /// `broker`.
+///
+/// `tenant`/`agent_id` are the *caller's own* — review round 2
+/// (coordinator's ruling): every one of these four methods used to
+/// resolve its task by id alone, with no check that it was ever brokered
+/// under the caller's tenant/agent, the same class of gap as Finding 7
+/// but worse for `set` specifically — it is a write. Registering a
+/// config against another tenant's task id installs an
+/// attacker-controlled webhook, and this gateway goes on to push that
+/// task's own frames to it: an ongoing exfiltration channel, not a
+/// one-time read of state. See [`require_scoped_task`].
 pub async fn handle_push_config_method(
     broker: &TaskBroker,
     method: &str,
+    tenant: &str,
+    agent_id: &str,
     params: &Value,
 ) -> Result<Value, GatewayError> {
     match method {
-        "tasks/pushNotificationConfig/set" => set(broker, params).await,
-        "tasks/pushNotificationConfig/get" => get(broker, params).await,
-        "tasks/pushNotificationConfig/list" => list(broker, params).await,
-        "tasks/pushNotificationConfig/delete" => delete(broker, params).await,
+        "tasks/pushNotificationConfig/set" => set(broker, tenant, agent_id, params).await,
+        "tasks/pushNotificationConfig/get" => get(broker, tenant, agent_id, params).await,
+        "tasks/pushNotificationConfig/list" => list(broker, tenant, agent_id, params).await,
+        "tasks/pushNotificationConfig/delete" => delete(broker, tenant, agent_id, params).await,
         other => Err(GatewayError::BadRequest(format!(
             "'{other}' is not a tasks/pushNotificationConfig method"
         ))),
+    }
+}
+
+/// Confirms `task_id` was actually brokered under `tenant`/`agent_id`
+/// before any of `set`/`get`/`list`/`delete` act on it — looked up by id
+/// alone otherwise, exactly the cross-tenant gap Finding 7 closed for
+/// `tasks/get`/`resubscribe`. A mismatch (or a genuinely unknown id)
+/// reports identically as [`GatewayError::TaskNotFound`] — never a
+/// distinct error, so the response never confirms that the task exists
+/// under someone else's tenant or agent.
+async fn require_scoped_task(
+    broker: &TaskBroker,
+    tenant: &str,
+    agent_id: &str,
+    task_id: String,
+) -> Result<String, GatewayError> {
+    let scoped = broker
+        .get(&task_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|record| record.tenant == tenant && record.agent_id == agent_id);
+    match scoped {
+        Some(_) => Ok(task_id),
+        None => Err(GatewayError::TaskNotFound(task_id)),
     }
 }
 
@@ -287,8 +324,14 @@ fn validate_registration_target(url: &str, allowlist: &[String]) -> Result<(), G
     }
 }
 
-async fn set(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayError> {
+async fn set(
+    broker: &TaskBroker,
+    tenant: &str,
+    agent_id: &str,
+    params: &Value,
+) -> Result<Value, GatewayError> {
     let task_id = require_task_id(params, "tasks/pushNotificationConfig/set")?;
+    let task_id = require_scoped_task(broker, tenant, agent_id, task_id).await?;
     let payload = params.get("pushNotificationConfig").ok_or_else(|| {
         GatewayError::BadRequest(
             "tasks/pushNotificationConfig/set requires 'pushNotificationConfig'".to_string(),
@@ -338,8 +381,14 @@ async fn set(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayError>
 /// The error message distinguishes the two sub-cases: an explicit `pushNotificationConfigId`
 /// that fails to match is truly invalid, whereas `get` with no id against an empty list is
 /// valid input with nothing configured.
-async fn get(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayError> {
+async fn get(
+    broker: &TaskBroker,
+    tenant: &str,
+    agent_id: &str,
+    params: &Value,
+) -> Result<Value, GatewayError> {
     let task_id = require_task_id(params, "tasks/pushNotificationConfig/get")?;
+    let task_id = require_scoped_task(broker, tenant, agent_id, task_id).await?;
     let requested_id = params
         .get("pushNotificationConfigId")
         .and_then(Value::as_str);
@@ -372,8 +421,14 @@ async fn get(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayError>
 /// bare array fails outright. `nextPageToken` is optional and its absence
 /// means "no further pages", so a handful of per-task configs never need
 /// pagination built for this to be conformant.
-async fn list(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayError> {
+async fn list(
+    broker: &TaskBroker,
+    tenant: &str,
+    agent_id: &str,
+    params: &Value,
+) -> Result<Value, GatewayError> {
     let task_id = require_task_id(params, "tasks/pushNotificationConfig/list")?;
+    let task_id = require_scoped_task(broker, tenant, agent_id, task_id).await?;
     let configs = broker
         .push_configs(&task_id)
         .await
@@ -393,8 +448,14 @@ async fn list(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayError
 /// doesn't already convey. The store's own `bool` (existed vs. didn't) is
 /// still the store's contract — see `TaskStore::delete_push_config` and the
 /// conformance case — it is simply not echoed onto the wire here.
-async fn delete(broker: &TaskBroker, params: &Value) -> Result<Value, GatewayError> {
+async fn delete(
+    broker: &TaskBroker,
+    tenant: &str,
+    agent_id: &str,
+    params: &Value,
+) -> Result<Value, GatewayError> {
     let task_id = require_task_id(params, "tasks/pushNotificationConfig/delete")?;
+    let task_id = require_scoped_task(broker, tenant, agent_id, task_id).await?;
     let config_id = require_config_id(params, "tasks/pushNotificationConfig/delete")?;
     broker
         .delete_push_config(&task_id, &config_id)
