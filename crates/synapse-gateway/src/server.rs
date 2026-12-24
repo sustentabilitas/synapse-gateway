@@ -492,6 +492,20 @@ pub fn apps_with_reload(
     if let Some(coordinator) = reload {
         admin = admin.merge(crate::reload::reload_admin_router(coordinator));
     }
+    // Task 15 (spec §5.5): the approve/reject admin routes, mounted only
+    // when a task broker exists — under `TasksMode::Disabled` (no store,
+    // no broker) these routes do not exist at all, the same zero-change
+    // guarantee every other task-aware surface in this crate keeps.
+    // Reachable at all, with any approval gate configured, only through
+    // `shared_admin` (`SYNAPSE_ADMIN_ADDR=shared`) — enforced at boot by
+    // `guard::validate::validate_approval_gate_requires_shared_admin`, not
+    // by anything here.
+    if let Some(broker) = gateway.task_broker.clone() {
+        admin = admin.merge(crate::tasks::admin::tasks_admin_router(
+            broker,
+            gateway.clone(),
+        ));
+    }
     if shared_admin {
         let protected_admin =
             admin.layer(axum::middleware::from_fn_with_state(auth, auth_middleware));

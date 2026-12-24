@@ -827,6 +827,12 @@ mod tests {
         ) -> Result<Option<ParkedRequest>, TaskStoreError> {
             Ok(None)
         }
+        async fn list(
+            &self,
+            _filter: &synapse_task_store::TaskListFilter,
+        ) -> Result<Vec<synapse_task_store::TaskListRow>, TaskStoreError> {
+            Ok(Vec::new())
+        }
         async fn set_push_config(
             &self,
             _task_id: &str,
@@ -1202,6 +1208,12 @@ mod tests {
         ) -> Result<Option<ParkedRequest>, TaskStoreError> {
             self.inner.take_parked(task_id).await
         }
+        async fn list(
+            &self,
+            filter: &synapse_task_store::TaskListFilter,
+        ) -> Result<Vec<synapse_task_store::TaskListRow>, TaskStoreError> {
+            self.inner.list(filter).await
+        }
         async fn set_push_config(
             &self,
             task_id: &str,
@@ -1405,6 +1417,12 @@ mod tests {
         ) -> Result<Option<ParkedRequest>, TaskStoreError> {
             self.inner.take_parked(task_id).await
         }
+        async fn list(
+            &self,
+            filter: &synapse_task_store::TaskListFilter,
+        ) -> Result<Vec<synapse_task_store::TaskListRow>, TaskStoreError> {
+            self.inner.list(filter).await
+        }
         async fn set_push_config(
             &self,
             task_id: &str,
@@ -1588,6 +1606,12 @@ mod tests {
             task_id: &str,
         ) -> Result<Option<ParkedRequest>, TaskStoreError> {
             self.inner.take_parked(task_id).await
+        }
+        async fn list(
+            &self,
+            filter: &synapse_task_store::TaskListFilter,
+        ) -> Result<Vec<synapse_task_store::TaskListRow>, TaskStoreError> {
+            self.inner.list(filter).await
         }
         async fn set_push_config(
             &self,
@@ -2047,6 +2071,12 @@ mod tests {
             task_id: &str,
         ) -> Result<Option<ParkedRequest>, TaskStoreError> {
             self.inner.take_parked(task_id).await
+        }
+        async fn list(
+            &self,
+            filter: &synapse_task_store::TaskListFilter,
+        ) -> Result<Vec<synapse_task_store::TaskListRow>, TaskStoreError> {
+            self.inner.list(filter).await
         }
         async fn set_push_config(
             &self,

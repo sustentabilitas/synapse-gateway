@@ -444,6 +444,16 @@ impl TaskBroker {
         self.store.take_parked(task_id).await
     }
 
+    /// Lists tasks for the admin inbox (Task 15, spec §5.5) — a plain
+    /// passthrough to `TaskStore::list`, kept on the broker for the same
+    /// reason `get`/`take_parked` are.
+    pub async fn list(
+        &self,
+        filter: &synapse_task_store::TaskListFilter,
+    ) -> Result<Vec<synapse_task_store::TaskListRow>, TaskStoreError> {
+        self.store.list(filter).await
+    }
+
     pub async fn create(&self, spec: NewTask) -> Result<TaskRecord, TaskStoreError> {
         let now = Utc::now();
         let record = TaskRecord {

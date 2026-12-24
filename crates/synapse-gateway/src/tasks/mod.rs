@@ -24,6 +24,13 @@ pub mod sqlite;
 #[cfg(feature = "tasks-postgres")]
 pub mod postgres;
 
+// `server`-gated only, not backend-gated: Task 15's admin routes operate
+// generically against `Arc<dyn TaskStore>` through `TaskBroker`, exactly
+// like `machine` itself, but need `axum`, `Gateway`, and `AuthenticatedCtx`
+// — all `server`-feature dependencies.
+#[cfg(feature = "server")]
+pub mod admin;
+
 // Unconditional: `TaskBroker::create` is the core API (spec §5.2) and must be
 // available with `--no-default-features`. `machine` depends only on
 // `synapse-task-store`, `uuid`, `chrono` and `crate::trace_ctx` — all

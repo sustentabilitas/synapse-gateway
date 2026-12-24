@@ -23,9 +23,9 @@ use crate::embeddings::EmbeddingProvider;
 use crate::extensions::ExtensionChain;
 use crate::gateway::{Gateway, GatewaySnapshot, GatewaySnapshotParts};
 use crate::guard::{
-    validate_a2a_policy_refs, validate_approve_only_on_a2a,
-    validate_approve_requires_tasks_enabled, validate_guardrails, validate_mcp_policy_refs,
-    GuardrailsConfig, Policy,
+    validate_a2a_policy_refs, validate_approval_gate_requires_shared_admin,
+    validate_approve_only_on_a2a, validate_approve_requires_tasks_enabled, validate_guardrails,
+    validate_mcp_policy_refs, GuardrailsConfig, Policy,
 };
 use crate::jev_native::JevNativeProvider;
 use crate::ledger::LedgerHandle;
@@ -870,6 +870,25 @@ fn build_candidate_inputs(
                 reg.policy.as_deref().unwrap_or("default"),
             )
         }),
+    )?;
+
+    // Task 15 (the user's own binding ruling, spec §5.5): the admin
+    // router's `POST /internal/tasks/{id}/approve` route inherits
+    // authentication only when `SYNAPSE_ADMIN_ADDR=shared` — a dedicated
+    // admin listener serves it with no auth layer at all (see
+    // `validate_approval_gate_requires_shared_admin`'s own docs). Same
+    // boot-vs-request-time reasoning as the two checks above; ordered
+    // after both so a *more specific* approve misconfiguration (wrong
+    // tasks mode, or an approve-actioned policy reachable from a non-A2A
+    // surface) is still the error an operator sees first, rather than
+    // this comparatively generic one masking it.
+    validate_approval_gate_requires_shared_admin(
+        config.tasks_mode,
+        guardrails.as_ref(),
+        a2a_entries
+            .values()
+            .map(|entry| (entry.id(), entry.requires_approval())),
+        &config.admin_addr,
     )?;
 
     let catalog = Catalog::rebuild_preserving(

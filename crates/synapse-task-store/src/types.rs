@@ -212,6 +212,72 @@ pub struct ParkedRequest {
     pub data: serde_json::Value,
 }
 
+/// Default page size for [`TaskListFilter`] when the caller specifies none.
+pub const DEFAULT_TASK_LIST_LIMIT: usize = 50;
+
+/// Hard cap on [`TaskListFilter::limit`], regardless of what a caller asks
+/// for — the admin inbox (Task 15, spec §5.5) is an operator-facing query,
+/// not a bulk export; an unbounded `limit` would let one request force a
+/// full-table scan sized to the caller's whim.
+pub const MAX_TASK_LIST_LIMIT: usize = 200;
+
+/// Filter and keyset-pagination input for [`TaskStore::list`] — the query
+/// Task 15's `GET /internal/tasks` admin inbox renders directly, so it is
+/// shaped for that: narrow by tenant/agent/state/recency, and page forward
+/// through the (already time-ordered) UUIDv7 task id rather than an offset.
+///
+/// `task_id`, when set, is an exact-match lookup (used by the single-task
+/// `GET /internal/tasks/{id}` admin route so it can share this same query
+/// path — and therefore the same inline parked-request join — instead of
+/// needing a second `TaskStore` method).
+#[derive(Debug, Clone)]
+pub struct TaskListFilter {
+    pub task_id: Option<String>,
+    pub tenant: Option<String>,
+    pub agent_id: Option<String>,
+    pub state: Option<TaskState>,
+    /// Only tasks created at or after this instant. Deliberately keyed on
+    /// `created_at`, not `updated_at`: pagination and the default sort are
+    /// both keyed on the task id, which is itself creation-ordered, so a
+    /// `since` filter keyed on the same timestamp the id already encodes
+    /// keeps every knob in this struct consistent with one clock instead of
+    /// two.
+    pub since: Option<DateTime<Utc>>,
+    /// Exclusive keyset cursor: only task ids strictly greater than this are
+    /// returned. `None` starts from the beginning.
+    pub after_task_id: Option<String>,
+    /// Capped to [`MAX_TASK_LIST_LIMIT`] by every backend, regardless of
+    /// what the caller sets here.
+    pub limit: usize,
+}
+
+impl Default for TaskListFilter {
+    fn default() -> Self {
+        Self {
+            task_id: None,
+            tenant: None,
+            agent_id: None,
+            state: None,
+            since: None,
+            after_task_id: None,
+            limit: DEFAULT_TASK_LIST_LIMIT,
+        }
+    }
+}
+
+/// One row of [`TaskStore::list`]: a task record plus its parked request, if
+/// any, fetched in the same query so a caller rendering `N` rows never
+/// issues `N` follow-up reads (Task 15, Review Focus — "the listing is the
+/// agent-inbox API", no N+1 fetch for the approval/question artifact).
+///
+/// `parked` is a read-only peek, unlike `TaskStore::take_parked`: listing a
+/// task must never itself consume what a human still needs to decide.
+#[derive(Debug, Clone)]
+pub struct TaskListRow {
+    pub record: TaskRecord,
+    pub parked: Option<ParkedRequest>,
+}
+
 /// The result of claiming a lease on a task.
 ///
 /// Either the lease was successfully acquired, or the claim lost the race.

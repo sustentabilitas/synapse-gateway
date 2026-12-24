@@ -19,7 +19,7 @@ pub use policy::{
 #[cfg(feature = "server")]
 pub use validate::{validate_a2a_policies, validate_mcp_policies};
 pub use validate::{
-    validate_a2a_policy_refs, validate_approve_only_on_a2a,
-    validate_approve_requires_tasks_enabled, validate_guardrails, validate_mcp_policy_refs,
-    validate_policy_keys,
+    validate_a2a_policy_refs, validate_approval_gate_requires_shared_admin,
+    validate_approve_only_on_a2a, validate_approve_requires_tasks_enabled, validate_guardrails,
+    validate_mcp_policy_refs, validate_policy_keys,
 };

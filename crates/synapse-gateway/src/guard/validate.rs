@@ -1,6 +1,6 @@
 //! Startup checks that the guardrails file and every policy a route names exist.
 
-use crate::config::GuardrailsMode;
+use crate::config::{AdminAddr, GuardrailsMode};
 use crate::routing::embeddings::EmbeddingRouteTable;
 use crate::routing::table::RouteTable;
 use crate::tasks::TasksMode;
@@ -216,6 +216,66 @@ pub fn validate_approve_requires_tasks_enabled<'a>(
             "a2a agent '{id}' sets requiresApproval=true, but SYNAPSE_TASKS_MODE \
              is disabled; approval parking requires a task store (set \
              SYNAPSE_TASKS_MODE=mirror or broker)"
+        );
+    }
+    Ok(())
+}
+
+/// Fails at boot (and on every later hot-reload candidate) when an
+/// approval-gated setting — the same detection `validate_approve_requires_
+/// tasks_enabled` uses: a policy scanner's `action = "approve"`, or an A2A
+/// agent's `requiresApproval` — is configured while `SYNAPSE_ADMIN_ADDR` is
+/// not `shared`.
+///
+/// This is the user's own binding ruling (Task 15): `server.rs`'s
+/// `apps_with_reload` layers `auth_middleware` onto the admin router only
+/// in its `shared_admin` branch (`SYNAPSE_ADMIN_ADDR=shared`) — the default
+/// `AdminAddr::Listen("127.0.0.1:8081")` serves the admin router, Task 15's
+/// `POST /internal/tasks/{id}/approve` included, on its own listener with
+/// **no auth layer at all**. Building an auth layer for a dedicated admin
+/// listener is explicitly out of scope, so the only way to keep an
+/// approval gate from being served unauthenticated is to refuse to boot
+/// with that combination: an unauthenticated approve route is worse than
+/// no approval gate at all, so this is a hard failure, not a `warn!`,
+/// naming both the policy/agent and the `SYNAPSE_ADMIN_ADDR` setting —
+/// exactly the shape `validate_approve_requires_tasks_enabled` already
+/// uses for the sibling misconfiguration.
+pub fn validate_approval_gate_requires_shared_admin<'a>(
+    tasks_mode: TasksMode,
+    guardrails: Option<&GuardrailsConfig>,
+    a2a_agents: impl IntoIterator<Item = (&'a str, bool)>,
+    admin_addr: &AdminAddr,
+) -> anyhow::Result<()> {
+    if tasks_mode == TasksMode::Disabled || *admin_addr == AdminAddr::Shared {
+        return Ok(());
+    }
+    if let Some(cfg) = guardrails {
+        if let Some((name, scanner)) = cfg.guardrails.iter().find_map(|(name, p)| {
+            p.scanners
+                .iter()
+                .find(|s| s.action() == Some(Action::Approve))
+                .map(|s| (name.as_str(), s.kind()))
+        }) {
+            anyhow::bail!(
+                "policy '{name}': scanner '{scanner}' uses action \"approve\", which parks \
+                 requests for a human to resolve through the admin router's \
+                 POST /internal/tasks/{{id}}/approve route — that route requires \
+                 SYNAPSE_ADMIN_ADDR=shared so the admin router inherits authentication; \
+                 the current setting serves it on its own listener \
+                 (SYNAPSE_ADMIN_ADDR unset or '{admin_addr:?}') with no auth layer at all"
+            );
+        }
+    }
+    if let Some((id, _)) = a2a_agents
+        .into_iter()
+        .find(|(_, requires_approval)| *requires_approval)
+    {
+        anyhow::bail!(
+            "a2a agent '{id}' sets requiresApproval=true, which parks requests for a human \
+             to resolve through the admin router's POST /internal/tasks/{{id}}/approve route \
+             — that route requires SYNAPSE_ADMIN_ADDR=shared so the admin router inherits \
+             authentication; the current setting serves it on its own listener \
+             (SYNAPSE_ADMIN_ADDR unset or '{admin_addr:?}') with no auth layer at all"
         );
     }
     Ok(())

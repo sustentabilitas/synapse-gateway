@@ -21,7 +21,8 @@ use parking_lot::RwLock;
 
 use crate::error::TaskStoreError;
 use crate::types::{
-    LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskEvent, TaskRecord, TaskState,
+    LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskEvent, TaskListFilter, TaskListRow,
+    TaskRecord, TaskState, MAX_TASK_LIST_LIMIT,
 };
 use crate::TaskStore;
 
@@ -229,6 +230,53 @@ impl TaskStore for MemoryTaskStore {
         let mut tasks = self.tasks.write();
         let entry = tasks.get_mut(task_id).ok_or(TaskStoreError::NotFound)?;
         Ok(entry.parked.take())
+    }
+
+    async fn list(&self, filter: &TaskListFilter) -> Result<Vec<TaskListRow>, TaskStoreError> {
+        let tasks = self.tasks.read();
+        let limit = filter.limit.min(MAX_TASK_LIST_LIMIT);
+        let mut rows: Vec<&TaskEntry> = tasks
+            .values()
+            .filter(|e| {
+                filter
+                    .task_id
+                    .as_deref()
+                    .is_none_or(|id| e.record.task_id == id)
+            })
+            .filter(|e| {
+                filter
+                    .tenant
+                    .as_deref()
+                    .is_none_or(|t| e.record.tenant == t)
+            })
+            .filter(|e| {
+                filter
+                    .agent_id
+                    .as_deref()
+                    .is_none_or(|a| e.record.agent_id == a)
+            })
+            .filter(|e| filter.state.is_none_or(|s| e.record.state == s))
+            .filter(|e| {
+                filter
+                    .since
+                    .is_none_or(|since| e.record.created_at >= since)
+            })
+            .filter(|e| {
+                filter
+                    .after_task_id
+                    .as_deref()
+                    .is_none_or(|after| e.record.task_id.as_str() > after)
+            })
+            .collect();
+        rows.sort_by(|a, b| a.record.task_id.cmp(&b.record.task_id));
+        Ok(rows
+            .into_iter()
+            .take(limit)
+            .map(|e| TaskListRow {
+                record: e.record.clone(),
+                parked: e.parked.clone(),
+            })
+            .collect())
     }
 
     async fn set_push_config(&self, task_id: &str, cfg: &PushConfig) -> Result<(), TaskStoreError> {

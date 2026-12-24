@@ -25,8 +25,8 @@ pub mod types;
 
 pub use error::TaskStoreError;
 pub use types::{
-    EventFilter, LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskEvent, TaskRecord,
-    TaskState,
+    EventFilter, LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskEvent, TaskListFilter,
+    TaskListRow, TaskRecord, TaskState, DEFAULT_TASK_LIST_LIMIT, MAX_TASK_LIST_LIMIT,
 };
 
 /// Trait to persist and read task state.
@@ -135,6 +135,15 @@ pub trait TaskStore: Send + Sync {
 
     /// Retrieve and consume a parked request (if any).
     async fn take_parked(&self, task_id: &str) -> Result<Option<ParkedRequest>, TaskStoreError>;
+
+    /// Lists tasks matching `filter`, each paired with its parked request
+    /// (if any), ordered ascending by task id — the admin inbox query (Task
+    /// 15, spec §5.5): `GET /internal/tasks` renders this directly, so the
+    /// join with the parked-request store (not a second, per-row read) is
+    /// part of this method's own contract, not something a caller must
+    /// assemble. Never consumes a parked request — unlike `take_parked`,
+    /// this is a read-only peek.
+    async fn list(&self, filter: &TaskListFilter) -> Result<Vec<TaskListRow>, TaskStoreError>;
 
     /// Store a push configuration for a task.
     async fn set_push_config(&self, task_id: &str, cfg: &PushConfig) -> Result<(), TaskStoreError>;

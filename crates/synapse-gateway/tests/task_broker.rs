@@ -220,6 +220,13 @@ impl TaskStore for RaceInjectingStore {
         self.inner.take_parked(task_id).await
     }
 
+    async fn list(
+        &self,
+        filter: &synapse_task_store::TaskListFilter,
+    ) -> Result<Vec<synapse_task_store::TaskListRow>, TaskStoreError> {
+        self.inner.list(filter).await
+    }
+
     async fn set_push_config(&self, task_id: &str, cfg: &PushConfig) -> Result<(), TaskStoreError> {
         self.inner.set_push_config(task_id, cfg).await
     }

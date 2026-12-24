@@ -37,8 +37,8 @@ use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgPool, Row};
 
 use synapse_task_store::{
-    LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskEvent, TaskRecord, TaskState,
-    TaskStore, TaskStoreError,
+    LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskEvent, TaskListFilter, TaskListRow,
+    TaskRecord, TaskState, TaskStore, TaskStoreError, MAX_TASK_LIST_LIMIT,
 };
 
 use super::{state_from_str, state_to_str, TERMINAL_STATES_SQL};
@@ -73,6 +73,24 @@ fn row_to_record(row: &PgRow) -> Result<TaskRecord, TaskStoreError> {
         degraded: row.try_get("degraded").map_err(db_err)?,
         failure_reason: row.try_get("failure_reason").map_err(db_err)?,
     })
+}
+
+/// Builds a [`TaskListRow`] from a `list` query's joined row — see
+/// `sqlite.rs`'s `row_to_list_row` (identical shape, SQLite's `SqliteRow`
+/// swapped for `PgRow`).
+fn row_to_list_row(row: &PgRow) -> Result<TaskListRow, TaskStoreError> {
+    let record = row_to_record(row)?;
+    let parked_request_id: Option<String> = row.try_get("parked_request_id").map_err(db_err)?;
+    let parked_data: Option<String> = row.try_get("parked_data").map_err(db_err)?;
+    let parked = match (parked_request_id, parked_data) {
+        (Some(request_id), Some(data)) => Some(ParkedRequest {
+            request_id,
+            data: serde_json::from_str(&data)
+                .map_err(|e| TaskStoreError::Backend(format!("parse parked request data: {e}")))?,
+        }),
+        _ => None,
+    };
+    Ok(TaskListRow { record, parked })
 }
 
 /// A durable, Postgres-backed `TaskStore`.
@@ -487,6 +505,42 @@ impl TaskStore for PostgresTaskStore {
                 })
             })
             .transpose()
+    }
+
+    async fn list(&self, filter: &TaskListFilter) -> Result<Vec<TaskListRow>, TaskStoreError> {
+        let mut qb: sqlx::QueryBuilder<sqlx::Postgres> = sqlx::QueryBuilder::new(
+            "SELECT a2a_tasks.*, \
+             a2a_parked_requests.request_id AS parked_request_id, \
+             a2a_parked_requests.data AS parked_data \
+             FROM a2a_tasks \
+             LEFT JOIN a2a_parked_requests ON a2a_parked_requests.task_id = a2a_tasks.task_id \
+             WHERE 1 = 1",
+        );
+        if let Some(id) = &filter.task_id {
+            qb.push(" AND a2a_tasks.task_id = ").push_bind(id.clone());
+        }
+        if let Some(t) = &filter.tenant {
+            qb.push(" AND a2a_tasks.tenant = ").push_bind(t.clone());
+        }
+        if let Some(a) = &filter.agent_id {
+            qb.push(" AND a2a_tasks.agent_id = ").push_bind(a.clone());
+        }
+        if let Some(s) = filter.state {
+            qb.push(" AND a2a_tasks.state = ")
+                .push_bind(state_to_str(s).to_string());
+        }
+        if let Some(since) = filter.since {
+            qb.push(" AND a2a_tasks.created_at >= ").push_bind(since);
+        }
+        if let Some(after) = &filter.after_task_id {
+            qb.push(" AND a2a_tasks.task_id > ")
+                .push_bind(after.clone());
+        }
+        qb.push(" ORDER BY a2a_tasks.task_id ASC LIMIT ")
+            .push_bind(filter.limit.min(MAX_TASK_LIST_LIMIT) as i64);
+
+        let rows = qb.build().fetch_all(&self.pool).await.map_err(db_err)?;
+        rows.iter().map(row_to_list_row).collect()
     }
 
     async fn set_push_config(&self, task_id: &str, cfg: &PushConfig) -> Result<(), TaskStoreError> {
