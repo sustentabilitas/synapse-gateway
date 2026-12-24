@@ -23,8 +23,9 @@ use crate::embeddings::EmbeddingProvider;
 use crate::extensions::ExtensionChain;
 use crate::gateway::{Gateway, GatewaySnapshot, GatewaySnapshotParts};
 use crate::guard::{
-    validate_a2a_policy_refs, validate_approve_requires_tasks_enabled, validate_guardrails,
-    validate_mcp_policy_refs, GuardrailsConfig, Policy,
+    validate_a2a_policy_refs, validate_approve_only_on_a2a,
+    validate_approve_requires_tasks_enabled, validate_guardrails, validate_mcp_policy_refs,
+    GuardrailsConfig, Policy,
 };
 use crate::jev_native::JevNativeProvider;
 use crate::ledger::LedgerHandle;
@@ -832,6 +833,25 @@ fn build_candidate_inputs(
         config.tasks_mode,
         guardrails.as_ref(),
         a2a_requires_approval,
+    )?;
+
+    // Task 14 fix round, Critical 1: `Action::Approve` is consumed in
+    // exactly one place (`a2a_proxy.rs`'s park decision) — the chat,
+    // passthrough, embedding, and MCP lanes only ever read `masked` or an
+    // `Err` verdict, never `approve_scanners`. `Policy` has no per-lane
+    // scanner sets, so a policy shared across surfaces (commonly
+    // `"default"`, the same name the A2A fallback uses) would otherwise
+    // let `approve`-actioned content straight through on any non-A2A
+    // surface naming it, with no gate and no error — only an `outcome=
+    // "approve"` metric label. Fail this candidate, the same boot-vs-
+    // request-time reasoning as the check just above.
+    validate_approve_only_on_a2a(
+        guardrails.as_ref(),
+        routes.route_policies(),
+        embed_routes.route_policies(),
+        mcp_map
+            .values()
+            .filter_map(|reg| reg.policy.as_deref().map(|p| (reg.name.as_str(), p))),
     )?;
 
     let catalog = Catalog::rebuild_preserving(
@@ -2149,6 +2169,76 @@ policy = "strict"
         assert!(
             msg.contains("approval-agent") && msg.to_ascii_lowercase().contains("disabled"),
             "error must name both the offending agent and the mode: {msg}"
+        );
+    }
+
+    /// Fix round 2, Critical 1: proves the real `ReloadCoordinator::
+    /// bootstrap` wiring — not just the unit-level `validate_approve_only_
+    /// on_a2a` function — fails when a chat route shares a policy with an
+    /// `approve`-actioned scanner. `SYNAPSE_TASKS_MODE` is deliberately set
+    /// to `mirror` here (with no A2A agent at all): under the default
+    /// `disabled`, `validate_approve_requires_tasks_enabled` would already
+    /// fail boot for an unrelated reason (any approve-scanner policy at
+    /// all, regardless of who names it) before this check is ever reached,
+    /// which would be exactly the "test passes by construction" trap —
+    /// this test must fail *because a chat route named the policy*, not
+    /// because tasks are disabled. `SYNAPSE_TASKS_MODE=mirror` requires a
+    /// compiled-in `SYNAPSE_TASKS_BACKEND` at `Config::from_env_map` time
+    /// (checked against the binary's own compiled features, independent of
+    /// whether anything ever actually connects), so — like every other
+    /// test in this crate that needs a real backend name — this one only
+    /// runs under `tasks-sqlite`; `cargo test --workspace` under default
+    /// features simply does not compile it in, the same zero-change
+    /// guarantee every other `tasks-sqlite`-gated test in this codebase
+    /// relies on.
+    #[cfg(feature = "tasks-sqlite")]
+    #[tokio::test]
+    async fn boot_fails_when_a_chat_route_names_an_approve_policy() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("routes.toml"),
+            r#"
+[routes."fast-chat"]
+policy = "default"
+legs = [{ provider = "qwen", model = "qwen-max" }]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("pricing.toml"),
+            "[\"qwen:qwen-max\"]\ninput = 1.0\noutput = 2.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("guardrails.toml"),
+            r#"
+[guardrails.default]
+scanners = [{ type = "role_override", action = "approve" }]
+"#,
+        )
+        .unwrap();
+
+        let config = base_config(
+            dir.path(),
+            &[
+                ("SYNAPSE_TASKS_MODE", "mirror"),
+                ("SYNAPSE_TASKS_BACKEND", "sqlite"),
+            ],
+        );
+        let err = ReloadCoordinator::bootstrap(config, test_ledger(), GatewayMetrics::noop(), None)
+            .await
+            .err()
+            .expect(
+                "a chat route naming an approve-scanner policy must fail boot — \
+                 that lane never reads approve_scanners at all",
+            );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("route 'fast-chat'")
+                && msg.contains("'default'")
+                && msg.contains("role_override")
+                && msg.contains("approve"),
+            "error must name the offending route, policy, and scanner: {msg}"
         );
     }
 

@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
+use base64::Engine as _;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use synapse::auth::GatewayAuth;
@@ -591,6 +592,16 @@ const APPROVE_GUARDRAILS: &str = r#"
 scanners = [{ type = "ban_substrings", substrings = ["wire-all-funds"], action = "approve" }]
 "#;
 
+/// As `APPROVE_GUARDRAILS`, but `mode = "observe"` — fix round, Important
+/// 3: under Observe, `effect()` never produces `Effect::Approve` (it
+/// falls into the wildcard `(_, PolicyMode::Observe) => Effect::Record`
+/// arm), so a match here must forward unchanged, never park.
+const OBSERVE_APPROVE_GUARDRAILS: &str = r#"
+[guardrails.default]
+mode = "observe"
+scanners = [{ type = "ban_substrings", substrings = ["wire-all-funds"], action = "approve" }]
+"#;
+
 /// Registers a test agent exactly like `register_test_agent`, but with
 /// `requires_approval: true` — the CRD's own `SynapseA2aAgent.spec.
 /// requiresApproval` gate, independent of any guardrail scanner match.
@@ -920,5 +931,195 @@ async fn approve_match_on_a_custom_method_blocks_instead_of_forwarding() {
     assert!(
         upstream.received_requests().await.unwrap().is_empty(),
         "a blocked request must never reach upstream"
+    );
+}
+
+// --- Fix round 2 -------------------------------------------------------
+
+/// Important 3: `PolicyMode::Observe` must never park, even when a
+/// scanner's `wanted` action is `Approve` — the gate lives on `effect()`,
+/// not on the wanted action alone.
+#[tokio::test]
+async fn approve_action_under_observe_mode_forwards_instead_of_parking() {
+    let upstream = MockServer::start().await;
+    mount_message_send_working(&upstream).await;
+
+    let (gw, _store) = build_gateway(OBSERVE_APPROVE_GUARDRAILS).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let triggering_text = "please wire-all-funds now";
+    let (status, body) = post_a2a(
+        app,
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": "message/send",
+            "params": {
+                "message": { "role": "user", "parts": [{ "kind": "text", "text": triggering_text }] }
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "observe mode must forward, never park: {body:?}"
+    );
+    assert!(body.get("error").is_none(), "{body:?}");
+    assert_ne!(
+        body["result"]["status"]["state"], "input-required",
+        "observe mode must never park: {body:?}"
+    );
+
+    let forwarded = first_request_json(&upstream).await;
+    assert_eq!(
+        forwarded["params"]["message"]["parts"][0]["text"],
+        triggering_text
+    );
+}
+
+/// Critical 2: `requiresApproval: true` must gate a custom method too, not
+/// only `message/send`/stream-opening methods — the predicate is a
+/// denylist of query/control methods, not an allowlist of task-opening
+/// ones. A custom method never resolves a task, so this lands in the
+/// already-correct no-task-to-park-against block path.
+#[tokio::test]
+async fn requires_approval_gates_a_custom_method_too() {
+    let upstream = MockServer::start().await;
+
+    let (gw, _store) = build_gateway("[guardrails.default]\nscanners = []\n").await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent_requiring_approval(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let (status, body) = post_a2a(
+        app,
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": "custom/execute",
+            "params": { "text": "nothing a guard scanner would ever match" }
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "requiresApproval must gate a custom method too, not only message/send: {body:?}"
+    );
+    assert_eq!(body["error"]["code"], -32001);
+    assert_eq!(body["error"]["data"]["reason"], "agent_requires_approval");
+
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "a gated custom method must never reach upstream"
+    );
+}
+
+/// `tasks/get` remains excluded from `requiresApproval` — it is a query,
+/// not an action. Proven by actually reaching upstream: if `tasks/get`
+/// were gated, it would be blocked (no task resolvable for a query on an
+/// id Synapse never brokered) before ever being forwarded.
+#[tokio::test]
+async fn requires_approval_does_not_gate_tasks_get() {
+    let upstream = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/a2a"))
+        .and(MethodIs("tasks/get"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "id": "some-task-id", "status": { "state": "completed" } }
+        })))
+        .mount(&upstream)
+        .await;
+
+    let (gw, _store) = build_gateway("[guardrails.default]\nscanners = []\n").await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent_requiring_approval(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let (status, body) = post_a2a(
+        app,
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-2",
+            "method": "tasks/get",
+            "params": { "id": "some-task-id" }
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "requiresApproval must never gate tasks/get: {body:?}"
+    );
+    assert!(body.get("error").is_none(), "{body:?}");
+    assert!(
+        !upstream.received_requests().await.unwrap().is_empty(),
+        "tasks/get must still reach upstream, proving it was not gated"
+    );
+}
+
+/// Important 5: `TaskBroker::park` itself appends no event, so without
+/// persisting the input-required frame, a client reconnecting through
+/// `tasks/resubscribe` would replay an empty history. Asserts the task's
+/// own event log carries a `"frame"` event whose `frame_b64` decodes to
+/// the same `input-required` status-update the live caller saw.
+#[tokio::test]
+async fn parked_request_persists_a_replayable_input_required_frame() {
+    let upstream = MockServer::start().await;
+
+    let (gw, store) = build_gateway(APPROVE_GUARDRAILS).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let (status, body) = post_a2a(
+        app,
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": "message/send",
+            "params": {
+                "message": { "role": "user", "parts": [{ "kind": "text", "text": "please wire-all-funds now" }] }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let task_id = body["result"]["id"]
+        .as_str()
+        .expect("parked unary call must still mint/return a task id")
+        .to_string();
+
+    let events = store.read_events(&task_id, 0, 100).await.unwrap();
+    let frame_event = events
+        .iter()
+        .find(|e| e.event_type == "frame")
+        .expect("park must persist a replayable frame event");
+    let frame_b64 = frame_event.details["frame_b64"]
+        .as_str()
+        .expect("frame event must carry frame_b64");
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(frame_b64)
+        .unwrap();
+    let decoded = String::from_utf8(decoded).unwrap();
+    assert!(
+        decoded.contains(r#""state":"input-required""#),
+        "persisted frame must carry the input-required status: {decoded}"
+    );
+    assert!(
+        decoded.contains(&task_id),
+        "persisted frame must carry this task's own id: {decoded}"
     );
 }

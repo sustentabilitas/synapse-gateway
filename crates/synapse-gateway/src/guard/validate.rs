@@ -226,10 +226,15 @@ const MASKABLE: [&str; 3] = ["secrets", "pii", "ban_substrings"];
 /// A parked payload must be persisted to be resumable, and a payload parked
 /// by a content-disclosure scanner (`secrets`, `pii`) would, by
 /// construction, contain the exact credential or PII the scanner found —
-/// so no flagged credential is ever written to the task store. This also
-/// matches what the gate is actually for: gating risky agent *actions*,
-/// never releasing a content-disclosure scanner's false positive, which is
-/// a policy-tuning problem, not an approval-queue problem.
+/// so this list keeps that case from ever being the *approve-configured*
+/// scanner itself. The complementary half of the guarantee —
+/// `check_approve_alongside_unmasked_content_scanners` — closes the
+/// remaining gap: a `secrets`/`pii` scanner *co-configured* in the same
+/// policy, left to `block`/`mask`, so no flagged credential reaches the
+/// task store by either path. This also matches what the gate is actually
+/// for: gating risky agent *actions*, never releasing a content-disclosure
+/// scanner's false positive, which is a policy-tuning problem, not an
+/// approval-queue problem.
 const ACTION_RISK_SCANNERS: [&str; 4] = [
     "data_exfil",
     "isolation_bypass",
@@ -264,6 +269,7 @@ pub(crate) fn check_policy(name: &str, p: &Policy) -> anyhow::Result<()> {
     // `action = "approve"` is refused there unconditionally — never merely
     // restricted to the action-risk list the way `scanners` is above.
     check_no_approve_in_output(name, &p.output_scanners)?;
+    check_approve_alongside_unmasked_content_scanners(name, &p.scanners)?;
     if let Some((kind, why)) = p
         .output_scanners
         .iter()
@@ -322,6 +328,105 @@ fn check_no_approve_in_output(policy: &str, specs: &[ScannerSpec]) -> anyhow::Re
         ),
         None => Ok(()),
     }
+}
+
+/// Fails when a policy's `scanners` mixes an `action = "approve"` scanner
+/// with a `secrets`/`pii` scanner that is not itself configured to
+/// `"block"` or `"mask"` (i.e. its action is unset — which, for a non-
+/// `Block`-severity match, resolves to `Action::Log` — or is explicitly
+/// `"log"`). "No flagged credential is ever written to the task store"
+/// (the reason `Action::Approve` is restricted to action-risk scanners in
+/// the first place) is a property of the *policy*, not of the approve-
+/// configured scanner alone: a co-configured `secrets`/`pii` scanner that
+/// neither blocks nor masks lets the exact credential or PII it found
+/// through untouched into the same request `handle_approval_park` then
+/// persists verbatim. Reviewed and ruled by the user: extend validation
+/// rather than merely documenting the gap, so an operator who wants
+/// approval-on-exfil *and* logging-on-secrets is forced to pick `mask`
+/// (or `block`) for the secrets/pii scanner instead of silently keeping
+/// the credential on disk.
+fn check_approve_alongside_unmasked_content_scanners(
+    policy: &str,
+    specs: &[ScannerSpec],
+) -> anyhow::Result<()> {
+    if !specs.iter().any(|s| s.action() == Some(Action::Approve)) {
+        return Ok(());
+    }
+    match specs.iter().find(|s| {
+        matches!(s.kind(), "secrets" | "pii")
+            && !matches!(s.action(), Some(Action::Block) | Some(Action::Mask))
+    }) {
+        Some(s) => anyhow::bail!(
+            "policy '{policy}': scanner '{}' is configured alongside an \"approve\"-actioned \
+             scanner but does not use action \"block\" or \"mask\" — a parked request would \
+             persist the exact credential or PII it found; set action = \"mask\" (or \
+             \"block\") on '{}'",
+            s.kind(),
+            s.kind()
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Fails at boot (and on every later hot-reload candidate) when a policy
+/// containing an `action = "approve"` scanner is named by a surface other
+/// than A2A agents. `Policy` has no per-lane scanner sets — one `scanners`
+/// list applies to whatever names the policy — and `Action::Approve` is
+/// consumed in exactly one place, `a2a_proxy.rs`'s park decision: the
+/// chat/passthrough lane only ever reads `GuardDecision::masked`, MCP and
+/// embeddings only ever act on an `Err` verdict. A chat route, embedding
+/// route, or MCP server naming a shared policy (commonly `"default"`, the
+/// same name the A2A fallback uses) would otherwise see `outcome="approve"`
+/// in the metrics for a request that reached the model or tool with no gate
+/// at all — ordinary configuration, not a corner case. The same boot-vs-
+/// request-time reasoning as `validate_approve_requires_tasks_enabled`
+/// applies: surface this once, at boot, rather than silently per request.
+pub fn validate_approve_only_on_a2a<'a>(
+    guardrails: Option<&GuardrailsConfig>,
+    chat_routes: impl IntoIterator<Item = (&'a str, &'a str)>,
+    embedding_routes: impl IntoIterator<Item = (&'a str, &'a str)>,
+    mcp_servers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> anyhow::Result<()> {
+    let Some(cfg) = guardrails else {
+        return Ok(());
+    };
+    check_no_approve_ref(cfg, "chat routing", "route", chat_routes)?;
+    check_no_approve_ref(
+        cfg,
+        "embedding routing",
+        "embedding route",
+        embedding_routes,
+    )?;
+    check_no_approve_ref(cfg, "mcp", "mcp server", mcp_servers)?;
+    Ok(())
+}
+
+fn check_no_approve_ref<'a>(
+    cfg: &GuardrailsConfig,
+    surface: &str,
+    entity_label: &str,
+    refs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> anyhow::Result<()> {
+    for (id, policy_name) in refs {
+        let Some(p) = cfg.guardrails.get(policy_name) else {
+            continue;
+        };
+        if let Some(s) = p
+            .scanners
+            .iter()
+            .find(|s| s.action() == Some(Action::Approve))
+        {
+            anyhow::bail!(
+                "{entity_label} '{id}' names policy '{policy_name}' whose scanner '{}' uses \
+                 action \"approve\", but {surface} has no approval-parking mechanism (only \
+                 A2A agents do) — use block/mask/log on '{}' or stop naming '{policy_name}' \
+                 from {surface}",
+                s.kind(),
+                s.kind()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn check_classifier(policy: &str, c: &ClassifierConfig, routes: &RouteTable) -> anyhow::Result<()> {
@@ -706,6 +811,138 @@ mod tests {
             std::iter::empty()
         )
         .is_ok());
+    }
+
+    const APPROVE_POLICY: &str = r#"[guardrails.default]
+        scanners = [{ type = "role_override", action = "approve" }]"#;
+
+    #[test]
+    fn approve_policy_named_by_a_chat_route_fails_boot() {
+        let cfg = cfg(APPROVE_POLICY);
+        let err = validate_approve_only_on_a2a(
+            Some(&cfg),
+            [("fast-chat", "default")],
+            std::iter::empty(),
+            std::iter::empty(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("route 'fast-chat'")
+                && err.contains("'default'")
+                && err.contains("role_override")
+                && err.contains("approve"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn approve_policy_named_by_an_embedding_route_fails_boot() {
+        let cfg = cfg(APPROVE_POLICY);
+        let err = validate_approve_only_on_a2a(
+            Some(&cfg),
+            std::iter::empty(),
+            [("embed-default", "default")],
+            std::iter::empty(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("embedding route 'embed-default'") && err.contains("'default'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn approve_policy_named_by_an_mcp_server_fails_boot() {
+        let cfg = cfg(APPROVE_POLICY);
+        let err = validate_approve_only_on_a2a(
+            Some(&cfg),
+            std::iter::empty(),
+            std::iter::empty(),
+            [("erp", "default")],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("mcp server 'erp'") && err.contains("'default'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn approve_policy_named_only_by_a2a_passes() {
+        let approve_cfg = cfg(APPROVE_POLICY);
+        // No chat/embedding/mcp refs at all — only A2A would ever name
+        // this policy, which is exactly what `Action::Approve` is for.
+        assert!(validate_approve_only_on_a2a(
+            Some(&approve_cfg),
+            std::iter::empty(),
+            std::iter::empty(),
+            std::iter::empty(),
+        )
+        .is_ok());
+        // A non-approve policy shared across every surface is fine too.
+        let plain = cfg("[guardrails.default]\nscanners = [\"secrets\"]");
+        assert!(validate_approve_only_on_a2a(
+            Some(&plain),
+            [("fast-chat", "default")],
+            [("embed-default", "default")],
+            [("erp", "default")],
+        )
+        .is_ok());
+        assert!(validate_approve_only_on_a2a(
+            None,
+            std::iter::empty(),
+            std::iter::empty(),
+            std::iter::empty()
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn approve_alongside_unmasked_secrets_scanner_fails_validation() {
+        let err = check(
+            r#"[guardrails.p]
+            scanners = [{ type = "role_override", action = "approve" }, { type = "secrets" }]"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("'p'") && err.contains("secrets"), "{err}");
+
+        let err_explicit_log = check(
+            r#"[guardrails.p]
+            scanners = [{ type = "role_override", action = "approve" },
+                        { type = "secrets", action = "log" }]"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_explicit_log.contains("'p'") && err_explicit_log.contains("secrets"),
+            "{err_explicit_log}"
+        );
+    }
+
+    #[test]
+    fn approve_alongside_unmasked_pii_scanner_fails_validation() {
+        let err = check(
+            r#"[guardrails.p]
+            scanners = [{ type = "data_exfil", action = "approve" }, { type = "pii" }]"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("'p'") && err.contains("pii"), "{err}");
+    }
+
+    #[test]
+    fn approve_alongside_masked_or_blocked_secrets_and_pii_passes() {
+        check(
+            r#"[guardrails.p]
+            scanners = [{ type = "role_override", action = "approve" },
+                        { type = "secrets", action = "mask" },
+                        { type = "pii", action = "block" }]"#,
+        )
+        .unwrap();
     }
 
     #[test]

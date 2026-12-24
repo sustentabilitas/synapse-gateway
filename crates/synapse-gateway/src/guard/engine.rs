@@ -965,7 +965,16 @@ impl GuardEngine {
             if wanted == Action::Notify {
                 verdict.notified.push(m.scanner.to_string());
             }
-            if wanted == Action::Approve {
+            // Gated on `eff`, not `wanted`: unlike `Notify` (always
+            // `Effect::Record`, in both modes, by design), `Approve` only
+            // produces `Effect::Approve` under `PolicyMode::Block` — under
+            // `Observe` it falls into `effect()`'s wildcard
+            // `(_, PolicyMode::Observe) => Effect::Record` arm instead.
+            // Keying this on `wanted` alone would park under Observe mode
+            // too, contradicting this module's own documented guarantee
+            // that Observe never parks (see `mask.rs`'s `Effect::Approve`
+            // doc).
+            if eff == Effect::Approve {
                 verdict.approved.push(m.scanner.to_string());
             }
             verdict.wanted.push(wanted);
@@ -1481,6 +1490,26 @@ mod tests {
                 masked: false,
                 ..Default::default()
             }
+        );
+        assert_eq!(req.messages[0].content, "this is forbidden");
+    }
+
+    #[tokio::test]
+    async fn observe_mode_never_parks_even_when_a_scanner_wants_approve() {
+        let e = engine(
+            r#"[guardrails.canary]
+            mode = "observe"
+            scanners = [{ type = "ban_substrings", substrings = ["forbidden"], action = "approve" }]"#,
+        );
+        let mut req = chat("this is forbidden");
+        assert_eq!(
+            screen_chat(&e, "canary", &mut req).await.unwrap(),
+            GuardDecision {
+                masked: false,
+                ..Default::default()
+            },
+            "Observe mode must never populate approve_scanners — effect(), \
+             not the wanted action alone, gates whether a match parks"
         );
         assert_eq!(req.messages[0].content, "this is forbidden");
     }

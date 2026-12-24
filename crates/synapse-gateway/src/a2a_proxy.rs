@@ -19,11 +19,12 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures::future::BoxFuture;
 use futures::{Stream, StreamExt};
 use serde_json::{json, Map, Value};
 use synapse_a2a::{is_valid_agent_id, A2aRegistry};
-use synapse_task_store::{ParkedRequest, TaskState};
+use synapse_task_store::{NewTaskEvent, ParkedRequest, TaskState};
 
 use crate::error::GatewayError;
 use crate::extensions::{ExtensionRequest, ExtensionSurface, ExtensionTarget, ExtensionVerdict};
@@ -34,7 +35,7 @@ use crate::guard::{GuardDecision, GuardEngine, GuardLane};
 use crate::ledger::UsageEntry;
 use crate::quotas::{QuotaCheck, QuotaLease, QuotaSurface, QuotaTarget};
 use crate::server::{stamped_ctx_from_extensions, SharedRequestTraceMeta};
-use crate::tasks::events::EventLog;
+use crate::tasks::events::{EventLog, FRAME_EVENT_TYPE};
 use crate::tasks::machine::{derive_event_from_envelope, NewTask, TaskBroker, UpstreamEvent};
 use crate::tasks::rewrite::{extract_upstream_task_id, rewrite_inbound, rewrite_outbound};
 
@@ -76,6 +77,26 @@ const STREAM_OPENING_METHODS: &[&str] = &[
     "tasks/sendSubscribe",
     "SendStreamingMessage",
     "SubscribeToTask",
+];
+
+/// The only methods the CRD's `requiresApproval` flag (Task 14) does not
+/// park: `tasks/get`/`tasks/cancel` merely query or cancel a task's own
+/// already-brokered record rather than dispatching a new agent *action*,
+/// and `agent/authenticatedExtendedCard` only refreshes the served card.
+/// Deliberately a denylist, not an allowlist like the superseded
+/// `method == "message/send" || STREAM_OPENING_METHODS.contains(..)`
+/// predicate this replaces: an allowlist silently excludes every custom
+/// method too, which is exactly the hole `approve_match_on_a_custom_
+/// method_blocks_instead_of_forwarding` exists to close — an operator who
+/// declared every call to this agent needs a human must have `custom/
+/// execute` parked (or, with no task to park against, blocked) exactly
+/// like `message/send`. `tasks/pushNotificationConfig/*` and `tasks/
+/// resubscribe` never reach this check at all (handled, and returned
+/// from, earlier in this same handler), so they need no entry here.
+const A2A_QUERY_CONTROL_METHODS: &[&str] = &[
+    "tasks/get",
+    "tasks/cancel",
+    "agent/authenticatedExtendedCard",
 ];
 
 #[derive(Clone)]
@@ -933,17 +954,17 @@ async fn proxy_a2a_agent(
     // `requiresApproval` flag: either source means this request must be
     // parked in `InputRequired` with an approval artifact instead of ever
     // reaching upstream — the blocking half of human-in-the-loop, unlike
-    // `Notify`'s forward-unchanged behaviour above. Gated on `method`
-    // carrying task semantics for the CRD flag (the same check Mirror-mode
-    // task creation above uses): `tasks/get`/`tasks/cancel` are queries or
-    // control calls, never themselves an "action" to approve. A guard
-    // match's own `approve_scanners` carries no such gate — it only ever
-    // becomes non-empty for a method whose leaves were actually screened.
+    // `Notify`'s forward-unchanged behaviour above. The CRD flag is gated
+    // on a denylist (`A2A_QUERY_CONTROL_METHODS`), not an allowlist of
+    // task-opening methods: every method this agent serves, `custom/
+    // execute` included, is an "action" the operator declared needs a
+    // human, except the three query/control calls that are never
+    // themselves an action. A guard match's own `approve_scanners` carries
+    // no such gate at all — it only ever becomes non-empty for a method
+    // whose leaves were actually screened.
     let approval_reason: Option<(&'static str, Vec<String>)> = if !approve_scanners.is_empty() {
         Some(("guard_match", approve_scanners))
-    } else if agent.requires_approval
-        && (method == "message/send" || STREAM_OPENING_METHODS.contains(&method.as_str()))
-    {
+    } else if agent.requires_approval && !A2A_QUERY_CONTROL_METHODS.contains(&method.as_str()) {
         Some(("agent_requires_approval", Vec::new()))
     } else {
         None
@@ -2108,8 +2129,37 @@ async fn handle_approval_park(
         .task_transition(agent_id, "input-required");
     telemetry.record(initial_mode, "parked", "parked").await;
 
+    // Task 14 fix round, Important 5: persist the input-required frame to
+    // the task's own event log in the same encoding `EventLog`/`tasks/
+    // resubscribe` already expect (`FRAME_EVENT_TYPE`, `details.
+    // frame_b64`) — `TaskBroker::park` itself appends no event, so without
+    // this a client reconnecting through `tasks/resubscribe`, whether the
+    // original call was unary or streaming, would replay an empty history
+    // instead of the frame it was parked on. Best-effort: `park`'s own
+    // atomicity (the state move plus the parked row) already committed
+    // above; a failure here only degrades a later replay and must never
+    // undo or fail the park itself.
+    let frame = format_input_required_event(&rpc_id, task_id, policy, scanners);
+    if let Err(e) = broker
+        .append_event(
+            task_id,
+            &NewTaskEvent {
+                timestamp: chrono::Utc::now(),
+                event_type: FRAME_EVENT_TYPE.to_string(),
+                details: json!({ "frame_b64": B64.encode(&frame) }),
+            },
+        )
+        .await
+    {
+        tracing::warn!(
+            target: "synapse::tasks",
+            task_id,
+            error = %e,
+            "failed to persist the input-required frame for later replay"
+        );
+    }
+
     if wants_stream {
-        let frame = format_input_required_event(&rpc_id, task_id, policy, scanners);
         let stream = futures::stream::once(async move { Ok::<Bytes, Infallible>(frame) });
         let mut resp = (StatusCode::OK, Body::from_stream(stream)).into_response();
         resp.headers_mut().insert(

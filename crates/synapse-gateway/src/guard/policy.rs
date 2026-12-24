@@ -44,6 +44,21 @@ pub enum Action {
     /// a policy-tuning problem, never an approval-queue problem. Also valid
     /// for the gate's actual purpose: gating risky agent *actions*, not
     /// releasing scanner false positives on sensitive content.
+    ///
+    /// The "no flagged credential is ever written to the task store"
+    /// guarantee is a property of the whole *policy*, not of this action
+    /// alone: `guard::validate::check_approve_alongside_unmasked_content_
+    /// scanners` additionally fails boot when a `secrets`/`pii` scanner is
+    /// co-configured in the same policy without itself using `Block` or
+    /// `Mask` — otherwise that scanner's own match would let the credential
+    /// through into the exact request `Approve` parks verbatim.
+    ///
+    /// Also valid **only** for A2A agents: `guard::validate::
+    /// validate_approve_only_on_a2a` fails boot when a policy using this
+    /// action is named by a chat route, an embedding route, or an MCP
+    /// server — none of those lanes ever read `GuardDecision::
+    /// approve_scanners`, so this action would otherwise be a silent no-op
+    /// outside `a2a_proxy.rs`.
     Approve,
 }
 
