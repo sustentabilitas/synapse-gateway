@@ -653,11 +653,11 @@ async fn apply_and_record(
         .ok()
         .flatten()
         .map(|r| r.state);
-    let late_before = broker.late_frame_count();
-    let updated = broker.apply(&record.task_id, event).await.ok()?;
-    if broker.late_frame_count() > late_before {
+    let outcome = broker.apply(&record.task_id, event).await.ok()?;
+    if outcome.late_frame {
         return None;
     }
+    let updated = outcome.record;
     if before == Some(updated.state) {
         return Some(updated);
     }

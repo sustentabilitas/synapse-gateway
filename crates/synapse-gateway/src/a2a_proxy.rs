@@ -46,7 +46,12 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// not a bulk upload. A body over this cap is refused with `-32001`, never
 /// silently truncated: a resumption worker (Task 16) must never replay a
 /// request it was never shown as truncated.
-const MAX_PARKED_BODY_BYTES: usize = 1024 * 1024;
+///
+/// `pub(crate)` (fix round 1, Important 6): `tasks/dispatch.rs`'s own
+/// `record_dispatch_result` reuses this exact constant and convention to
+/// cap the upstream *response* it records, rather than inventing a second,
+/// potentially-drifting cap.
+pub(crate) const MAX_PARKED_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum buffered size of a single SSE frame (`4 MiB`).
 const MAX_SSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Slice granularity when feeding incoming network chunks into the SSE buffer.
@@ -1961,10 +1966,15 @@ async fn create_task_after_admission(
 /// A late frame (the task was already terminal) bumps only the late-frame
 /// counter: it is not a real transition, so it must not double-count
 /// `tasks_total` or double-decrement `tasks_active` for a task already
-/// accounted for. Distinguished by comparing the state *before* and *after*
-/// `apply`, not by the late-frame counter diff alone — an `Unparseable`
-/// frame is absorbed by a different counter and would otherwise be
-/// mistaken for a genuine transition.
+/// accounted for. Distinguished by `apply`'s own per-call
+/// `ApplyOutcome::late_frame` (fix round 1, Important 5) — never by a diff
+/// of `TaskBroker::late_frame_count()`, which is one counter shared by
+/// every task this broker handles and would read as a false positive
+/// whenever some *other* task's late frame landed in the same window — nor
+/// by the late-frame check alone: an `Unparseable` frame is absorbed by a
+/// different counter and would otherwise be mistaken for a genuine
+/// transition, so the before/after state comparison below still guards
+/// that case.
 async fn apply_broker_event_and_record_metrics(
     gateway: &Gateway,
     agent_id: &str,
@@ -1975,14 +1985,14 @@ async fn apply_broker_event_and_record_metrics(
         return;
     };
     let before_state = broker.get(synapse_id).await.ok().flatten().map(|r| r.state);
-    let late_before = broker.late_frame_count();
-    let Ok(updated) = broker.apply(synapse_id, event).await else {
+    let Ok(outcome) = broker.apply(synapse_id, event).await else {
         return;
     };
-    if broker.late_frame_count() > late_before {
+    if outcome.late_frame {
         gateway.metrics.task_late_frame();
         return;
     }
+    let updated = outcome.record;
     if before_state == Some(updated.state) {
         return;
     }

@@ -120,6 +120,25 @@ pub fn next_state(from: TaskState, ev: &UpstreamEvent) -> Result<TaskState, Tran
     }
 }
 
+/// The result of [`TaskBroker::apply`]: the task's current record, plus
+/// whether *this call's own event* was absorbed as a late frame (the task
+/// had already reached a terminal state, by the snapshot `apply` itself
+/// read or by a race discovered at its own `transition` call) rather than
+/// genuinely applied.
+///
+/// Fix round 1, Important 5: deliberately reported per call, not read back
+/// from [`TaskBroker::late_frame_count`] — that counter is one `AtomicU64`
+/// shared by every task this broker ever sees, so a caller that diffs two
+/// reads of it to decide "was *my* event absorbed?" gets a false positive
+/// whenever a *different* task's late frame lands in the same window (and
+/// a worker that treats a false positive as "nothing happened" can abandon
+/// a transition that, per this very struct's `record`, fully succeeded).
+#[derive(Debug, Clone)]
+pub struct ApplyOutcome {
+    pub record: TaskRecord,
+    pub late_frame: bool,
+}
+
 /// The `failure_reason` string stored alongside a broker-owned transition, or
 /// `None` for events that do not fail the task. Exact strings are pinned by
 /// spec §5.3.
@@ -545,7 +564,7 @@ impl TaskBroker {
         &self,
         task_id: &str,
         ev: UpstreamEvent,
-    ) -> Result<TaskRecord, TaskStoreError> {
+    ) -> Result<ApplyOutcome, TaskStoreError> {
         let current = self
             .store
             .get(task_id)
@@ -560,14 +579,23 @@ impl TaskBroker {
                     task_id = %task_id,
                     "uninterpretable upstream frame; marking task degraded"
                 );
-                self.store.mark_degraded(task_id).await
+                self.store
+                    .mark_degraded(task_id)
+                    .await
+                    .map(|record| ApplyOutcome {
+                        record,
+                        late_frame: false,
+                    })
             }
             (Ok(to), ev) => {
                 let reason = failure_reason_for(&ev);
                 match self.store.transition(task_id, to, reason).await {
                     Ok(updated) => {
                         self.notify_push(task_id, updated.state);
-                        Ok(updated)
+                        Ok(ApplyOutcome {
+                            record: updated,
+                            late_frame: false,
+                        })
                     }
                     Err(TaskStoreError::TerminalState { .. }) => {
                         self.absorb_late_frame(task_id, "raced a concurrent terminal transition")
@@ -609,7 +637,7 @@ impl TaskBroker {
         &self,
         task_id: &str,
         reason: &str,
-    ) -> Result<TaskRecord, TaskStoreError> {
+    ) -> Result<ApplyOutcome, TaskStoreError> {
         self.late_frames.fetch_add(1, Ordering::Relaxed);
         let current = self
             .store
@@ -623,7 +651,10 @@ impl TaskBroker {
             reason = %reason,
             "late frame absorbed"
         );
-        Ok(current)
+        Ok(ApplyOutcome {
+            record: current,
+            late_frame: true,
+        })
     }
 }
 
@@ -747,11 +778,12 @@ mod tests {
             .await
             .unwrap();
 
-        let updated = broker
+        let outcome = broker
             .apply(&record.task_id, UpstreamEvent::Frame(TaskState::Completed))
             .await
             .unwrap();
-        assert_eq!(updated.state, TaskState::Completed);
+        assert_eq!(outcome.record.state, TaskState::Completed);
+        assert!(!outcome.late_frame);
     }
 
     /// `TaskBroker::notify` (Task 13) appends a `"notify"` event carrying

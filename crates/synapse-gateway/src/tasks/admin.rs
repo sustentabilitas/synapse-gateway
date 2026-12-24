@@ -410,7 +410,8 @@ async fn cancel_task(
         .apply(&id, UpstreamEvent::Frame(TaskState::Canceled))
         .await
     {
-        Ok(updated) => {
+        Ok(outcome) => {
+            let updated = outcome.record;
             state
                 .gateway
                 .metrics
@@ -840,7 +841,7 @@ async fn reject_task(
         .apply(&id, UpstreamEvent::Frame(TaskState::Rejected))
         .await
     {
-        Ok(r) => r,
+        Ok(outcome) => outcome.record,
         Err(e) => {
             re_park(&state, &id, &parked).await;
             return service_unavailable(format!(

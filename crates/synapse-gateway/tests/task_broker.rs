@@ -80,7 +80,13 @@ async fn frame_after_terminal_state_does_not_resurrect_the_task() {
         .await;
 
     match result {
-        Ok(current) => assert_eq!(current.state, TaskState::Completed),
+        Ok(outcome) => {
+            assert_eq!(outcome.record.state, TaskState::Completed);
+            assert!(
+                outcome.late_frame,
+                "apply's own outcome must report this call's event as a late frame"
+            );
+        }
         Err(err) => panic!("a late frame must be absorbed, not errored: {err}"),
     }
     assert_eq!(broker.late_frame_count(), 1);
@@ -104,16 +110,20 @@ async fn uninterpretable_frame_marks_degraded_and_never_blocks_the_dataplane() {
         .await
         .unwrap();
 
-    let updated = broker
+    let outcome = broker
         .apply(&task_id, UpstreamEvent::Unparseable)
         .await
         .expect("an uninterpretable frame must never error the call");
 
-    assert!(updated.degraded, "task must be marked degraded");
+    assert!(outcome.record.degraded, "task must be marked degraded");
     assert_eq!(
-        updated.state,
+        outcome.record.state,
         TaskState::Working,
         "state must be unchanged, not stuck reporting a state it cannot back"
+    );
+    assert!(
+        !outcome.late_frame,
+        "marking degraded is not a late frame, just a diagnostic"
     );
     assert_eq!(broker.unparseable_frame_count(), 1);
 
@@ -302,11 +312,17 @@ async fn frame_raced_by_a_concurrent_terminal_transition_is_absorbed_not_errored
         .await;
 
     match result {
-        Ok(current) => assert_eq!(
-            current.state,
-            TaskState::Canceled,
-            "must report the authoritative (raced) terminal state, not the stale snapshot"
-        ),
+        Ok(outcome) => {
+            assert_eq!(
+                outcome.record.state,
+                TaskState::Canceled,
+                "must report the authoritative (raced) terminal state, not the stale snapshot"
+            );
+            assert!(
+                outcome.late_frame,
+                "a raced terminal transition must report itself as a late frame"
+            );
+        }
         Err(err) => panic!("a raced terminal transition must be absorbed, not errored: {err}"),
     }
     assert_eq!(
