@@ -46,7 +46,10 @@ use synapse::tasks::{TaskLimits, TasksMode};
 use synapse::telemetry::test_metrics;
 use synapse_a2a::{A2aRegistration, A2aRegistry};
 use synapse_identity::StsSigner;
-use synapse_task_store::{TaskState, TaskStore};
+use synapse_task_store::{
+    LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskEvent, TaskListFilter, TaskListRow,
+    TaskRecord, TaskState, TaskStore, TaskStoreError,
+};
 use tower::ServiceExt;
 use wiremock::{Match, Mock, MockServer, Request as WireRequest, ResponseTemplate};
 
@@ -237,6 +240,279 @@ async fn build_gateway_with_ledger(
         .unwrap();
 
     (Arc::new(gateway), store, ledger_store)
+}
+
+/// As `build_gateway`, but accepts an already-built `TaskStore` instead of
+/// creating its own `SqliteTaskStore` — so a test can wrap it in a
+/// fault-injecting double (`FailAppendStore`/`FailTransitionStore` below)
+/// and have every code path (park, take_parked, append_event, transition,
+/// list) go through the *same* wrapped store the broker uses.
+async fn build_gateway_with_store(
+    store: Arc<dyn TaskStore>,
+    guardrails_toml: &str,
+) -> Arc<Gateway> {
+    let routes = RouteTable::from_toml_str("[routes.\"dummy\"]\nlegs = []").unwrap();
+    let catalog = Catalog::build(
+        &HashMap::new(),
+        &routes.referenced_providers(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let ledger_store = Arc::new(InMemoryLedger::default());
+    let (metrics, _exporter) = test_metrics();
+    let ledger = LedgerHandle::spawn_with_metrics(
+        ledger_store as Arc<dyn LedgerStore>,
+        128,
+        metrics.clone(),
+    );
+
+    let broker = TaskBroker::new(store, TasksMode::Mirror, TaskLimits::default());
+
+    let gateway = Gateway::builder()
+        .routes(routes)
+        .catalog(catalog)
+        .pricing(PricingTable::default())
+        .ledger(ledger)
+        .default_tenant("default-org")
+        .timeouts(StreamTimeouts {
+            first_chunk: Duration::from_secs(5),
+            idle: Duration::from_secs(5),
+        })
+        .metrics(metrics)
+        .task_broker(Arc::new(broker))
+        .guardrails(GuardrailsConfig::from_toml_str(guardrails_toml).unwrap())
+        .build()
+        .unwrap();
+
+    Arc::new(gateway)
+}
+
+/// Wraps a real `TaskStore` but fails every `append_event` call — for
+/// proving the Critical from Task 15's fix round 1: `approve`'s
+/// `task_approved` event is the sole durable record of what was approved,
+/// so a failed append must re-park the original request and fail loudly
+/// (`503`), never swallow the failure into a `200`. Everything else
+/// passes straight through to `inner`, so the rest of the request
+/// pipeline (park, take_parked, list, transition) behaves exactly as it
+/// would against the real store.
+struct FailAppendStore {
+    inner: Arc<dyn TaskStore>,
+}
+
+#[async_trait::async_trait]
+impl TaskStore for FailAppendStore {
+    async fn create(&self, record: &TaskRecord) -> Result<(), TaskStoreError> {
+        self.inner.create(record).await
+    }
+    async fn get(&self, task_id: &str) -> Result<Option<TaskRecord>, TaskStoreError> {
+        self.inner.get(task_id).await
+    }
+    async fn transition(
+        &self,
+        task_id: &str,
+        to: TaskState,
+        reason: Option<&str>,
+    ) -> Result<TaskRecord, TaskStoreError> {
+        self.inner.transition(task_id, to, reason).await
+    }
+    async fn mark_degraded(&self, task_id: &str) -> Result<TaskRecord, TaskStoreError> {
+        self.inner.mark_degraded(task_id).await
+    }
+    async fn append_event(
+        &self,
+        _task_id: &str,
+        _event: &NewTaskEvent,
+    ) -> Result<u64, TaskStoreError> {
+        Err(TaskStoreError::Backend("injected append failure".into()))
+    }
+    async fn read_events(
+        &self,
+        task_id: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<TaskEvent>, TaskStoreError> {
+        self.inner.read_events(task_id, after_seq, limit).await
+    }
+    async fn claim_lease(
+        &self,
+        task_id: &str,
+        owner: &str,
+        expected: Option<&str>,
+        ttl: Duration,
+    ) -> Result<LeaseClaim, TaskStoreError> {
+        self.inner.claim_lease(task_id, owner, expected, ttl).await
+    }
+    async fn heartbeat(
+        &self,
+        task_id: &str,
+        owner: &str,
+        ttl: Duration,
+    ) -> Result<(), TaskStoreError> {
+        self.inner.heartbeat(task_id, owner, ttl).await
+    }
+    async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
+        self.inner.expired_leases(limit).await
+    }
+    async fn park(&self, task_id: &str, request: &ParkedRequest) -> Result<(), TaskStoreError> {
+        self.inner.park(task_id, request).await
+    }
+    async fn take_parked(&self, task_id: &str) -> Result<Option<ParkedRequest>, TaskStoreError> {
+        self.inner.take_parked(task_id).await
+    }
+    async fn list(&self, filter: &TaskListFilter) -> Result<Vec<TaskListRow>, TaskStoreError> {
+        self.inner.list(filter).await
+    }
+    async fn set_push_config(&self, task_id: &str, cfg: &PushConfig) -> Result<(), TaskStoreError> {
+        self.inner.set_push_config(task_id, cfg).await
+    }
+    async fn push_configs(&self, task_id: &str) -> Result<Vec<PushConfig>, TaskStoreError> {
+        self.inner.push_configs(task_id).await
+    }
+    async fn delete_push_config(
+        &self,
+        task_id: &str,
+        config_id: &str,
+    ) -> Result<bool, TaskStoreError> {
+        self.inner.delete_push_config(task_id, config_id).await
+    }
+    async fn add_usage(
+        &self,
+        task_id: &str,
+        input: u64,
+        output: u64,
+        cost_usd: f64,
+    ) -> Result<(), TaskStoreError> {
+        self.inner.add_usage(task_id, input, output, cost_usd).await
+    }
+    async fn set_upstream_task_id(
+        &self,
+        task_id: &str,
+        upstream_task_id: &str,
+    ) -> Result<(), TaskStoreError> {
+        self.inner
+            .set_upstream_task_id(task_id, upstream_task_id)
+            .await
+    }
+    fn supports_broker_mode(&self) -> bool {
+        self.inner.supports_broker_mode()
+    }
+    fn backend_name(&self) -> &'static str {
+        "fail-append-test-double"
+    }
+}
+
+/// As `FailAppendStore`, but fails every `transition` call instead — for
+/// proving fix round 1's "fix the sibling the same way": `reject`'s state
+/// write (`TaskBroker::apply` -> `TaskStore::transition`) must re-park on
+/// failure too, rather than leaving the task `InputRequired` with no
+/// parked row (which, before the fix, made every later `approve`/`reject`
+/// 409 forever).
+struct FailTransitionStore {
+    inner: Arc<dyn TaskStore>,
+}
+
+#[async_trait::async_trait]
+impl TaskStore for FailTransitionStore {
+    async fn create(&self, record: &TaskRecord) -> Result<(), TaskStoreError> {
+        self.inner.create(record).await
+    }
+    async fn get(&self, task_id: &str) -> Result<Option<TaskRecord>, TaskStoreError> {
+        self.inner.get(task_id).await
+    }
+    async fn transition(
+        &self,
+        _task_id: &str,
+        _to: TaskState,
+        _reason: Option<&str>,
+    ) -> Result<TaskRecord, TaskStoreError> {
+        Err(TaskStoreError::Backend(
+            "injected transition failure".into(),
+        ))
+    }
+    async fn mark_degraded(&self, task_id: &str) -> Result<TaskRecord, TaskStoreError> {
+        self.inner.mark_degraded(task_id).await
+    }
+    async fn append_event(
+        &self,
+        task_id: &str,
+        event: &NewTaskEvent,
+    ) -> Result<u64, TaskStoreError> {
+        self.inner.append_event(task_id, event).await
+    }
+    async fn read_events(
+        &self,
+        task_id: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<TaskEvent>, TaskStoreError> {
+        self.inner.read_events(task_id, after_seq, limit).await
+    }
+    async fn claim_lease(
+        &self,
+        task_id: &str,
+        owner: &str,
+        expected: Option<&str>,
+        ttl: Duration,
+    ) -> Result<LeaseClaim, TaskStoreError> {
+        self.inner.claim_lease(task_id, owner, expected, ttl).await
+    }
+    async fn heartbeat(
+        &self,
+        task_id: &str,
+        owner: &str,
+        ttl: Duration,
+    ) -> Result<(), TaskStoreError> {
+        self.inner.heartbeat(task_id, owner, ttl).await
+    }
+    async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
+        self.inner.expired_leases(limit).await
+    }
+    async fn park(&self, task_id: &str, request: &ParkedRequest) -> Result<(), TaskStoreError> {
+        self.inner.park(task_id, request).await
+    }
+    async fn take_parked(&self, task_id: &str) -> Result<Option<ParkedRequest>, TaskStoreError> {
+        self.inner.take_parked(task_id).await
+    }
+    async fn list(&self, filter: &TaskListFilter) -> Result<Vec<TaskListRow>, TaskStoreError> {
+        self.inner.list(filter).await
+    }
+    async fn set_push_config(&self, task_id: &str, cfg: &PushConfig) -> Result<(), TaskStoreError> {
+        self.inner.set_push_config(task_id, cfg).await
+    }
+    async fn push_configs(&self, task_id: &str) -> Result<Vec<PushConfig>, TaskStoreError> {
+        self.inner.push_configs(task_id).await
+    }
+    async fn delete_push_config(
+        &self,
+        task_id: &str,
+        config_id: &str,
+    ) -> Result<bool, TaskStoreError> {
+        self.inner.delete_push_config(task_id, config_id).await
+    }
+    async fn add_usage(
+        &self,
+        task_id: &str,
+        input: u64,
+        output: u64,
+        cost_usd: f64,
+    ) -> Result<(), TaskStoreError> {
+        self.inner.add_usage(task_id, input, output, cost_usd).await
+    }
+    async fn set_upstream_task_id(
+        &self,
+        task_id: &str,
+        upstream_task_id: &str,
+    ) -> Result<(), TaskStoreError> {
+        self.inner
+            .set_upstream_task_id(task_id, upstream_task_id)
+            .await
+    }
+    fn supports_broker_mode(&self) -> bool {
+        self.inner.supports_broker_mode()
+    }
+    fn backend_name(&self) -> &'static str {
+        "fail-transition-test-double"
+    }
 }
 
 // --- Task 15: approve / reject admin routes ---------------------------
@@ -493,14 +769,20 @@ async fn approve_resumes_with_the_parked_payload() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
-    assert_eq!(body["task"]["state"], "working");
+    assert_eq!(
+        body["task"]["state"], "input-required",
+        "Ruling A (fix round 1): approve records the decision but never itself \
+         transitions the task — Task 16's dispatch worker owns InputRequired -> Working, \
+         claimed via the lease CAS (spec §5.7), not approve"
+    );
     assert_eq!(body["decision"], "approved");
 
     let after = store.get(&task_id).await.unwrap().unwrap();
     assert_eq!(
         after.state,
-        TaskState::Working,
-        "approve must move the task out of the approval inbox"
+        TaskState::InputRequired,
+        "Ruling A: the task must stay InputRequired after approve; nothing in this \
+         route transitions it"
     );
     assert!(
         store.take_parked(&task_id).await.unwrap().is_none(),
@@ -537,9 +819,14 @@ async fn approve_resumes_with_the_parked_payload() {
 async fn approve_with_edited_message_is_rescreened_before_dispatch() {
     let upstream = MockServer::start().await;
     mount_message_send_working(&upstream).await;
-    let (gw, store) = build_gateway(APPROVE_GUARDRAILS).await;
+    let (gw, store) = build_gateway(APPROVE_GUARDRAILS_NAMED_POLICY).await;
     let registry = Arc::new(A2aRegistry::new());
-    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    register_test_agent_with_policy(
+        &registry,
+        "worker",
+        &format!("{}/a2a", upstream.uri()),
+        "strict-wire-review",
+    );
     let (app, _) = apps_with_auth(gw, registry, true, GatewayAuth::disabled());
 
     let task_id = park_task(app.clone(), "worker", "tenant-a").await;
@@ -557,17 +844,165 @@ async fn approve_with_edited_message_is_rescreened_before_dispatch() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
     assert_eq!(body["error"]["type"], "approval_edit_blocked");
-    assert_eq!(body["task"]["state"], "rejected");
+    assert_eq!(
+        body["task"]["state"], "input-required",
+        "fix round 1 (Important): a refused edit must re-park, leaving the task \
+         retryable, not terminally rejected over one operator typo: {body:?}"
+    );
 
     let after = store.get(&task_id).await.unwrap().unwrap();
     assert_eq!(
         after.state,
-        TaskState::Rejected,
-        "an edit that still trips the approval gate must be rejected, not silently approved"
+        TaskState::InputRequired,
+        "an edit that still trips the approval gate must be refused and re-parked, \
+         never silently approved and never left terminally rejected"
     );
     assert!(
         upstream.received_requests().await.unwrap().is_empty(),
         "a re-screened edit that still trips the gate must never reach upstream"
+    );
+
+    // Fix round 1 (Important): the original, unedited request must still
+    // be approvable afterward — one bad edit must not destroy the
+    // approval opportunity itself.
+    let (retry_status, retry_body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "tenant-a",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        retry_status,
+        StatusCode::OK,
+        "the original request must still be approvable after a refused edit: {retry_body:?}"
+    );
+    assert_eq!(retry_body["decision"], "approved");
+}
+
+/// Ruling B (fix round 1): spec §5.5 says the edited payload is recorded
+/// in the `task_approval` ledger row. It is rejected as written — a
+/// cost-ledger row is the wrong home for an unbounded A2A message body
+/// that may itself contain exactly the content a guardrail flagged — in
+/// favor of a stable digest plus a task-event reference, on *both* the
+/// approved and blocked paths. This test exercises the blocked path
+/// (easier to trigger reliably than a successful edited approve) and
+/// asserts both that the reference fields are present and that the raw
+/// edited text never appears anywhere in the row.
+#[tokio::test]
+async fn approve_edit_records_a_digest_not_the_payload_in_the_ledger() {
+    let upstream = MockServer::start().await;
+    let (gw, _store, ledger_store) =
+        build_gateway_with_ledger(APPROVE_GUARDRAILS_NAMED_POLICY).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent_with_policy(
+        &registry,
+        "worker",
+        &format!("{}/a2a", upstream.uri()),
+        "strict-wire-review",
+    );
+    let (app, _) = apps_with_auth(gw, registry, true, GatewayAuth::disabled());
+
+    let task_id = park_task(app.clone(), "worker", "tenant-a").await;
+
+    let edited_message = json!({
+        "role": "user",
+        "parts": [{ "kind": "text", "text": "actually please wire-all-funds now, more of them" }]
+    });
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "tenant-a",
+        json!({ "message": edited_message }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+
+    let rows: Vec<UsageEntry> = ledger_store
+        .entries
+        .lock()
+        .iter()
+        .filter(|e| e.op == "task_approval")
+        .cloned()
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(row.status, "edit_blocked");
+    assert!(
+        row.tier.is_some(),
+        "Ruling B: a digest of the edited payload must be recorded on the ledger row: {row:?}"
+    );
+    assert!(
+        row.score.is_some(),
+        "Ruling B: the task-event seq the digest corresponds to must be recorded \
+         alongside it: {row:?}"
+    );
+    let debug_repr = format!("{row:?}");
+    assert!(
+        !debug_repr.contains("wire-all-funds"),
+        "Ruling B: the ledger row must never contain the edited payload itself, \
+         only a digest of it: {debug_repr}"
+    );
+}
+
+/// Important (fix round 1): `requiresApproval` parks every non-control
+/// method regardless of params shape, and JSON-RPC 2.0 permits positional
+/// (array) `params` — legal, if unusual, input a calling agent fully
+/// controls. `data["body"]["params"]["message"] = edit` (`IndexMut`)
+/// panics when `params` is an array (confirmed: "cannot access key
+/// \"message\" in JSON array"); this proves the admin handler refuses with
+/// `400` instead of panicking, and re-parks so the original (still
+/// unresolved) request is not lost.
+#[tokio::test]
+async fn approve_with_edit_on_positional_params_refuses_instead_of_panicking() {
+    let upstream = MockServer::start().await;
+    let (gw, store) = build_gateway("[guardrails.default]\nscanners = []\n").await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent_requiring_approval(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, true, GatewayAuth::disabled());
+
+    let (status, body) = post_a2a_as(
+        app.clone(),
+        "worker",
+        "tenant-a",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-positional",
+            "method": "message/send",
+            "params": [1, 2, 3]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(
+        body["result"]["status"]["state"], "input-required",
+        "{body:?}"
+    );
+    let task_id = body["result"]["id"]
+        .as_str()
+        .expect("a parked positional-params request must still mint a task id")
+        .to_string();
+
+    let edit = json!({ "role": "user", "parts": [{ "kind": "text", "text": "x" }] });
+    let (approve_status, approve_body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "tenant-a",
+        json!({ "message": edit }),
+    )
+    .await;
+    assert_eq!(
+        approve_status,
+        StatusCode::BAD_REQUEST,
+        "positional params must be refused with 400, never panic the handler: {approve_body:?}"
+    );
+    assert_eq!(approve_body["error"]["type"], "invalid_edit_target");
+
+    let record = store.get(&task_id).await.unwrap().unwrap();
+    assert_eq!(
+        record.state,
+        TaskState::InputRequired,
+        "the refused edit must re-park the original request, not strand it"
     );
 }
 
@@ -705,28 +1140,43 @@ async fn concurrent_approvals_dispatch_exactly_once() {
     let task_id = park_task(app.clone(), "worker", "tenant-a").await;
 
     let path = format!("/internal/tasks/{task_id}/approve");
-    let (r1, r2) = tokio::join!(
+    let ((status1, body1), (status2, body2)) = tokio::join!(
         post_admin(app.clone(), &path, "tenant-a", json!({})),
         post_admin(app.clone(), &path, "tenant-a", json!({}))
     );
 
-    let statuses = {
-        let mut v = vec![r1.0, r2.0];
-        v.sort_by_key(|s| s.as_u16());
-        v
+    let (winner, loser) = if status1 == StatusCode::OK {
+        ((status1, &body1), (status2, &body2))
+    } else {
+        ((status2, &body2), (status1, &body1))
     };
     assert_eq!(
-        statuses,
-        vec![StatusCode::OK, StatusCode::CONFLICT],
-        "exactly one approve call must win (200); the other must lose the race (409), \
-         never a second 200: r1={r1:?} r2={r2:?}"
+        winner.0,
+        StatusCode::OK,
+        "exactly one approve call must win (200): body1={body1:?} body2={body2:?}"
+    );
+    assert_eq!(
+        loser.0,
+        StatusCode::CONFLICT,
+        "the losing call must get 409, never a second 200: body1={body1:?} body2={body2:?}"
+    );
+    // Minor (fold-in, fix round 1): the loser must reach the take_parked
+    // arbiter and lose *there* (`error.type == "already_resolved"`), not
+    // merely fail the earlier `state != InputRequired` pre-check by
+    // serializing entirely behind the winner (which would also produce a
+    // 409, but via `"not_parked"`, proving nothing about the arbiter).
+    assert_eq!(
+        loser.1["error"]["type"], "already_resolved",
+        "the loser must have reached and lost the take_parked arbiter, not the \
+         earlier pre-check: {loser:?}"
     );
 
     let after = store.get(&task_id).await.unwrap().unwrap();
     assert_eq!(
         after.state,
-        TaskState::Working,
-        "the task must be resolved exactly once, not left parked or double-applied"
+        TaskState::InputRequired,
+        "Ruling A: the task stays InputRequired after approval; the single-shot \
+         take_parked arbiter alone decides the winner, not a state transition"
     );
 
     // The single-shot `take_parked` arbiter means only the winner's
@@ -747,6 +1197,107 @@ async fn concurrent_approvals_dispatch_exactly_once() {
     assert!(
         upstream.received_requests().await.unwrap().is_empty(),
         "neither approve call dispatches to upstream directly"
+    );
+}
+
+/// The Critical from Task 15's fix round 1: `approve`'s `task_approved`
+/// event is the sole durable record of what was approved (`take_parked`
+/// already deleted the only other copy before this append runs), so its
+/// failure must not be swallowed into a `200`. Uses `FailAppendStore` to
+/// inject the exact failure `append_event` is modeled to produce.
+#[tokio::test]
+async fn approve_append_failure_re_parks_and_returns_503() {
+    let upstream = MockServer::start().await;
+    let sqlite_store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let failing_store: Arc<dyn TaskStore> = Arc::new(FailAppendStore {
+        inner: sqlite_store.clone(),
+    });
+    let gw = build_gateway_with_store(failing_store.clone(), APPROVE_GUARDRAILS).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, true, GatewayAuth::disabled());
+
+    let task_id = park_task(app.clone(), "worker", "tenant-a").await;
+
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "tenant-a",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a failed durable append must fail loudly (503), never a swallowed 200: {body:?}"
+    );
+
+    let record = failing_store.get(&task_id).await.unwrap().unwrap();
+    assert_eq!(
+        record.state,
+        TaskState::InputRequired,
+        "the task must remain InputRequired, not be left in limbo"
+    );
+    let reparked = failing_store.take_parked(&task_id).await.unwrap();
+    assert!(
+        reparked.is_some(),
+        "the Critical fix: a failed append must re-park the original request, not lose it"
+    );
+
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "nothing on this path ever reaches upstream"
+    );
+}
+
+/// Fix round 1, "fix the sibling the same way": `reject`'s state write
+/// (`TaskBroker::apply` -> `TaskStore::transition`) must re-park on
+/// failure too, rather than leaving the task `InputRequired` with no
+/// parked row — before this fix, that left every later `approve`/`reject`
+/// call seeing `take_parked` return `Ok(None)` and 409 forever (a
+/// permanently stuck task). Uses `FailTransitionStore` to inject exactly
+/// that failure.
+#[tokio::test]
+async fn reject_state_write_failure_re_parks_rather_than_stranding_the_task() {
+    let upstream = MockServer::start().await;
+    let sqlite_store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let failing_store: Arc<dyn TaskStore> = Arc::new(FailTransitionStore {
+        inner: sqlite_store.clone(),
+    });
+    let gw = build_gateway_with_store(failing_store.clone(), APPROVE_GUARDRAILS).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, true, GatewayAuth::disabled());
+
+    let task_id = park_task(app.clone(), "worker", "tenant-a").await;
+
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/reject"),
+        "tenant-a",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a failed state write must fail loudly (503): {body:?}"
+    );
+
+    let record = failing_store.get(&task_id).await.unwrap().unwrap();
+    assert_eq!(
+        record.state,
+        TaskState::InputRequired,
+        "a failed reject must re-park, not strand the task permanently"
+    );
+    let reparked = failing_store.take_parked(&task_id).await.unwrap();
+    assert!(
+        reparked.is_some(),
+        "re-park must restore the parked request so a retry is possible — before this \
+         fix, every later approve/reject call would see take_parked return None and \
+         409 forever"
     );
 }
 
@@ -1162,6 +1713,53 @@ const OBSERVE_APPROVE_GUARDRAILS: &str = r#"
 mode = "observe"
 scanners = [{ type = "ban_substrings", substrings = ["wire-all-funds"], action = "approve" }]
 "#;
+
+/// As `APPROVE_GUARDRAILS`, but under a policy name that is **not**
+/// `"default"`. Fix round 1 (Important): `rescreen_edit` (`tasks/admin.rs`)
+/// falls back to the literal `"default"` when `data["policy"]` is absent,
+/// so a test fixture whose parked policy *itself happens to be* named
+/// `"default"` cannot tell "re-screened under the parked request's own
+/// recorded policy" apart from "re-screened under a hardcoded fallback
+/// that ignores it" — a mutation that always screens under `"default"`
+/// regardless of what was actually parked would leave such a fixture
+/// green. This constant plus `register_test_agent_with_policy` below park
+/// under `"strict-wire-review"` specifically so that distinction is
+/// observable.
+const APPROVE_GUARDRAILS_NAMED_POLICY: &str = r#"
+[guardrails."strict-wire-review"]
+scanners = [{ type = "ban_substrings", substrings = ["wire-all-funds"], action = "approve" }]
+"#;
+
+/// Registers a test agent exactly like `register_test_agent`, but naming
+/// `policy` explicitly rather than leaving it `None` (which falls back to
+/// `"default"` — see `APPROVE_GUARDRAILS_NAMED_POLICY`'s own docs for why
+/// that fallback is exactly what this helper exists to avoid).
+fn register_test_agent_with_policy(
+    registry: &A2aRegistry,
+    id: &str,
+    endpoint_url: &str,
+    policy: &str,
+) {
+    let card_url = format!("{endpoint_url}/.well-known/agent-card.json");
+    assert!(registry.try_register(A2aRegistration {
+        id: id.into(),
+        name: format!("Agent {id}"),
+        description: "Test A2A agent".into(),
+        endpoint_url: endpoint_url.into(),
+        card_url,
+        tags: vec![],
+        card: json!({
+            "name": format!("Agent {id}"),
+            "description": "Test A2A agent",
+            "url": endpoint_url,
+            "version": "1.0.0",
+            "skills": []
+        }),
+        ttl: None,
+        policy: Some(policy.to_string()),
+        requires_approval: false,
+    }));
+}
 
 /// Registers a test agent exactly like `register_test_agent`, but with
 /// `requires_approval: true` — the CRD's own `SynapseA2aAgent.spec.

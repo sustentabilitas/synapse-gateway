@@ -2337,6 +2337,84 @@ scanners = [{ type = "role_override", action = "approve" }]
         );
     }
 
+    /// Fix round 1 (Important): proves the real `ReloadCoordinator::
+    /// bootstrap` wiring — not just the unit-level `validate_approval_
+    /// gate_requires_shared_admin` function — fails boot when an
+    /// approve-actioned policy is reachable from an A2A agent (so
+    /// `validate_approve_only_on_a2a` has nothing to object to, and
+    /// `validate_approve_requires_tasks_enabled` has nothing to object to
+    /// either, since `SYNAPSE_TASKS_MODE=mirror` is set) while
+    /// `SYNAPSE_ADMIN_ADDR` is left at its default (a dedicated, unset
+    /// listener, never `shared`). Deleting the call site in
+    /// `build_candidate_inputs` that wires `validate_approval_gate_
+    /// requires_shared_admin` in breaks no other test — this is the one
+    /// that would catch it, the same way `boot_fails_when_a_chat_route_
+    /// names_an_approve_policy` exists alongside the unit-level
+    /// `validate_approve_only_on_a2a` tests above it.
+    #[cfg(feature = "tasks-sqlite")]
+    #[tokio::test]
+    async fn boot_fails_when_an_approve_policy_is_configured_without_shared_admin() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("guardrails.toml"),
+            r#"
+[guardrails."approval-gate"]
+scanners = [{ type = "ban_substrings", substrings = ["wire-all-funds"], action = "approve" }]
+"#,
+        )
+        .unwrap();
+        let mut overlay = ConfigOverlay::default();
+        overlay.a2a_agents.insert(
+            "approval-agent".into(),
+            DeclarativeA2aEntry::Inline(synapse_a2a::A2aRegistration {
+                id: "approval-agent".into(),
+                name: "Approval Agent".into(),
+                description: "d".into(),
+                endpoint_url: "https://approval-agent.internal/a2a".into(),
+                card_url: "https://approval-agent.internal/.well-known/agent.json".into(),
+                tags: vec![],
+                card: agent_card("Approval Agent", "https://approval-agent.internal/a2a"),
+                ttl: None,
+                policy: Some("approval-gate".into()),
+                requires_approval: false,
+            }),
+        );
+        let overlay_source = Arc::new(MockOverlaySource {
+            state: Mutex::new(overlay),
+        });
+
+        // `SYNAPSE_ADMIN_ADDR` is deliberately left unset — the default
+        // dedicated, unauthenticated listener — which is exactly the
+        // combination `validate_approval_gate_requires_shared_admin`
+        // exists to refuse.
+        let config = base_config(
+            dir.path(),
+            &[
+                ("SYNAPSE_TASKS_MODE", "mirror"),
+                ("SYNAPSE_TASKS_BACKEND", "sqlite"),
+            ],
+        );
+        let err = ReloadCoordinator::bootstrap(
+            config,
+            test_ledger(),
+            GatewayMetrics::noop(),
+            Some(overlay_source),
+        )
+        .await
+        .err()
+        .expect(
+            "an approve-actioned policy reachable from an A2A agent, with \
+             SYNAPSE_ADMIN_ADDR left at its dedicated-listener default, must \
+             fail boot — that listener serves POST /internal/tasks/{id}/approve \
+             with no auth layer at all",
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("SYNAPSE_ADMIN_ADDR") && msg.contains("approve"),
+            "error must name both the admin-addr setting and the approve policy: {msg}"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn file_watcher_detects_k8s_symlink_swap_deduplicates_broken_edits_and_shuts_down() {

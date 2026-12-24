@@ -42,7 +42,8 @@ use tokio::sync::Barrier;
 
 use crate::error::TaskStoreError;
 use crate::types::{
-    EventFilter, LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskRecord, TaskState,
+    EventFilter, LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskListFilter, TaskRecord,
+    TaskState, MAX_TASK_LIST_LIMIT,
 };
 use crate::TaskStore;
 
@@ -602,6 +603,193 @@ pub async fn take_parked_is_single_shot(store: Arc<dyn TaskStore>) {
     }
 }
 
+// --- `list`: Task 15's admin inbox query. Load-bearing for an
+// access-control decision (`GET /internal/tasks/{id}`'s tenant check goes
+// through this same method, via an exact `task_id` filter), so its filter
+// semantics, pagination, and peek-not-consume guarantee each get their own
+// proof — the standing ruling from Task 2 applies here too. ---
+
+/// `tenant`, `agent_id`, and `state` each isolate exactly the rows they
+/// name: a task differing in any one of those three dimensions must never
+/// leak into a filtered listing, even though every task here otherwise
+/// looks alike.
+pub async fn list_isolates_by_tenant_agent_and_state(store: Arc<dyn TaskStore>) {
+    let matching_id = "conformance-list-isolation-matching";
+    let other_tenant_id = "conformance-list-isolation-other-tenant";
+    let other_agent_id = "conformance-list-isolation-other-agent";
+    let other_state_id = "conformance-list-isolation-other-state";
+    let tenant_a = "conformance-list-tenant-a";
+    let tenant_b = "conformance-list-tenant-b";
+    let agent_a = "conformance-list-agent-a";
+    let agent_b = "conformance-list-agent-b";
+
+    let mut matching = sample_record(matching_id);
+    matching.tenant = tenant_a.to_string();
+    matching.agent_id = agent_a.to_string();
+    store.create(&matching).await.expect("create matching");
+    store
+        .transition(matching_id, TaskState::InputRequired, None)
+        .await
+        .expect("park matching");
+
+    let mut other_tenant = sample_record(other_tenant_id);
+    other_tenant.tenant = tenant_b.to_string();
+    other_tenant.agent_id = agent_a.to_string();
+    store
+        .create(&other_tenant)
+        .await
+        .expect("create other tenant");
+    store
+        .transition(other_tenant_id, TaskState::InputRequired, None)
+        .await
+        .expect("park other tenant");
+
+    let mut other_agent = sample_record(other_agent_id);
+    other_agent.tenant = tenant_a.to_string();
+    other_agent.agent_id = agent_b.to_string();
+    store
+        .create(&other_agent)
+        .await
+        .expect("create other agent");
+    store
+        .transition(other_agent_id, TaskState::InputRequired, None)
+        .await
+        .expect("park other agent");
+
+    // Same tenant and agent as `matching`, but left at `Submitted` — the
+    // state filter below must exclude it.
+    let mut other_state = sample_record(other_state_id);
+    other_state.tenant = tenant_a.to_string();
+    other_state.agent_id = agent_a.to_string();
+    store
+        .create(&other_state)
+        .await
+        .expect("create other state");
+
+    let rows = store
+        .list(&TaskListFilter {
+            tenant: Some(tenant_a.to_string()),
+            agent_id: Some(agent_a.to_string()),
+            state: Some(TaskState::InputRequired),
+            ..Default::default()
+        })
+        .await
+        .expect("list");
+    let ids: Vec<&str> = rows.iter().map(|r| r.record.task_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![matching_id],
+        "tenant/agent/state filters must isolate exactly the matching row: {ids:?}"
+    );
+}
+
+/// `after_task_id` is an exclusive cursor (the cursor row itself is never
+/// re-returned on the next page), and `limit` is capped at
+/// `MAX_TASK_LIST_LIMIT` regardless of what a caller asks for.
+pub async fn list_paginates_exclusively_and_caps_the_limit(store: Arc<dyn TaskStore>) {
+    let tenant = "conformance-list-pagination-tenant";
+    let total = MAX_TASK_LIST_LIMIT + 5;
+    let mut ids = Vec::with_capacity(total);
+    for i in 0..total {
+        let id = format!("conformance-list-page-{i:05}");
+        let mut record = sample_record(&id);
+        record.tenant = tenant.to_string();
+        store.create(&record).await.expect("create page record");
+        ids.push(id);
+    }
+    ids.sort();
+
+    let capped = store
+        .list(&TaskListFilter {
+            tenant: Some(tenant.to_string()),
+            limit: total * 10,
+            ..Default::default()
+        })
+        .await
+        .expect("list with an oversized limit");
+    assert_eq!(
+        capped.len(),
+        MAX_TASK_LIST_LIMIT,
+        "limit must be capped at MAX_TASK_LIST_LIMIT regardless of what the caller asked for"
+    );
+    let capped_ids: Vec<String> = capped.iter().map(|r| r.record.task_id.clone()).collect();
+    assert_eq!(
+        capped_ids,
+        ids[..MAX_TASK_LIST_LIMIT],
+        "the capped page must be the first MAX_TASK_LIST_LIMIT ids in task-id order"
+    );
+
+    let cursor = capped_ids.last().unwrap().clone();
+    let next_page = store
+        .list(&TaskListFilter {
+            tenant: Some(tenant.to_string()),
+            after_task_id: Some(cursor.clone()),
+            limit: total,
+            ..Default::default()
+        })
+        .await
+        .expect("list the next page");
+    assert!(
+        next_page.iter().all(|r| r.record.task_id != cursor),
+        "after_task_id must be an exclusive cursor; the cursor row itself must not reappear"
+    );
+    let next_ids: Vec<String> = next_page.iter().map(|r| r.record.task_id.clone()).collect();
+    assert_eq!(
+        next_ids,
+        ids[MAX_TASK_LIST_LIMIT..],
+        "the next page must continue exactly where the capped first page left off"
+    );
+}
+
+/// `list` is a read-only peek at a parked request: unlike `take_parked`, it
+/// must never consume it. A caller rendering an inbox listing (or checking
+/// a single task via an exact `task_id` filter) must never itself resolve
+/// what a human still needs to decide.
+pub async fn list_does_not_consume_the_parked_request(store: Arc<dyn TaskStore>) {
+    let task_id = "conformance-list-does-not-consume-parked";
+    store
+        .create(&sample_record(task_id))
+        .await
+        .expect("create task");
+    store
+        .transition(task_id, TaskState::Working, None)
+        .await
+        .expect("move to working");
+    store
+        .park(
+            task_id,
+            &ParkedRequest {
+                request_id: "req-peek".to_string(),
+                data: serde_json::json!({"prompt": "need more input"}),
+            },
+        )
+        .await
+        .expect("park request");
+
+    for attempt in 0..2 {
+        let rows = store
+            .list(&TaskListFilter {
+                task_id: Some(task_id.to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("list");
+        let parked = rows.first().and_then(|r| r.parked.as_ref());
+        assert_eq!(
+            parked.map(|p| p.request_id.as_str()),
+            Some("req-peek"),
+            "list call #{attempt} must surface the parked request inline without consuming it"
+        );
+    }
+
+    let taken = store
+        .take_parked(task_id)
+        .await
+        .expect("take parked")
+        .expect("take_parked must still find the parked request after two list() peeks at it");
+    assert_eq!(taken.request_id, "req-peek");
+}
+
 // --- `set_push_config`/`push_configs`/`delete_push_config`: gateway-owned
 // webhook-subscription state, keyed per `(task_id, config_id)`. ---
 
@@ -705,5 +893,8 @@ pub async fn run_conformance_suite(store: Arc<dyn TaskStore>) {
     appended_event_is_immediately_readable(Arc::clone(&store)).await;
     park_and_transition_are_atomic(Arc::clone(&store)).await;
     take_parked_is_single_shot(Arc::clone(&store)).await;
+    list_isolates_by_tenant_agent_and_state(Arc::clone(&store)).await;
+    list_paginates_exclusively_and_caps_the_limit(Arc::clone(&store)).await;
+    list_does_not_consume_the_parked_request(Arc::clone(&store)).await;
     push_configs_set_list_delete_round_trip(store).await;
 }

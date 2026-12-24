@@ -11,13 +11,37 @@
 //! single-shot by the store's own contract — see Review Focus 3 below),
 //! optionally re-screens an edited `message` through the same guard policy,
 //! and then *records the decision*: it appends the finalized resume
-//! payload to the task's own event log and moves the task to `Working` so
-//! it stops appearing in the approval inbox. Actually re-dispatching that
+//! payload to the task's own event log. Actually re-dispatching that
 //! payload upstream — with lease claiming, retry, and `SYNAPSE_TASKS_
 //! APPROVAL_TTL_SECS` expiry — is Task 16's `DispatchWorker`, not this
 //! module's job: this router's own constructor takes a `TaskBroker` and a
 //! `Gateway`, with no A2A registry to resolve an upstream endpoint from,
 //! which is itself why a live dispatch has no home here.
+//!
+//! **Ruling A (fix round 1): `approve` never transitions the task out of
+//! `InputRequired`.** An earlier version moved it to `Working` on success,
+//! reasoning that would at least stop the task from showing up in the
+//! approval inbox. That was wrong: the only markers left behind were
+//! `state = Working` plus a `task_approved` event, and nothing distinguishes
+//! that from a task with a genuinely live, in-flight brokered call also
+//! sitting at `Working` — Task 16's worker would have had to scan every
+//! `Working` task's event log to tell "approved, awaiting dispatch" apart
+//! from "do not touch, something is already talking to this agent", and a
+//! mis-scan there re-dispatches a call that is already in flight. Task 16's
+//! worker claims the task via the lease CAS (spec §5.7) and performs the
+//! `InputRequired -> Working` transition itself, once it actually starts
+//! dispatching — not on approval, which may happen long before any worker
+//! picks the task up.
+//!
+//! **The Critical from fix round 1:** the `task_approved` event this module
+//! appends is the *sole* durable record of what was approved — `take_
+//! parked` already deleted the only other copy of the resume payload before
+//! that append ever runs. Its append (and `reject`'s state-transition
+//! `apply` call) are therefore not best-effort: on failure, the original
+//! parked request is restored via `broker.park` (atomic with the
+//! `InputRequired` transition the task in this flow never actually left,
+//! so it is exactly reversible) and the call fails with `503`, writing no
+//! ledger row for a decision that was never durably recorded.
 //!
 //! **Tenant scoping (the user's own binding ruling):** every single-task
 //! route (`GET /internal/tasks/{id}`, `cancel`, `approve`, `reject`)
@@ -166,6 +190,18 @@ fn conflict(kind: &str, detail: impl Into<String>) -> Response {
 fn internal_error(detail: impl Into<String>) -> Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": { "type": "internal_error", "detail": detail.into() } })),
+    )
+        .into_response()
+}
+
+/// A decision could not be durably recorded (the Critical from fix round
+/// 1): the task has already been re-parked back to exactly where it was,
+/// so this is a "try again" signal, not "something is broken forever" —
+/// `503`, not `500`.
+fn service_unavailable(detail: impl Into<String>) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({ "error": { "type": "internal_error", "detail": detail.into() } })),
     )
         .into_response()
@@ -432,6 +468,54 @@ fn approver_identity(ctx: &RequestCtx) -> (Option<String>, Option<String>) {
     (ctx.user.clone(), ctx.agent_id.clone())
 }
 
+/// A stable, deterministic digest of `value` — Ruling B (fix round 1): the
+/// `task_approval` ledger row records this instead of the edited payload
+/// itself. A cost-ledger row is the wrong home for an unbounded A2A message
+/// body, and it may contain exactly the content a guardrail flagged — the
+/// same reasoning behind the scanner restriction that keeps a flagged
+/// credential out of the task store in the first place
+/// (`ACTION_RISK_SCANNERS`, `guard/validate.rs`). An auditor gets "this
+/// operator pushed this exact content through the gate" (this digest) plus
+/// a pointer to the content itself (the task-event seq recorded alongside
+/// it — see `record_approval_ledger`), without the ledger ever copying
+/// sensitive material.
+///
+/// `DefaultHasher::new()` (equivalent to `::default()` — both construct a
+/// fixed-key `SipHash13`, never a randomized one) is deterministic across
+/// calls within one build, which is all this needs: audit correlation
+/// within one deployment, not a cross-version persistence guarantee or a
+/// security boundary.
+fn stable_digest(value: &Value) -> String {
+    use std::hash::{Hash, Hasher};
+    let bytes = serde_json::to_vec(value).unwrap_or_default();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// Restores `parked` exactly as `take_parked` found it. `broker.park` is
+/// atomic with the `InputRequired` transition — a no-op here, since
+/// (Ruling A) the task never actually left `InputRequired` in this flow —
+/// so this is exactly reversible unless the task has independently raced
+/// to a terminal state in the meantime (e.g. a concurrent `cancel`).
+/// Best-effort and silent to the caller: whoever calls this has already
+/// decided to fail the request for its own reason (a durable write that
+/// could not be recorded, or a refused edit); this only tries to leave the
+/// task retryable, not a second place for that decision to be made. A
+/// failure here is logged, since it means the task may now need manual
+/// intervention (stuck `InputRequired` with no parked row).
+async fn re_park(state: &AdminState, id: &str, parked: &ParkedRequest) {
+    if let Err(e) = state.broker.park(id, parked).await {
+        tracing::warn!(
+            target: "synapse::tasks",
+            task_id = %id,
+            error = %e,
+            "failed to re-park a task after its decision could not be durably recorded; \
+             it may now require manual intervention"
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_approval_ledger(
     gateway: &Gateway,
@@ -439,8 +523,10 @@ fn record_approval_ledger(
     tenant: &str,
     task_id: &str,
     target_agent_id: &str,
-    decision: &'static str,
+    decision: &str,
     request_id: &str,
+    digest: Option<String>,
+    event_seq: Option<u64>,
 ) {
     let (user, approver_agent_id) = approver_identity(ctx);
     gateway.ledger.enqueue(UsageEntry {
@@ -467,9 +553,18 @@ fn record_approval_ledger(
             .clone()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "simple".to_string()),
-        score: None,
+        // Ruling B (fix round 1): `tier`/`score` are documented elsewhere
+        // on `UsageEntry` as "`op = route_decision` only" — reused here for
+        // `task_approval`'s own pair, following that struct's existing
+        // per-`op` convention: `tier` carries `stable_digest`'s hex digest
+        // of the edited payload (`None` when the approval carried no edit
+        // at all — there is nothing to digest), and `score` carries the
+        // task-event seq (`append_event`'s own return value) the digest
+        // corresponds to, so an auditor can find the full content in the
+        // task's own event log without it ever living in the ledger.
+        score: event_seq.map(|s| s as f64),
         confidence: None,
-        tier: None,
+        tier: digest,
         outcome: Some(decision.to_string()),
         task_id: Some(task_id.to_string()),
     });
@@ -477,10 +572,23 @@ fn record_approval_ledger(
 
 /// `POST /internal/tasks/{id}/approve` — consumes the parked request
 /// (single-shot arbiter for concurrent callers, Review Focus 3), optionally
-/// re-screens an edited `message`, and records the decision: appends the
-/// finalized resume payload to the task's event log and moves the task to
-/// `Working` (out of the approval inbox). Never dispatches upstream — see
-/// the module docs.
+/// re-screens an edited `message`, and records the decision by appending
+/// the finalized resume payload to the task's event log. Never dispatches
+/// upstream and never itself moves the task out of `InputRequired` — see
+/// the module docs ("Ruling A") for why.
+///
+/// Three distinct failure shapes, each preserving the parked request so the
+/// operator can retry rather than losing it:
+///
+/// - the edit cannot even be applied (`params` is not a JSON object —
+///   legal positional JSON-RPC params, and the parked body is
+///   attacker-controlled) — `400`, original request re-parked unedited;
+/// - the edit is applied but re-screening refuses it — `400`, original
+///   request re-parked unedited (fix round 1: previously this terminally
+///   `Rejected` the task with no way back from a single operator typo);
+/// - the durable append itself fails — `503`, the exact request (edited or
+///   not) re-parked, no ledger row written (the Critical from fix round
+///   1).
 async fn approve_task(
     State(state): State<AdminState>,
     Path(id): Path<String>,
@@ -507,8 +615,33 @@ async fn approve_task(
     };
 
     let mut data = parked.data.clone();
+    let mut digest = None;
     if let Some(edit) = body.message.clone() {
-        data["body"]["params"]["message"] = edit;
+        // `get_mut`/`as_object_mut`, never `IndexMut` (`data[...][...] =`)
+        // on a value whose shape the caller controls: `requiresApproval`
+        // parks every non-control method, including `custom/*` ones, and
+        // JSON-RPC 2.0 params may legally be a positional array —
+        // `IndexMut` on a `Value::Array` panics (confirmed: it panics with
+        // "cannot access key ... in JSON array"), which would turn one
+        // operator edit on an array-params task into a panicking admin
+        // handler. Refuse with `400` instead.
+        let params_obj = match data
+            .get_mut("body")
+            .and_then(|b| b.get_mut("params"))
+            .and_then(Value::as_object_mut)
+        {
+            Some(obj) => obj,
+            None => {
+                re_park(&state, &id, &parked).await;
+                return bad_request(
+                    "invalid_edit_target",
+                    "the parked request's params is not a JSON object; a message override \
+                     cannot be applied to positional params",
+                );
+            }
+        };
+        params_obj.insert("message".to_string(), edit.clone());
+        digest = Some(stable_digest(&edit));
 
         let method = data["body"]["method"]
             .as_str()
@@ -517,45 +650,49 @@ async fn approve_task(
         let policy = data["policy"].as_str().unwrap_or("default").to_string();
         let mut params = data["body"]["params"].clone();
         if let Some(reason) = rescreen_edit(&state.gateway, &policy, &method, &mut params).await {
-            data["body"]["params"] = params;
-            let _ = state
+            // Fix round 1 (Important): re-park the *original*, unedited
+            // request rather than terminally rejecting the task — the
+            // payload is already consumed by `take_parked`, so destroying
+            // it here on a refused edit would leave no way back from a
+            // single operator typo, while returning `400` (which invites a
+            // retry) on a task that is now terminal would be actively
+            // misleading.
+            let seq = state
                 .broker
                 .append_event(
                     &id,
                     &NewTaskEvent {
                         timestamp: Utc::now(),
                         event_type: "task_approval_edit_blocked".to_string(),
-                        details: json!({ "note": body.note, "reason": reason }),
+                        details: json!({ "note": body.note, "reason": reason, "edited": data }),
                     },
                 )
-                .await;
-            let updated = match state
-                .broker
-                .apply(&id, UpstreamEvent::Frame(TaskState::Rejected))
                 .await
-            {
-                Ok(r) => r,
-                Err(e) => return internal_error(e.to_string()),
-            };
-            state
-                .gateway
-                .metrics
-                .task_transition(&updated.agent_id, "rejected");
-            state.gateway.metrics.task_active_dec(&updated.agent_id);
+                .ok();
+            re_park(&state, &id, &parked).await;
             record_approval_ledger(
                 &state.gateway,
                 &ctx,
                 &tenant,
                 &id,
                 &record.agent_id,
-                "rejected",
+                "edit_blocked",
                 &request_id,
+                digest,
+                seq,
             );
+            let current = state
+                .broker
+                .get(&id)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| record.clone());
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
                     "error": { "type": "approval_edit_blocked", "detail": reason },
-                    "task": task_json(&updated),
+                    "task": task_json(&current),
                 })),
             )
                 .into_response();
@@ -563,7 +700,7 @@ async fn approve_task(
         data["body"]["params"] = params;
     }
 
-    if let Err(e) = state
+    match state
         .broker
         .append_event(
             &id,
@@ -575,42 +712,42 @@ async fn approve_task(
         )
         .await
     {
-        tracing::warn!(
-            target: "synapse::tasks",
-            task_id = %id,
-            error = %e,
-            "failed to record approval hand-off event"
-        );
+        Ok(seq) => {
+            record_approval_ledger(
+                &state.gateway,
+                &ctx,
+                &tenant,
+                &id,
+                &record.agent_id,
+                "approved",
+                &request_id,
+                digest,
+                Some(seq),
+            );
+            Json(json!({ "task": task_json(&record), "decision": "approved" })).into_response()
+        }
+        Err(e) => {
+            // The Critical from fix round 1: this event is the sole
+            // durable record of what was approved (`take_parked` already
+            // deleted the only other copy), so its failure must not be
+            // swallowed into a `warn!` behind a `200`. Restore the
+            // original parked request and fail loudly.
+            re_park(&state, &id, &parked).await;
+            service_unavailable(format!(
+                "failed to durably record the approval decision: {e}"
+            ))
+        }
     }
-
-    let updated = match state
-        .broker
-        .apply(&id, UpstreamEvent::Frame(TaskState::Working))
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return internal_error(e.to_string()),
-    };
-    state
-        .gateway
-        .metrics
-        .task_transition(&updated.agent_id, "working");
-    record_approval_ledger(
-        &state.gateway,
-        &ctx,
-        &tenant,
-        &id,
-        &record.agent_id,
-        "approved",
-        &request_id,
-    );
-
-    Json(json!({ "task": task_json(&updated), "decision": "approved" })).into_response()
 }
 
 /// `POST /internal/tasks/{id}/reject` — consumes the parked request (same
 /// single-shot arbiter `approve` uses, so an approve/reject race resolves
-/// exactly once too) and transitions the task to `Rejected`.
+/// exactly once too) and transitions the task to `Rejected`. If that state
+/// write itself fails, the task is re-parked rather than left permanently
+/// unresolvable (fix round 1, "fix the sibling the same way" as `approve`'s
+/// Critical): before this fix, a failed `apply` here left the task
+/// `InputRequired` with no parked row, so every later `approve`/`reject`
+/// call would see `take_parked` return `Ok(None)` and `409` forever.
 async fn reject_task(
     State(state): State<AdminState>,
     Path(id): Path<String>,
@@ -630,12 +767,36 @@ async fn reject_task(
         return conflict("not_parked", state_to_str(record.state));
     }
 
-    match state.broker.take_parked(&id).await {
-        Ok(Some(_)) => {}
+    let parked = match state.broker.take_parked(&id).await {
+        Ok(Some(p)) => p,
         Ok(None) => return conflict("already_resolved", "task is no longer awaiting a decision"),
         Err(e) => return internal_error(e.to_string()),
-    }
+    };
 
+    let updated = match state
+        .broker
+        .apply(&id, UpstreamEvent::Frame(TaskState::Rejected))
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            re_park(&state, &id, &parked).await;
+            return service_unavailable(format!(
+                "failed to durably record the rejection decision: {e}"
+            ));
+        }
+    };
+    state
+        .gateway
+        .metrics
+        .task_transition(&updated.agent_id, "rejected");
+    state.gateway.metrics.task_active_dec(&updated.agent_id);
+
+    // Best-effort, unlike the `apply` above: `Rejected` is terminal and
+    // already durably written by the successful `apply`, so losing this
+    // diagnostic event loses an audit nicety, never the decision itself —
+    // re-parking on its failure would wrongly resurrect an
+    // already-correctly-rejected task.
     if let Err(e) = state
         .broker
         .append_event(
@@ -656,19 +817,6 @@ async fn reject_task(
         );
     }
 
-    let updated = match state
-        .broker
-        .apply(&id, UpstreamEvent::Frame(TaskState::Rejected))
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return internal_error(e.to_string()),
-    };
-    state
-        .gateway
-        .metrics
-        .task_transition(&updated.agent_id, "rejected");
-    state.gateway.metrics.task_active_dec(&updated.agent_id);
     record_approval_ledger(
         &state.gateway,
         &ctx,
@@ -677,6 +825,8 @@ async fn reject_task(
         &record.agent_id,
         "rejected",
         &request_id,
+        None,
+        None,
     );
 
     Json(json!({ "task": task_json(&updated), "decision": "rejected" })).into_response()
