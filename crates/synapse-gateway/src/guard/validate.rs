@@ -369,18 +369,29 @@ fn check_approve_alongside_unmasked_content_scanners(
 }
 
 /// Fails at boot (and on every later hot-reload candidate) when a policy
-/// containing an `action = "approve"` scanner is named by a surface other
-/// than A2A agents. `Policy` has no per-lane scanner sets — one `scanners`
-/// list applies to whatever names the policy — and `Action::Approve` is
-/// consumed in exactly one place, `a2a_proxy.rs`'s park decision: the
-/// chat/passthrough lane only ever reads `GuardDecision::masked`, MCP and
-/// embeddings only ever act on an `Err` verdict. A chat route, embedding
-/// route, or MCP server naming a shared policy (commonly `"default"`, the
-/// same name the A2A fallback uses) would otherwise see `outcome="approve"`
-/// in the metrics for a request that reached the model or tool with no gate
-/// at all — ordinary configuration, not a corner case. The same boot-vs-
-/// request-time reasoning as `validate_approve_requires_tasks_enabled`
-/// applies: surface this once, at boot, rather than silently per request.
+/// containing an `action = "approve"` scanner is reachable from a surface
+/// other than A2A agents. `Policy` has no per-lane scanner sets — one
+/// `scanners` list applies to whatever names the policy — and
+/// `Action::Approve` is consumed in exactly one place, `a2a_proxy.rs`'s
+/// park decision: the chat/passthrough lane only ever reads
+/// `GuardDecision::masked`, MCP and embeddings only ever act on an `Err`
+/// verdict. A chat route, embedding route, or MCP server reaching a shared
+/// policy would otherwise see `outcome="approve"` in the metrics for a
+/// request that reached the model or tool with no gate at all — ordinary
+/// configuration, not a corner case. The same boot-vs-request-time
+/// reasoning as `validate_approve_requires_tasks_enabled` applies: surface
+/// this once, at boot, rather than silently per request.
+///
+/// Callers must pass **effective**, not merely explicit, `(id, policy)`
+/// pairs — every alias/server, including ones with no `policy` field at
+/// all. `Gateway::guard_lane` (the one chokepoint every chat, embedding,
+/// and MCP call screens through) resolves an absent policy to the literal
+/// name `"default"` at request time, so a policy named `"default"`
+/// carrying an approve scanner is reachable from *every* policy-less
+/// route or server — the exact common case this check exists for. Passing
+/// only explicit references (e.g. `RouteTable::route_policies`) would miss
+/// that pairing entirely; `RouteTable`/`EmbeddingRouteTable::
+/// effective_policies` resolve it the same way the request path does.
 pub fn validate_approve_only_on_a2a<'a>(
     guardrails: Option<&GuardrailsConfig>,
     chat_routes: impl IntoIterator<Item = (&'a str, &'a str)>,

@@ -237,6 +237,30 @@ impl RouteTable {
         v
     }
 
+    /// Every `(alias, policy)` pair this table actually screens under at
+    /// request time — unlike `route_policies`, this includes every alias
+    /// with *no* explicit `policy` field too, resolved to `"default"`.
+    /// Matches `Gateway::guard_lane`'s own `policy.unwrap_or("default")`
+    /// (the single chokepoint every guard lane funnels through) exactly,
+    /// so a caller validating what a policy can actually be reached by —
+    /// `guard::validate::validate_approve_only_on_a2a` — sees the same
+    /// resolution the request path uses, not just the aliases that happen
+    /// to name one explicitly.
+    pub fn effective_policies(&self) -> Vec<(&str, &str)> {
+        let mut v: Vec<(&str, &str)> = self
+            .routes
+            .keys()
+            .map(|a| {
+                (
+                    a.as_str(),
+                    self.policies.get(a).map_or("default", String::as_str),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
     /// All registered aliases (for `/v1/models`), sorted for stable output.
     pub fn aliases(&self) -> Vec<String> {
         let mut v: Vec<String> = self.routes.keys().cloned().collect();
@@ -852,6 +876,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(t.route_policies(), vec![("a", "strict")]);
+    }
+
+    #[test]
+    fn effective_policies_resolves_unset_policy_to_default() {
+        let t = RouteTable::from_toml_str(
+            r#"
+            [routes."a"]
+            policy = "strict"
+            legs = [{ provider = "vertex", model = "m" }]
+            [routes."b"]
+            legs = [{ provider = "vertex", model = "m" }]
+        "#,
+        )
+        .unwrap();
+        // "a" names its own policy; "b" names none and resolves to
+        // "default" — the same thing `Gateway::guard_lane`'s own
+        // `policy.unwrap_or("default")` does for it at request time.
+        assert_eq!(
+            t.effective_policies(),
+            vec![("a", "strict"), ("b", "default")]
+        );
     }
 
     fn tier(name: &str, effort: &str, provider: &str, model: &str) -> String {

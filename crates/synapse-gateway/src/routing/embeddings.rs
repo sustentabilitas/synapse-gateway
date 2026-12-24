@@ -60,6 +60,24 @@ impl EmbeddingRouteTable {
         v
     }
 
+    /// Every `(alias, policy)` pair this table actually screens under at
+    /// request time — unlike `route_policies`, this includes every alias
+    /// with *no* explicit `policy` field too, resolved to `"default"`,
+    /// matching `Gateway::guard_lane`'s own `policy.unwrap_or("default")`
+    /// (the single chokepoint every guard lane, embeddings included,
+    /// funnels through). See `RouteTable::effective_policies`'s own docs
+    /// for why a caller validating reachability needs this, not
+    /// `route_policies`.
+    pub fn effective_policies(&self) -> Vec<(&str, &str)> {
+        let mut v: Vec<(&str, &str)> = self
+            .routes
+            .iter()
+            .map(|(a, e)| (a.as_str(), e.policy.as_deref().unwrap_or("default")))
+            .collect();
+        v.sort();
+        v
+    }
+
     pub fn aliases(&self) -> Vec<String> {
         let mut v: Vec<String> = self.routes.keys().cloned().collect();
         v.sort();
@@ -169,6 +187,30 @@ mod tests {
           { provider = "openai", model = "text-embedding-3-small" },
         ]
     "#;
+
+    #[test]
+    fn effective_policies_resolves_unset_policy_to_default() {
+        let t = EmbeddingRouteTable::from_toml_str(
+            r#"
+            [embeddings."a"]
+            dimensions = 4
+            policy = "strict"
+            legs = [{ provider = "vertex", model = "x" }]
+            [embeddings."b"]
+            dimensions = 4
+            legs = [{ provider = "vertex", model = "x" }]
+        "#,
+        )
+        .unwrap();
+        assert_eq!(t.route_policies(), vec![("a", "strict")]);
+        // "b" names no policy and resolves to "default" — the same thing
+        // `Gateway::guard_lane`'s own `policy.unwrap_or("default")` does
+        // for it at request time.
+        assert_eq!(
+            t.effective_policies(),
+            vec![("a", "strict"), ("b", "default")]
+        );
+    }
 
     #[test]
     fn parses_dimensions_and_legs() {

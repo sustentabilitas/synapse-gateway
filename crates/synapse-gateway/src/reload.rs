@@ -845,13 +845,30 @@ fn build_candidate_inputs(
     // surface naming it, with no gate and no error — only an `outcome=
     // "approve"` metric label. Fail this candidate, the same boot-vs-
     // request-time reasoning as the check just above.
+    //
+    // Fix round 2: uses `effective_policies()`, not `route_policies()` —
+    // every one of `Gateway::guard_lane`'s callers (chat, embeddings,
+    // MCP alike) resolves an *absent* `policy` field to `"default"` at
+    // request time (`guard_lane` itself does `policy.unwrap_or("default")`
+    // for chat/embeddings; `mcp_gateway.rs` resolves the same literal
+    // fallback before ever calling it). `route_policies()`/the MCP
+    // explicit-only filter_map below reported only routes/servers that
+    // *name* a policy, so a policy named `"default"` with an approve
+    // scanner — reachable from every policy-less route/server, the exact
+    // common case the Critical was raised against — passed this check
+    // undetected. `effective_policies()` resolves every alias the same
+    // way the request path does, so an implicit `"default"` pairing is
+    // checked identically to an explicit one.
     validate_approve_only_on_a2a(
         guardrails.as_ref(),
-        routes.route_policies(),
-        embed_routes.route_policies(),
-        mcp_map
-            .values()
-            .filter_map(|reg| reg.policy.as_deref().map(|p| (reg.name.as_str(), p))),
+        routes.effective_policies(),
+        embed_routes.effective_policies(),
+        mcp_map.values().map(|reg| {
+            (
+                reg.name.as_str(),
+                reg.policy.as_deref().unwrap_or("default"),
+            )
+        }),
     )?;
 
     let catalog = Catalog::rebuild_preserving(
@@ -2231,6 +2248,64 @@ scanners = [{ type = "role_override", action = "approve" }]
             .expect(
                 "a chat route naming an approve-scanner policy must fail boot — \
                  that lane never reads approve_scanners at all",
+            );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("route 'fast-chat'")
+                && msg.contains("'default'")
+                && msg.contains("role_override")
+                && msg.contains("approve"),
+            "error must name the offending route, policy, and scanner: {msg}"
+        );
+    }
+
+    /// Fix round 3, Critical 1's own remaining gap: a chat route with *no*
+    /// explicit `policy` field at all must still be caught when the
+    /// policy it implicitly resolves to — `"default"`, the literal name
+    /// `Gateway::guard_lane` falls back to for every lane — carries an
+    /// approve-actioned scanner. The sibling test above only proves the
+    /// explicit-reference case; this one proves the implicit-fallback case
+    /// the coordinator's own reference-walk shape originally missed.
+    #[cfg(feature = "tasks-sqlite")]
+    #[tokio::test]
+    async fn boot_fails_when_a_policy_less_chat_route_implicitly_uses_an_approve_default() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("routes.toml"),
+            r#"
+[routes."fast-chat"]
+legs = [{ provider = "qwen", model = "qwen-max" }]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("pricing.toml"),
+            "[\"qwen:qwen-max\"]\ninput = 1.0\noutput = 2.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("guardrails.toml"),
+            r#"
+[guardrails.default]
+scanners = [{ type = "role_override", action = "approve" }]
+"#,
+        )
+        .unwrap();
+
+        let config = base_config(
+            dir.path(),
+            &[
+                ("SYNAPSE_TASKS_MODE", "mirror"),
+                ("SYNAPSE_TASKS_BACKEND", "sqlite"),
+            ],
+        );
+        let err = ReloadCoordinator::bootstrap(config, test_ledger(), GatewayMetrics::noop(), None)
+            .await
+            .err()
+            .expect(
+                "a policy-less chat route implicitly reaching an approve-scanner \
+                 'default' policy must fail boot — guard_lane resolves no-policy \
+                 to exactly that name at request time",
             );
         let msg = err.to_string();
         assert!(
