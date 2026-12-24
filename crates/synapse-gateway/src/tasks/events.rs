@@ -615,11 +615,14 @@ fn decode_frame(event: &TaskEvent) -> Option<Bytes> {
 }
 
 /// Replaces the upstream agent's own task id with `synapse_id` in one raw
-/// SSE frame (spec §5.6, gap 1 from the Task 11 brief: the live streaming
-/// path never needed this because the client only ever saw frames in their
-/// original upstream-id form — a *replay* is where it becomes acute, since
-/// the client is resubscribing with the Synapse id it was given and must
-/// never see a different one come back).
+/// SSE frame (spec §5.6). Originally written for the *replay* path (Task 11
+/// gap 1), where it is acute because the client is resubscribing with the
+/// Synapse id it was given and must never see a different one come back.
+/// Task 12 (gap 2) closes the matching live-path hole by reusing this exact
+/// function — not a second translator — from
+/// `a2a_proxy::A2aSseStream::translate_outbound`, so a frame reaching the
+/// client live and the same frame reaching it via a later replay are
+/// translated identically.
 ///
 /// Review round 1, Finding 5: rewrites only the frame's `data:` payload in
 /// place — every other SSE line (`event:`, `id:`, `retry:`, a comment
@@ -633,7 +636,7 @@ fn decode_frame(event: &TaskEvent) -> Option<Bytes> {
 /// named-event stream. A frame this module itself never wrote
 /// (unparseable as a JSON-RPC `data:` payload) passes through entirely
 /// unchanged rather than inventing a translation.
-fn translate_frame(raw: &[u8], synapse_id: &str, upstream_id: Option<&str>) -> Bytes {
+pub(crate) fn translate_frame(raw: &[u8], synapse_id: &str, upstream_id: Option<&str>) -> Bytes {
     let Ok(text) = std::str::from_utf8(raw) else {
         return Bytes::copy_from_slice(raw);
     };

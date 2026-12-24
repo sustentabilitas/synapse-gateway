@@ -1056,7 +1056,18 @@ async fn proxy_a2a_agent(
         // client observes it. No task (e.g. `TasksMode::Disabled`, or a
         // method with no task semantics) means no log — frames forward
         // exactly as before Task 10 ever existed.
-        let task_id_for_stream = telemetry.task().map(|task| task.synapse_id);
+        let task_ctx_for_stream = telemetry.task();
+        let task_id_for_stream = task_ctx_for_stream
+            .as_ref()
+            .map(|task| task.synapse_id.clone());
+        // Task 12 gap 2 (spec §5.6): seeds `A2aSseStream`'s own id
+        // translation with whatever upstream id a prior call on this same
+        // task already learned — mirroring `apply_task_mirroring`'s own
+        // `task.upstream_id.clone().or_else(...)` preference for the
+        // already-resolved id over learning it fresh. `None` here simply
+        // means this stream itself is the one that will learn it, from
+        // whichever frame first carries one.
+        let upstream_task_id_for_stream = task_ctx_for_stream.and_then(|task| task.upstream_id);
         let event_log_for_stream = task_id_for_stream.as_ref().and_then(|_| {
             state.gateway.task_broker.as_ref().map(|broker| {
                 Arc::new(EventLog::new(broker.clone(), state.gateway.metrics.clone()))
@@ -1091,6 +1102,7 @@ async fn proxy_a2a_agent(
             finalizer,
             event_log_for_stream,
             task_id_for_stream,
+            upstream_task_id_for_stream,
         );
         let mut http_resp = (StatusCode::OK, Body::from_stream(sse_stream)).into_response();
         http_resp.headers_mut().insert(
@@ -2590,10 +2602,24 @@ struct A2aSseStream<S> {
     /// Set at most once, so a buggy upstream repeating a terminal-looking
     /// frame cannot re-trigger `apply` for every one of them.
     reached_terminal: bool,
-    /// Whether the upstream agent's own task id has already been learned
-    /// and recorded (spec §5.6) for this stream. Set at most once, on the
-    /// first frame that carries one.
-    learned_upstream_id: bool,
+    /// Cached upstream agent task id for live id translation (spec §5.6,
+    /// Task 12 gap 2 — the live path's own counterpart to
+    /// `events::translate_frame`'s replay-path translation, reused rather
+    /// than duplicated via `translate_outbound` below). Seeded at
+    /// construction from `TaskCallCtx::upstream_id` when this stream
+    /// continues a task whose upstream id a prior call already learned;
+    /// otherwise `None` until whichever frame first carries one teaches it
+    /// — see `translate_outbound`, called from `queue_forward`, this
+    /// type's single Forward chokepoint, strictly before any frame reaches
+    /// `pending_persist`/`pending_out`.
+    upstream_task_id: Option<String>,
+    /// Whether `upstream_task_id` has already been written back to the
+    /// broker (`LifecycleWork::apply`'s `set_upstream_task_id` call).
+    /// `true` from construction when it was seeded already-known (the
+    /// broker already has it — nothing to write), set `true` the one time
+    /// this stream itself records a freshly learned value, and never
+    /// written again after that.
+    upstream_task_id_recorded: bool,
 }
 
 impl<S> A2aSseStream<S> {
@@ -2603,7 +2629,9 @@ impl<S> A2aSseStream<S> {
         finalizer: A2aStreamFinalizer,
         event_log: Option<Arc<EventLog>>,
         task_id: Option<String>,
+        upstream_task_id: Option<String>,
     ) -> Self {
+        let upstream_task_id_recorded = upstream_task_id.is_some();
         Self {
             upstream: Some(upstream),
             raw_buf: Vec::new(),
@@ -2620,7 +2648,8 @@ impl<S> A2aSseStream<S> {
             task_id,
             promoted_to_working: false,
             reached_terminal: false,
-            learned_upstream_id: false,
+            upstream_task_id,
+            upstream_task_id_recorded,
         }
     }
 
@@ -2631,11 +2660,45 @@ impl<S> A2aSseStream<S> {
     /// Forward` / `AsyncFrameVerdict::Forward` site in this type must call
     /// this rather than pushing to `pending_out` directly, so persistence
     /// can never be bypassed by a future call site that forgets about it.
+    ///
+    /// Task 12 gap 2 (spec §5.6): also the single chokepoint id
+    /// translation runs through — `translate_outbound` below — so a frame
+    /// is translated to the Synapse id exactly once, before it is either
+    /// persisted or forwarded, and the two always see byte-identical
+    /// content (load-bearing for `frames_are_persisted_before_they_reach_
+    /// the_client`'s own byte-for-byte assertion).
     fn queue_forward(&mut self, bytes: Bytes) {
+        let bytes = self.translate_outbound(bytes);
         match self.event_log.is_some() {
             true => self.pending_persist.push_back(bytes),
             false => self.pending_out.push_back(bytes),
         }
+    }
+
+    /// Translates `frame`'s task id from the upstream agent's own id to
+    /// this stream's Synapse id (spec §5.6), reusing
+    /// `events::translate_frame` — not a second translator — exactly as
+    /// the replay path (`EventLog::replay_then_tail`) does. Learns
+    /// `upstream_task_id` from `frame` itself the first time one is not
+    /// yet known, so the very frame that first reveals it is translated
+    /// too, not only the ones after it.
+    ///
+    /// A `None` `task_id` (no brokered task for this call —
+    /// `TasksMode::Disabled`, or a method with no task semantics) passes
+    /// `frame` through unchanged, byte-identical to before this gap was
+    /// closed. A `None` `upstream_task_id` (nothing learned yet) is
+    /// `translate_frame`/`rewrite_outbound`'s own documented no-op —
+    /// nothing yet to find and replace, never an invented translation.
+    fn translate_outbound(&mut self, frame: Bytes) -> Bytes {
+        let Some(task_id) = self.task_id.clone() else {
+            return frame;
+        };
+        if self.upstream_task_id.is_none() {
+            self.upstream_task_id = parse_sse_result(&frame)
+                .as_ref()
+                .and_then(extract_upstream_task_id);
+        }
+        crate::tasks::events::translate_frame(&frame, &task_id, self.upstream_task_id.as_deref())
     }
 
     /// Spawns the persistence future for the frame at the front of
@@ -2686,12 +2749,18 @@ impl<S> A2aSseStream<S> {
         let promote_working = !self.promoted_to_working;
         self.promoted_to_working = true;
 
-        let learned_upstream_id = result
-            .as_ref()
-            .filter(|_| !self.learned_upstream_id)
-            .and_then(extract_upstream_task_id);
+        // `frame` has already passed through `translate_outbound` (called
+        // from `queue_forward`, strictly before any frame reaches
+        // `pending_persist` and therefore this method) — its task-id keys
+        // now hold the Synapse id, not the upstream one, so re-extracting
+        // from these bytes here would read back the very id this stream
+        // just wrote in. This consumes the cache `translate_outbound`
+        // already populated instead.
+        let learned_upstream_id = (!self.upstream_task_id_recorded)
+            .then(|| self.upstream_task_id.clone())
+            .flatten();
         if learned_upstream_id.is_some() {
-            self.learned_upstream_id = true;
+            self.upstream_task_id_recorded = true;
         }
 
         let terminal = result
@@ -3191,6 +3260,7 @@ mod tests {
             finalizer,
             Some(event_log),
             Some(task_id.clone()),
+            None,
         );
 
         let mut outputs = Vec::new();
@@ -3277,6 +3347,7 @@ mod tests {
             multi_finalizer,
             None,
             None,
+            None,
         );
         multi_sse.feed_chunk(
             b"event: a\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\ndata: partial",
@@ -3315,6 +3386,7 @@ mod tests {
             futures::stream::empty::<Result<Bytes, std::io::Error>>(),
             json!(99),
             trickle_finalizer,
+            None,
             None,
             None,
         );
@@ -3364,7 +3436,7 @@ mod tests {
 
         let huge = Bytes::from(vec![b'a'; MAX_SSE_FRAME_BYTES + 128]);
         let upstream = futures::stream::iter(vec![Ok::<_, std::io::Error>(huge)]);
-        let mut sse = A2aSseStream::new(upstream, json!(42), finalizer, None, None);
+        let mut sse = A2aSseStream::new(upstream, json!(42), finalizer, None, None, None);
 
         let mut collected = Vec::new();
         while let Some(Ok(chunk)) = sse.next().await {
@@ -3436,7 +3508,7 @@ mod tests {
         );
         let upstream =
             futures::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(tail_frame))]);
-        let mut sse = A2aSseStream::new(upstream, json!(1), finalizer, None, None);
+        let mut sse = A2aSseStream::new(upstream, json!(1), finalizer, None, None, None);
         let mut out = Vec::new();
         while let Some(Ok(c)) = sse.next().await {
             out.extend_from_slice(&c);
@@ -3471,8 +3543,14 @@ mod tests {
                 task_id: None,
             };
             let pending_upstream = futures::stream::pending::<Result<Bytes, std::io::Error>>();
-            let _dropped_stream =
-                A2aSseStream::new(pending_upstream, json!(2), disconnect_finalizer, None, None);
+            let _dropped_stream = A2aSseStream::new(
+                pending_upstream,
+                json!(2),
+                disconnect_finalizer,
+                None,
+                None,
+                None,
+            );
         }
 
         for _ in 0..100 {

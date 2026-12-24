@@ -867,6 +867,70 @@ async fn stream_opened_without_existing_task_id_mints_a_task_that_reaches_its_te
     );
 }
 
+/// Task 12, gap 2 (spec §5.6): the *live* `message/stream` path must
+/// translate every frame's task id from the upstream agent's own id
+/// (`"upstream-lifecycle-1"`, from [`spawn_upstream_with_lifecycle`]) to
+/// the Synapse id — Task 6 closed this for the unary path and Task 11 for
+/// the replay path (`tasks/resubscribe`), but until this fix the live
+/// path never called `rewrite_outbound` at all, so every live frame
+/// leaked the upstream agent's own id verbatim. This call mints its task
+/// from the stream itself (`open_stream_new`, no prior `message/send`),
+/// so the upstream id is learned only from the first frame — exactly the
+/// case the live path previously never translated.
+#[tokio::test]
+async fn live_stream_frames_are_translated_to_the_synapse_task_id() {
+    let up_addr = spawn_upstream_with_lifecycle().await;
+    let store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let (gw, broker, _ledger, _exporter) =
+        build_gateway_with_broker(store, TasksMode::Broker, TaskLimits::default()).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(
+        &registry,
+        "live-translate-agent",
+        &format!("http://{up_addr}/a2a"),
+    );
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let resp = open_stream_new(app, "live-translate-agent").await;
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = std::str::from_utf8(&bytes).unwrap();
+
+    assert!(
+        !text.contains("upstream-lifecycle-1"),
+        "the client must never see the upstream agent's own task id: {text}"
+    );
+
+    // Both the `working` and `completed` frames must carry the same
+    // (quoted-string) `id` value — the Synapse id this stream minted —
+    // and that id must resolve in the broker to a record whose
+    // `upstream_task_id` is exactly the one the client must never see.
+    let ids: Vec<&str> = text
+        .split("\"id\":\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert_eq!(
+        ids.len(),
+        2,
+        "expected both frames to carry a string id: {text}"
+    );
+    assert_eq!(
+        ids[0], ids[1],
+        "both frames must carry the same translated id: {text}"
+    );
+
+    let record = broker
+        .get(ids[0])
+        .await
+        .unwrap()
+        .expect("the translated id must be a task Synapse itself brokered");
+    assert_eq!(
+        record.upstream_task_id.as_deref(),
+        Some("upstream-lifecycle-1")
+    );
+}
+
 /// Finding 5 (review round 1): every other test in this file drives
 /// `message/stream` through `open_stream`'s *continuation* arm (an
 /// existing `taskId` in `params`), which never exercises
