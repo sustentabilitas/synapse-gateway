@@ -31,6 +31,8 @@ async fn records_and_persists_a_usage_row() {
         tier: Some("hard".into()),
         outcome: Some("decided".into()),
         task_id: None,
+        approval_digest: None,
+        approval_event_seq: None,
     };
     store.record(&entry).await.unwrap();
     store.record(&entry).await.unwrap();

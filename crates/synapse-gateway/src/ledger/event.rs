@@ -63,6 +63,16 @@ pub struct UsageEvent {
     /// "a2a_call"` only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// A stable digest of an edited approve/reject payload (`op =
+    /// "task_approval"` only). See `UsageEntry::approval_digest`'s own
+    /// docs for why this is a separate field, not a reuse of `tier`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_digest: Option<String>,
+    /// The task-event seq `approval_digest` corresponds to (`op =
+    /// "task_approval"` only). See `UsageEntry::approval_event_seq`'s own
+    /// docs for why this is a separate field, not a reuse of `score`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_event_seq: Option<u64>,
 }
 
 impl From<&UsageEntry> for UsageEvent {
@@ -93,6 +103,8 @@ impl From<&UsageEntry> for UsageEvent {
             tier: e.tier.clone(),
             outcome: e.outcome.clone(),
             task_id: e.task_id.clone(),
+            approval_digest: e.approval_digest.clone(),
+            approval_event_seq: e.approval_event_seq,
         }
     }
 }
@@ -144,6 +156,8 @@ mod tests {
             tier: None,
             outcome: None,
             task_id: None,
+            approval_digest: None,
+            approval_event_seq: None,
         }
     }
 
@@ -244,6 +258,23 @@ mod tests {
         let v = serde_json::to_value(UsageEvent::from(&e)).unwrap();
         assert_eq!(v["taskId"], "task-123");
         assert!(v.get("task_id").is_none());
+    }
+
+    /// Fix round 2: `approval_digest`/`approval_event_seq` publish on the
+    /// wire as their own camelCase fields, and — the whole point of this
+    /// fix round — `tier`/`score` stay unset on a `task_approval` row
+    /// rather than carrying the digest/seq under those names.
+    #[test]
+    fn serializes_approval_digest_and_seq_without_touching_tier_or_score() {
+        let mut e = entry();
+        e.op = "task_approval".into();
+        e.approval_digest = Some("deadbeefcafef00d".into());
+        e.approval_event_seq = Some(42);
+        let v = serde_json::to_value(UsageEvent::from(&e)).unwrap();
+        assert_eq!(v["approvalDigest"], "deadbeefcafef00d");
+        assert_eq!(v["approvalEventSeq"], 42);
+        assert!(v.get("tier").is_none());
+        assert!(v.get("score").is_none());
     }
 
     #[test]

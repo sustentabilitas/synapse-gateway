@@ -2476,6 +2476,8 @@ fn enqueue_a2a_usage(
         tier: None,
         outcome: None,
         task_id: task_id.map(str::to_string),
+        approval_digest: None,
+        approval_event_seq: None,
     });
 }
 

@@ -563,6 +563,8 @@ impl Gateway {
             tier: None,
             outcome: None,
             task_id: None,
+            approval_digest: None,
+            approval_event_seq: None,
         });
         (s.input_tokens.saturating_add(s.output_tokens), cost)
     }
@@ -603,6 +605,8 @@ impl Gateway {
             tier: None,
             outcome: None,
             task_id: None,
+            approval_digest: None,
+            approval_event_seq: None,
         });
     }
 
@@ -690,6 +694,8 @@ impl Gateway {
             tier: None,
             outcome: None,
             task_id: None,
+            approval_digest: None,
+            approval_event_seq: None,
         });
         let span_lane = match lane {
             "native" => Lane::NativeVertex,
@@ -1680,6 +1686,8 @@ impl Gateway {
             tier: None,
             outcome: None,
             task_id: None,
+            approval_digest: None,
+            approval_event_seq: None,
         });
         cost
     }
@@ -2174,6 +2182,8 @@ impl StreamSideEffects {
             tier: None,
             outcome: None,
             task_id: None,
+            approval_digest: None,
+            approval_event_seq: None,
         });
 
         // Metrics + OTel span attributes via GenAiSpan for parity with the buffered path.

@@ -1678,6 +1678,8 @@ impl PassthroughUsageGuard {
             tier: None,
             outcome: None,
             task_id: None,
+            approval_digest: None,
+            approval_event_seq: None,
         });
     }
 

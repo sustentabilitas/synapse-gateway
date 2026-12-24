@@ -929,13 +929,25 @@ async fn approve_edit_records_a_digest_not_the_payload_in_the_ledger() {
     let row = &rows[0];
     assert_eq!(row.status, "edit_blocked");
     assert!(
-        row.tier.is_some(),
+        row.approval_digest.is_some(),
         "Ruling B: a digest of the edited payload must be recorded on the ledger row: {row:?}"
     );
     assert!(
-        row.score.is_some(),
+        row.approval_event_seq.is_some(),
         "Ruling B: the task-event seq the digest corresponds to must be recorded \
          alongside it: {row:?}"
+    );
+    // Fix round 2: `tier`/`score` are documented as `op = "route_decision"`
+    // only — a `task_approval` row must leave them exactly `None`, never
+    // carry the digest/seq under those names (the defect this fix round
+    // exists to close).
+    assert!(
+        row.tier.is_none(),
+        "tier must stay None on an approval row, not carry the digest: {row:?}"
+    );
+    assert!(
+        row.score.is_none(),
+        "score must stay None on an approval row, not carry the event seq: {row:?}"
     );
     let debug_repr = format!("{row:?}");
     assert!(

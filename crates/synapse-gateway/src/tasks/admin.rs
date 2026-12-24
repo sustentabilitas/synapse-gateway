@@ -553,20 +553,24 @@ fn record_approval_ledger(
             .clone()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "simple".to_string()),
-        // Ruling B (fix round 1): `tier`/`score` are documented elsewhere
-        // on `UsageEntry` as "`op = route_decision` only" — reused here for
-        // `task_approval`'s own pair, following that struct's existing
-        // per-`op` convention: `tier` carries `stable_digest`'s hex digest
-        // of the edited payload (`None` when the approval carried no edit
-        // at all — there is nothing to digest), and `score` carries the
-        // task-event seq (`append_event`'s own return value) the digest
-        // corresponds to, so an auditor can find the full content in the
-        // task's own event log without it ever living in the ledger.
-        score: event_seq.map(|s| s as f64),
+        // Ruling B, fix round 2: `UsageEntry` gained its own
+        // `approval_digest`/`approval_event_seq` fields for this —
+        // `tier`/`score` are documented as "`op = route_decision` only"
+        // and stay exactly that on every row this function writes.
+        // `approval_digest` carries `stable_digest`'s hex digest of the
+        // edited payload (`None` when the approval carried no edit at all
+        // — there is nothing to digest), and `approval_event_seq` carries
+        // the task-event seq (`append_event`'s own return value) the
+        // digest corresponds to, so an auditor can find the full content
+        // in the task's own event log without it ever living in the
+        // ledger.
+        score: None,
         confidence: None,
-        tier: digest,
+        tier: None,
         outcome: Some(decision.to_string()),
         task_id: Some(task_id.to_string()),
+        approval_digest: digest,
+        approval_event_seq: event_seq,
     });
 }
 
