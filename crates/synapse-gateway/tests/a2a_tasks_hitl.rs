@@ -318,6 +318,71 @@ async fn notify_forwards_the_request_unchanged() {
     );
 }
 
+/// A brand-new `message/send` (no task id at all) is not brokered until
+/// *after* guard admission succeeds — `a2a_proxy.rs`'s Mirror-mode task
+/// creation block runs strictly after guard screening, so there is no task
+/// to key a notify event against at the moment this exact request's own
+/// scanner match is found. That must not mean the notify is silently
+/// dropped for the first turn of a conversation — precisely when "tell
+/// someone this request is important" matters most. The event must land on
+/// the task this very request mints, exactly once (never twice: once at
+/// screening time against nothing, once again after creation), and the
+/// request must still be forwarded unchanged.
+#[tokio::test]
+async fn notify_fires_exactly_once_for_a_brand_new_task() {
+    let upstream = MockServer::start().await;
+    mount_message_send_working(&upstream).await;
+
+    let (gw, store) = build_gateway(NOTIFY_GUARDRAILS).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let triggering_text = "please ping-ops the on-call rotation";
+    let (status, body) = post_a2a(
+        app,
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": "message/send",
+            "params": {
+                "message": { "role": "user", "parts": [{ "kind": "text", "text": triggering_text }] }
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.get("error").is_none(), "{body:?}");
+    let task_id = body["result"]["id"]
+        .as_str()
+        .expect("a brand-new message/send must mint a task id")
+        .to_string();
+
+    let forwarded = first_request_json(&upstream).await;
+    assert_eq!(
+        forwarded["params"]["message"]["parts"][0]["text"], triggering_text,
+        "upstream must receive the original text unchanged: {forwarded:?}"
+    );
+
+    let events = store.read_events(&task_id, 0, 100).await.unwrap();
+    let notify_events: Vec<_> = events.iter().filter(|e| e.event_type == "notify").collect();
+    assert_eq!(
+        notify_events.len(),
+        1,
+        "a first-turn notify match must land exactly once on the newly \
+         minted task, not zero (silently dropped) and not two (fired both \
+         at screening time against nothing and again after creation): \
+         {events:?}"
+    );
+    assert_eq!(notify_events[0].details["policy"], "default");
+    assert_eq!(
+        notify_events[0].details["scanners"],
+        json!(["ban_substrings"])
+    );
+}
+
 #[tokio::test]
 async fn notify_appends_an_event_and_delivers_to_subscribed_targets() {
     let upstream = MockServer::start().await;

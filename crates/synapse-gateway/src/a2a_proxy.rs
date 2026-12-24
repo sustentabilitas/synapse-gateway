@@ -785,35 +785,33 @@ async fn proxy_a2a_agent(
         }
     };
 
+    // `Action::Notify` (Task 13) matches whose event has nowhere to go yet:
+    // a brand-new `message/send` with no id is not brokered until *after*
+    // guard admission succeeds (the Mirror-mode task creation block further
+    // down), so at screening time — right below — there is no task to key
+    // the event against. Carrying `d.notify_scanners` forward to fire once
+    // that block has (maybe) minted one, rather than silently dropping the
+    // notify for exactly the first-turn case it matters most for.
+    let mut pending_notify: Option<Vec<String>> = None;
+
     let input_masked = match guard_decision {
         Ok(d) => {
-            // `Action::Notify` (Task 13): forward unchanged (this arm never
-            // masks or blocks the request on its own — only `d.masked`,
-            // driven solely by `Action::Mask` matches, does that), and fire
-            // the firing policy's notify event onto the task's own log plus
-            // any opted-in push target. Only possible when a task already
-            // exists at screening time (a continuation carrying a known
-            // task id) — a brand-new `message/send` with no id is not
-            // brokered until *after* guard admission succeeds (see the
-            // Mirror-mode task creation block below), so there is nothing
-            // to key this event against yet; that request's notify match is
-            // still screened and still forwarded, it simply has no task to
-            // record or deliver against.
+            // Forward unchanged (this arm never masks or blocks the request
+            // on its own — only `d.masked`, driven solely by `Action::Mask`
+            // matches, does that). Fire the notify immediately when a task
+            // already exists (a continuation carrying a known task id);
+            // otherwise defer to `pending_notify` below. These two cases are
+            // mutually exclusive by construction — `telemetry.task()` is
+            // either `Some` here (fire now) or `None` (defer) — so between
+            // this arm and the deferred fire after task creation, a notify
+            // match fires exactly once, never twice.
             if !d.notify_scanners.is_empty() {
-                if let (Some(task), Some(broker)) =
-                    (telemetry.task(), state.gateway.task_broker.as_ref())
-                {
-                    if let Err(e) = broker
-                        .notify(&task.synapse_id, policy, &d.notify_scanners)
-                        .await
-                    {
-                        tracing::warn!(
-                            task_id = %task.synapse_id,
-                            policy,
-                            error = %e,
-                            "failed to record notify event"
-                        );
+                match (telemetry.task(), state.gateway.task_broker.as_ref()) {
+                    (Some(task), Some(broker)) => {
+                        fire_notify_event(broker, &task.synapse_id, policy, &d.notify_scanners)
+                            .await;
                     }
+                    _ => pending_notify = Some(d.notify_scanners.clone()),
                 }
             }
             d.masked
@@ -899,6 +897,20 @@ async fn proxy_a2a_agent(
                     telemetry.set_task(task);
                 }
             }
+        }
+    }
+
+    // The other half of `pending_notify`'s deferral above: a task now
+    // exists (freshly minted by the block just above) iff this request's
+    // own notify match had nowhere to go at screening time. If creation
+    // above never ran or never produced a task (wrong method, admission
+    // never reached this point, `create_task_after_admission` itself
+    // failed), `telemetry.task()` is still `None` and this is a no-op —
+    // there is still nothing to key the event against, exactly as before
+    // this request minted nothing.
+    if let Some(scanners) = pending_notify {
+        if let (Some(task), Some(broker)) = (telemetry.task(), state.gateway.task_broker.as_ref()) {
+            fire_notify_event(broker, &task.synapse_id, policy, &scanners).await;
         }
     }
 
@@ -1861,6 +1873,25 @@ async fn apply_broker_event_and_record_metrics(
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
         gateway.metrics.task_duration(agent_id, state_label, secs);
+    }
+}
+
+/// Fires one `Action::Notify` event (Task 13) for `task_id`: best-effort,
+/// like `apply_broker_event_and_record_metrics` above — a failure to append
+/// is logged and swallowed, never propagated, because a notify is
+/// observational and must never affect what the caller sees for the
+/// request it fired on. The one caller-side invariant this does *not*
+/// enforce is "exactly once" — that is a property of where this is called
+/// from (see the two call sites in the main handler), not of this
+/// function, which simply fires what it is asked to fire.
+async fn fire_notify_event(broker: &TaskBroker, task_id: &str, policy: &str, scanners: &[String]) {
+    if let Err(e) = broker.notify(task_id, policy, scanners).await {
+        tracing::warn!(
+            task_id,
+            policy,
+            error = %e,
+            "failed to record notify event"
+        );
     }
 }
 
