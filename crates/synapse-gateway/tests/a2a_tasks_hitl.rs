@@ -36,9 +36,11 @@ use synapse::guard::GuardrailsConfig;
 use synapse::ledger::{InMemoryLedger, LedgerHandle, LedgerStore, UsageEntry};
 use synapse::pricing::PricingTable;
 use synapse::providers::Catalog;
+use synapse::quotas::QuotaPolicy;
 use synapse::routing::executor::StreamTimeouts;
 use synapse::routing::table::RouteTable;
 use synapse::server::apps_with_auth;
+use synapse::tasks::dispatch::{DispatchClients, DispatchWorker};
 use synapse::tasks::machine::TaskBroker;
 use synapse::tasks::push::{PushAllowlist, PushDispatcher};
 use synapse::tasks::sqlite::SqliteTaskStore;
@@ -240,6 +242,64 @@ async fn build_gateway_with_ledger(
         .unwrap();
 
     (Arc::new(gateway), store, ledger_store)
+}
+
+/// As `build_gateway`, but also hands back the `Arc<TaskBroker>` the
+/// `Gateway` was built with (needed to spawn a `DispatchWorker` against the
+/// exact same broker/push wiring the gateway itself uses) and accepts a
+/// caller-chosen `TaskLimits` (so a test can shrink `approval_ttl` to
+/// exercise the expiry sweep quickly) and an optional `QuotaPolicy` (so a
+/// test can exhaust quota between park and approve).
+async fn build_gateway_for_dispatch(
+    guardrails_toml: &str,
+    limits: TaskLimits,
+    quota_policy: Option<QuotaPolicy>,
+) -> (Arc<Gateway>, Arc<dyn TaskStore>, Arc<TaskBroker>) {
+    let routes = RouteTable::from_toml_str("[routes.\"dummy\"]\nlegs = []").unwrap();
+    let catalog = Catalog::build(
+        &HashMap::new(),
+        &routes.referenced_providers(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let ledger_store = Arc::new(InMemoryLedger::default());
+    let (metrics, _exporter) = test_metrics();
+    let ledger = LedgerHandle::spawn_with_metrics(
+        ledger_store as Arc<dyn LedgerStore>,
+        128,
+        metrics.clone(),
+    );
+
+    let store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let signer = Arc::new(StsSigner::ephemeral("https://hitl-test.synapse.internal").unwrap());
+    let allowlist = PushAllowlist::new(vec!["127.0.0.1".to_string()]);
+    let handle = PushDispatcher::spawn(store.clone(), signer, allowlist, metrics.clone());
+    let broker = Arc::new(
+        TaskBroker::new(store.clone(), TasksMode::Mirror, limits)
+            .with_push_allowlist(vec!["127.0.0.1".to_string()])
+            .with_push_notifier(Arc::new(handle)),
+    );
+
+    let mut builder = Gateway::builder()
+        .routes(routes)
+        .catalog(catalog)
+        .pricing(PricingTable::default())
+        .ledger(ledger)
+        .default_tenant("default-org")
+        .timeouts(StreamTimeouts {
+            first_chunk: Duration::from_secs(5),
+            idle: Duration::from_secs(5),
+        })
+        .metrics(metrics)
+        .task_broker(broker.clone())
+        .guardrails(GuardrailsConfig::from_toml_str(guardrails_toml).unwrap());
+    if let Some(policy) = quota_policy {
+        builder = builder.quota_policy(policy);
+    }
+    let gateway = Arc::new(builder.build().unwrap());
+
+    (gateway, store, broker)
 }
 
 /// As `build_gateway`, but accepts an already-built `TaskStore` instead of
@@ -2413,5 +2473,385 @@ async fn parked_request_persists_a_replayable_input_required_frame() {
     assert!(
         decoded.contains(&task_id),
         "persisted frame must carry this task's own id: {decoded}"
+    );
+}
+
+// --- Task 16: the resumption worker and approval expiry (closes Milestone 4) ---
+
+/// Polls `store.get(task_id)` until `predicate(state)` holds, or panics
+/// after 5s. `DispatchWorker` runs on its own sweep interval, detached from
+/// the caller, so this is the only reliable way to observe its effect
+/// without an arbitrary sleep (the same reasoning `wait_for_requests`
+/// documents for push delivery above).
+async fn wait_for_task_state(
+    store: &Arc<dyn TaskStore>,
+    task_id: &str,
+    predicate: impl Fn(TaskState) -> bool,
+) -> TaskRecord {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(Some(record)) = store.get(task_id).await {
+                if predicate(record.state) {
+                    return record;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for task state")
+}
+
+/// Task 16's own named test 1: an approved task, with no live request or
+/// stream holding it, is picked up by the background `DispatchWorker` and
+/// actually dispatched upstream.
+#[tokio::test]
+async fn approved_task_is_dispatched_with_no_live_request() {
+    let upstream = MockServer::start().await;
+    mount_message_send_working(&upstream).await;
+
+    let (gw, store, broker) =
+        build_gateway_for_dispatch(APPROVE_GUARDRAILS, TaskLimits::default(), None).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    let task_id = park_task(app.clone(), "worker", "tenant-a").await;
+
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "tenant-a",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "approve itself must never dispatch upstream — that is this worker's own job"
+    );
+
+    // No live request or stream is pending anywhere at this point — the
+    // `post_admin` call above already returned. The worker alone performs
+    // the upstream call from here.
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(20));
+
+    wait_for_requests(&upstream, 1).await;
+    let dispatched = first_request_json(&upstream).await;
+    assert_eq!(dispatched["method"], "message/send");
+
+    let after = wait_for_task_state(&store, &task_id, |s| s == TaskState::Working).await;
+    assert_eq!(after.state, TaskState::Working, "{after:?}");
+}
+
+/// A2A permits `message/send` to answer with a bare `Message` instead of a
+/// `Task` — no `status`, no task id anywhere `derive_event_from_envelope`/
+/// `extract_upstream_task_id` look. The live data-plane path
+/// (`a2a_proxy.rs::apply_task_mirroring`) completes the task rather than
+/// leaving it orphaned at `Working` forever (nothing in this crate reclaims
+/// a *leased*, non-terminal task with no lease expiry); this worker must do
+/// the same for a resumed dispatch, not just for a live one.
+#[tokio::test]
+async fn dispatched_task_with_a_bare_message_reply_completes() {
+    let upstream = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/a2a"))
+        .and(MethodIs("message/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "kind": "message",
+                "role": "agent",
+                "parts": [{ "kind": "text", "text": "done, no task needed" }]
+            }
+        })))
+        .mount(&upstream)
+        .await;
+
+    let (gw, store, broker) =
+        build_gateway_for_dispatch(APPROVE_GUARDRAILS, TaskLimits::default(), None).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    let task_id = park_task(app.clone(), "worker", "tenant-a").await;
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "tenant-a",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
+
+    let after = wait_for_task_state(&store, &task_id, TaskState::is_terminal).await;
+    assert_eq!(
+        after.state,
+        TaskState::Completed,
+        "a bare Message reply with no task id must complete the task, not orphan it at Working: {after:?}"
+    );
+}
+
+/// Task 16's own named test 2: a pending approval that is never resolved
+/// expires at `TaskLimits::approval_ttl` and is rejected with
+/// `failure_reason = "approval_expired"`. Asserts the precondition (still
+/// genuinely `InputRequired` with its parked request present) before
+/// running the sweep, and that upstream is never called — guarding against
+/// an expiry test that passes only because the task was already terminal.
+#[tokio::test]
+async fn approval_expiry_rejects_with_approval_expired() {
+    let upstream = MockServer::start().await;
+    // Deliberately no mock mounted on `/a2a`: an expired approval must
+    // never reach upstream at all.
+
+    let limits = TaskLimits {
+        approval_ttl: Duration::from_millis(20),
+        ..TaskLimits::default()
+    };
+    let (gw, store, broker) = build_gateway_for_dispatch(APPROVE_GUARDRAILS, limits, None).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    let task_id = park_task(app.clone(), "worker", "tenant-a").await;
+
+    let before = store.get(&task_id).await.unwrap().unwrap();
+    assert_eq!(
+        before.state,
+        TaskState::InputRequired,
+        "precondition: the task must be genuinely pending approval, not already terminal"
+    );
+    let before_rows = store
+        .list(&TaskListFilter {
+            task_id: Some(task_id.clone()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        before_rows[0].parked.is_some(),
+        "precondition: the parked request must still be present — this task is awaiting \
+         a decision, not already approved-and-undispatched"
+    );
+
+    // Let the (artificially tiny) TTL elapse before the sweep ever runs.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
+
+    let after = wait_for_task_state(&store, &task_id, TaskState::is_terminal).await;
+    assert_eq!(after.state, TaskState::Rejected, "{after:?}");
+    assert_eq!(after.failure_reason.as_deref(), Some("approval_expired"));
+
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "an expired approval must never reach upstream"
+    );
+}
+
+/// Task 16's own named test 3: quota exhausted between park and approve —
+/// a human approving an action must never read as a route around the spend
+/// ceiling. The same tenant+agent quota rule that the *parking* request
+/// itself admits under (consuming its one allowed request) is still
+/// exhausted when the worker re-acquires a fresh lease, so the task is
+/// rejected with the distinct `"quota_after_approval"` reason and upstream
+/// is never called.
+#[tokio::test]
+async fn quota_denial_after_approval_rejects_without_bypassing() {
+    let upstream = MockServer::start().await;
+    mount_message_send_working(&upstream).await;
+
+    let quota_policy = QuotaPolicy::from_toml_str(
+        r#"
+        [[quotas]]
+        name = "a2a-approve-rpm"
+        scope_by = "tenant"
+        surfaces = ["a2a"]
+        tenants = ["tenant-a"]
+        a2a_agents = ["worker"]
+        requests_per_minute = 1
+        burst_requests = 1
+        "#,
+    )
+    .unwrap();
+
+    let (gw, store, broker) = build_gateway_for_dispatch(
+        APPROVE_GUARDRAILS,
+        TaskLimits::default(),
+        Some(quota_policy),
+    )
+    .await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    // This call itself consumes the tenant+agent's single allowed admission
+    // (quota is checked before the guard match that parks it) — by the
+    // time it is approved, the bucket has no headroom left.
+    let task_id = park_task(app.clone(), "worker", "tenant-a").await;
+
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "tenant-a",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
+
+    let after = wait_for_task_state(&store, &task_id, TaskState::is_terminal).await;
+    assert_eq!(after.state, TaskState::Rejected, "{after:?}");
+    assert_eq!(
+        after.failure_reason.as_deref(),
+        Some("quota_after_approval")
+    );
+
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "approval must never bypass a spend ceiling: upstream must never be called"
+    );
+}
+
+/// Task 16's own named test 4: with no live request or stream left to
+/// answer through, a resumed task's terminal outcome reaches the caller
+/// only by push.
+#[tokio::test]
+async fn resumed_task_delivers_its_outcome_by_push() {
+    let upstream = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/a2a"))
+        .and(MethodIs("message/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "id": "upstream-1", "status": { "state": "completed" } }
+        })))
+        .mount(&upstream)
+        .await;
+
+    let receiver = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&receiver)
+        .await;
+
+    let (gw, store, broker) =
+        build_gateway_for_dispatch(APPROVE_GUARDRAILS, TaskLimits::default(), None).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    // `set_push_config` (below) posts with no explicit tenant header,
+    // which resolves to `Gateway::default_tenant` ("default-org") — so the
+    // task is parked under that same tenant, not "tenant-a" as the other
+    // Task 16 tests use, to keep both calls scoped to the same task.
+    let task_id = park_task(app.clone(), "worker", "default-org").await;
+    set_push_config(app.clone(), "worker", &task_id, &receiver.uri(), None).await;
+
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "default-org",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
+
+    // The receiver getting a delivery is the only observable signal: there
+    // is no open connection for this outcome to ride back on.
+    wait_for_requests(&receiver, 1).await;
+
+    let after = store.get(&task_id).await.unwrap().unwrap();
+    assert_eq!(
+        after.state,
+        TaskState::Completed,
+        "the push must have been for the task's real terminal outcome: {after:?}"
+    );
+}
+
+/// Self-review requirement (not one of the four named tests above, but
+/// explicitly called for): two concurrent claimants must dispatch an
+/// approved task exactly once, and this must genuinely race rather than
+/// merely assert the store-level CAS primitive in isolation. Two
+/// independent `DispatchWorker`s (standing in for two gateway replicas)
+/// are started back-to-back and left to race on their own sweep intervals
+/// via real tokio scheduling — not a sequential call-then-call — against
+/// the one approved task.
+#[tokio::test]
+async fn dispatch_claims_exactly_once_under_concurrent_workers() {
+    let upstream = MockServer::start().await;
+    mount_message_send_working(&upstream).await;
+
+    let (gw, _store, broker) =
+        build_gateway_for_dispatch(APPROVE_GUARDRAILS, TaskLimits::default(), None).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    let task_id = park_task(app.clone(), "worker", "tenant-a").await;
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "tenant-a",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    let clients_a = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let clients_b = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle_a = DispatchWorker::spawn(broker.clone(), clients_a, Duration::from_millis(5));
+    let _handle_b = DispatchWorker::spawn(broker.clone(), clients_b, Duration::from_millis(5));
+
+    wait_for_requests(&upstream, 1).await;
+    // Give whichever worker lost the race another few sweep ticks before
+    // asserting the count is stable, rather than racing the assertion
+    // itself against a dispatch that might still be in flight.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        upstream.received_requests().await.unwrap().len(),
+        1,
+        "exactly one of the two racing workers must have dispatched this task"
     );
 }

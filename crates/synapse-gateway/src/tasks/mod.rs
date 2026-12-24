@@ -31,6 +31,14 @@ pub mod postgres;
 #[cfg(feature = "server")]
 pub mod admin;
 
+// `server`-gated only, for the same reason `admin` is: Task 16's resumption
+// worker needs `Gateway` (quota tracker, metrics), `synapse_a2a::A2aRegistry`
+// (resolving an agent id to its upstream endpoint), and `reqwest` — all
+// `server`-feature-reachable surfaces, even though `reqwest` itself is an
+// unconditional dependency of this crate.
+#[cfg(feature = "server")]
+pub mod dispatch;
+
 // Unconditional: `TaskBroker::create` is the core API (spec §5.2) and must be
 // available with `--no-default-features`. `machine` depends only on
 // `synapse-task-store`, `uuid`, `chrono` and `crate::trace_ctx` — all

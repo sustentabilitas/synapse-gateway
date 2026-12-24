@@ -1,0 +1,683 @@
+//! Task 16: the resumption worker and approval expiry — closing Milestone 4.
+//!
+//! Task 14 parks a risky action for human approval; Task 15 records the
+//! operator's decision (`task_approved`/`task_rejected`, Ruling A: the task
+//! stays `InputRequired` after an approve — see `tasks/admin.rs`'s module
+//! docs). Nobody is holding a live request by the time a decision lands, so
+//! this module is the component that actually performs the approved
+//! upstream call, and the component that owns the pending-approval
+//! deadline (spec §5.5, `SYNAPSE_TASKS_APPROVAL_TTL_SECS`,
+//! `TaskLimits::approval_ttl` — parsed since Task 4, with no consumer until
+//! this module).
+//!
+//! **Distinguishing the two things that look alike at `InputRequired`.**
+//! `GET /internal/tasks?state=input-required` (Task 15) can return two
+//! different kinds of row, and state alone does not tell them apart:
+//!
+//! - **still awaiting a decision** — `TaskListRow::parked` is `Some`. The
+//!   approval-TTL sweep ([`sweep_once`] → [`maybe_expire`]) owns this one:
+//!   past `TaskLimits::approval_ttl` since the task entered `InputRequired`
+//!   (`TaskRecord::updated_at`, bumped by `TaskStore::park` and touched by
+//!   nothing else while a request sits there unresolved), it is rejected
+//!   with `failure_reason = "approval_expired"`.
+//! - **approved, not yet dispatched** — `take_parked` already consumed the
+//!   row (Task 15's `approve_task`), so `parked` is `None`. This is
+//!   [`dispatch_approved`]'s job: claim the task's lease via the store's
+//!   compare-and-swap (spec §5.7, `TaskStore::claim_lease`) and perform the
+//!   `InputRequired -> Working` transition *itself* — never on approval,
+//!   which may happen long before any worker picks the task up (Task 15's
+//!   own Ruling A).
+//!
+//! The lease CAS is the exactly-once arbiter: `expected: None` only
+//! succeeds while the task has never been leased, so of any number of
+//! replicas racing the same sweep, at most one observes `Acquired` and the
+//! rest observe `Conflict` and skip — proven at the store layer by
+//! `synapse_task_store::conformance::concurrent_reapers_yield_exactly_one_winner`,
+//! and exercised at this module's own level by
+//! `dispatch_claims_exactly_once_under_concurrent_workers` (`a2a_tasks_hitl.rs`).
+//!
+//! **Quota is re-acquired, never bypassed.** A human approving a parked
+//! action is not a route around the spend ceiling: [`perform_dispatch`]
+//! acquires a *fresh* [`crate::quotas::QuotaLease`] against the task's own
+//! `tenant` immediately before dispatching, exactly as the live data-plane
+//! path (`a2a_proxy.rs::proxy_a2a_agent`) does for a first-time call. A
+//! denial here is `Rejected` with `failure_reason = "quota_after_approval"`
+//! — a dedicated `UpstreamEvent` variant (`machine.rs`), not the ordinary
+//! pre-admission `QuotaDenied`/`"quota"` — so the record itself shows an
+//! operator "this was approved, and still refused for spend", never reading
+//! as though approval were silently honored around the ceiling. The
+//! upstream HTTP call sits strictly after this check succeeds, so a denial
+//! here never reaches the agent.
+//!
+//! **Replay vs. dispatch.** This module only ever runs for a task about to
+//! make its one live upstream call; it is not in `tasks/resubscribe`'s
+//! (Task 11) replay path at all, which serves already-stored frames back
+//! from the event log with no quota check and no ledger row — there is no
+//! upstream call in a replay, so there is nothing here to re-acquire quota
+//! for.
+//!
+//! **The outcome reaches the caller by push.** With no live request or SSE
+//! stream held open for an approved-then-resumed task, `TaskBroker::apply`'s
+//! existing push wiring (the same `PushNotifier` hook `park`/`apply` already
+//! fire through — see `machine.rs`) is the only channel a terminal outcome
+//! can reach a subscriber through. This module never calls a push notifier
+//! directly; it relies entirely on `TaskBroker::apply`'s own firing, which is
+//! why every transition in this file goes through [`apply_and_record`]
+//! (itself a thin wrapper around `TaskBroker::apply`) rather than writing to
+//! the store directly.
+//!
+//! **Scope note (V1 of this worker).** The upstream call this module makes
+//! is always unary: the resume payload carries no record of whether the
+//! original request wanted an SSE stream (Task 14's `handle_approval_park`
+//! never persisted that — only `body`/`ctx`/`identity`/`policy`/`reason`/
+//! `scanners`/`created_at`), and there is no live client connection to
+//! forward a stream to even if there were. A response derives at most one
+//! state transition; it is recorded verbatim as a `"dispatch_result"`
+//! diagnostic event (status code plus parsed body) for operator visibility,
+//! deliberately **not** `events::FRAME_EVENT_TYPE` — that event type's
+//! contract (`events.rs`) is base64-encoded raw SSE `data:` bytes forwarded
+//! live to a connected client, which this call, by construction, never has.
+//! Stamping a unary JSON-RPC response as though it were an SSE frame would
+//! misrepresent the log to a later `tasks/resubscribe` reader.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use chrono::Utc;
+use serde_json::{json, Value};
+use synapse_a2a::A2aRegistry;
+use synapse_task_store::{LeaseClaim, NewTaskEvent, TaskListFilter, TaskRecord, TaskState};
+
+use crate::gateway::{Gateway, RequestCtx};
+use crate::quotas::{QuotaCheck, QuotaSurface, QuotaTarget};
+
+use super::machine::{derive_event_from_envelope, TaskBroker, UpstreamEvent};
+use super::rewrite::extract_upstream_task_id;
+use super::state_to_str;
+
+/// `event_type` for the diagnostic record of one dispatch attempt's upstream
+/// response — see the module docs on why this is distinct from
+/// `events::FRAME_EVENT_TYPE`.
+const DISPATCH_RESULT_EVENT_TYPE: &str = "dispatch_result";
+
+/// How many tasks [`sweep_once`] pages through per call to `TaskBroker::list`.
+/// `synapse_task_store::MAX_TASK_LIST_LIMIT` — every backend caps a single
+/// call to this regardless of what is requested, so asking for exactly this
+/// many per page keeps the loop in [`sweep_once`] paging correctly without
+/// silently under-requesting.
+const LIST_PAGE_SIZE: usize = synapse_task_store::MAX_TASK_LIST_LIMIT;
+
+/// The outbound-call dependencies a [`DispatchWorker`] needs beyond the
+/// broker itself: the [`Gateway`] (for a fresh [`crate::quotas::QuotaLease`],
+/// `GatewayMetrics`, and the default tenant), the [`A2aRegistry`] (resolving
+/// an agent id to its upstream endpoint — the same registry
+/// `a2a_proxy.rs::proxy_a2a_agent` resolves against), and a dedicated unary
+/// HTTP client. A plain, cheaply-`Clone`-able bundle rather than four
+/// separate constructor parameters, so [`DispatchWorker::spawn`]'s own
+/// signature stays readable.
+#[derive(Clone)]
+pub struct DispatchClients {
+    pub gateway: Arc<Gateway>,
+    pub registry: Arc<A2aRegistry>,
+    pub http: reqwest::Client,
+}
+
+/// Handle to a running [`DispatchWorker`]. Dropping it (or calling
+/// [`DispatchHandle::stop`] explicitly) aborts the background sweep loop —
+/// there is no in-flight state to drain: the longest a single sweep
+/// iteration holds anything is one upstream HTTP call, already bounded by
+/// `reqwest::Client`'s own timeout.
+pub struct DispatchHandle {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl DispatchHandle {
+    /// Stops the background sweep loop. Idempotent — aborting an
+    /// already-finished or already-aborted task is a no-op.
+    pub fn stop(&self) {
+        self.task.abort();
+    }
+}
+
+impl Drop for DispatchHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Resumes approved tasks and expires overdue pending approvals (spec
+/// §5.5/§5.7). See the module docs for the full design.
+pub struct DispatchWorker;
+
+impl DispatchWorker {
+    /// Spawns the background sweep loop, polling every `sweep_interval`.
+    /// Each instance mints its own lease-owner identity (a random UUID, not
+    /// a fixed string), so running more than one `DispatchWorker` in the
+    /// same process — or across replicas — is exactly the scenario the
+    /// lease CAS is designed to arbitrate, never a configuration error.
+    pub fn spawn(
+        broker: Arc<TaskBroker>,
+        clients: DispatchClients,
+        sweep_interval: Duration,
+    ) -> DispatchHandle {
+        let owner = format!("dispatch-{}", uuid::Uuid::new_v4());
+        let task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(sweep_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                sweep_once(&broker, &clients, &owner).await;
+            }
+        });
+        DispatchHandle { task }
+    }
+}
+
+/// One sweep: pages through every `InputRequired` task across every tenant
+/// (`TaskListFilter::tenant: None` — a plain passthrough query, not
+/// tenant-scoped the way the admin routes are, since this worker is not
+/// acting on behalf of any one caller) and routes each row to
+/// [`maybe_expire`] (still parked) or [`dispatch_approved`] (parked request
+/// already consumed) per the module docs' distinguishing rule.
+async fn sweep_once(broker: &TaskBroker, clients: &DispatchClients, owner: &str) {
+    let mut after_task_id = None;
+    loop {
+        let filter = TaskListFilter {
+            state: Some(TaskState::InputRequired),
+            after_task_id: after_task_id.clone(),
+            limit: LIST_PAGE_SIZE,
+            ..Default::default()
+        };
+        let rows = match broker.list(&filter).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(
+                    target: "synapse::tasks",
+                    error = %e,
+                    "dispatch sweep: failed to list input-required tasks"
+                );
+                return;
+            }
+        };
+        let page_len = rows.len();
+        let next_cursor = rows.last().map(|r| r.record.task_id.clone());
+
+        for row in rows {
+            match row.parked {
+                Some(_) => maybe_expire(broker, clients, &row.record).await,
+                None => dispatch_approved(broker, clients, owner, &row.record).await,
+            }
+        }
+
+        if page_len < LIST_PAGE_SIZE {
+            return;
+        }
+        match next_cursor {
+            Some(cursor) => after_task_id = Some(cursor),
+            None => return,
+        }
+    }
+}
+
+/// Rejects `record` with `failure_reason = "approval_expired"` once
+/// `TaskLimits::approval_ttl` has elapsed since it entered `InputRequired`
+/// — but only if it is genuinely still awaiting a decision. `take_parked`
+/// is the single-shot arbiter (the same one Task 15's `approve`/`reject`
+/// routes rely on): if an operator's decision landed in the window between
+/// this sweep's `list` snapshot and this call, `take_parked` returns
+/// `Ok(None)` and this is a no-op — the task is left exactly as the
+/// decision left it, never double-resolved.
+async fn maybe_expire(broker: &TaskBroker, clients: &DispatchClients, record: &TaskRecord) {
+    let ttl = broker.limits().approval_ttl;
+    let age = Utc::now()
+        .signed_duration_since(record.updated_at)
+        .to_std()
+        .unwrap_or_default();
+    if age < ttl {
+        return;
+    }
+
+    match broker.take_parked(&record.task_id).await {
+        Ok(Some(_)) => {
+            apply_and_record(broker, clients, record, UpstreamEvent::ApprovalExpired).await;
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!(
+            target: "synapse::tasks",
+            task_id = %record.task_id,
+            error = %e,
+            "approval-ttl sweep: failed to consume the parked request"
+        ),
+    }
+}
+
+/// Claims `record`'s lease, performs the `InputRequired -> Working`
+/// transition this module owns (Task 15's Ruling A), and dispatches the
+/// finalized resume payload upstream.
+async fn dispatch_approved(
+    broker: &TaskBroker,
+    clients: &DispatchClients,
+    owner: &str,
+    record: &TaskRecord,
+) {
+    let lease_ttl = broker.limits().lease_ttl;
+    let claim = match broker
+        .claim_lease(&record.task_id, owner, None, lease_ttl)
+        .await
+    {
+        Ok(claim) => claim,
+        Err(e) => {
+            tracing::warn!(
+                target: "synapse::tasks",
+                task_id = %record.task_id,
+                error = %e,
+                "dispatch: failed to claim lease"
+            );
+            return;
+        }
+    };
+    if matches!(claim, LeaseClaim::Conflict { .. }) {
+        // Another worker (this process or a different replica) already
+        // owns this task's dispatch. Not an error — this is the exactly-
+        // once arbiter doing its job.
+        return;
+    }
+
+    // Re-read under the lease: the `list` snapshot that found this row may
+    // be stale by now (an admin could have canceled it in the meantime).
+    let current = match broker.get(&record.task_id).await {
+        Ok(Some(r)) => r,
+        _ => return,
+    };
+    if current.state != TaskState::InputRequired {
+        return;
+    }
+
+    let Some(resume) = latest_resume_payload(broker, &record.task_id).await else {
+        tracing::warn!(
+            target: "synapse::tasks",
+            task_id = %record.task_id,
+            "dispatch: approved task has no task_approved event to resume from; leaving untouched"
+        );
+        return;
+    };
+
+    let Some(working) = apply_and_record(
+        broker,
+        clients,
+        record,
+        UpstreamEvent::Frame(TaskState::Working),
+    )
+    .await
+    else {
+        return;
+    };
+    if working.state != TaskState::Working {
+        // Raced to a terminal state between the lease win and this call
+        // (e.g. a concurrent cancel); `apply_and_record` already absorbed
+        // it as a late frame and recorded nothing further.
+        return;
+    }
+
+    perform_dispatch(broker, clients, record, &resume).await;
+}
+
+/// Finds the most recently appended `task_approved` event's `details.resume`
+/// payload — the finalized (possibly operator-edited) body Task 15's
+/// `approve_task` recorded. Reads the full log up to
+/// `TaskLimits::max_events_per_task` (the log's own hard cap), so a single
+/// page always covers it.
+async fn latest_resume_payload(broker: &TaskBroker, task_id: &str) -> Option<Value> {
+    let limit = broker.limits().max_events_per_task as usize;
+    let events = broker.read_events(task_id, 0, limit).await.ok()?;
+    events
+        .into_iter()
+        .rev()
+        .find(|e| e.event_type == "task_approved")
+        .and_then(|e| e.details.get("resume").cloned())
+}
+
+/// Resolves the agent, re-acquires quota, and makes the one live upstream
+/// call — the heart of this module. Every early return below leaves the
+/// task at `Working` only via an explicit [`apply_and_record`] call to a
+/// terminal state; there is no path that silently abandons a task at
+/// `Working` forever except the one documented on [`latest_resume_payload`]'s
+/// call site (no resume payload found at all — a corruption case that
+/// should never occur, since `task_approved` is written durably before a
+/// task can ever reach this function).
+async fn perform_dispatch(
+    broker: &TaskBroker,
+    clients: &DispatchClients,
+    record: &TaskRecord,
+    resume: &Value,
+) {
+    let agent_id = resume
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .unwrap_or(record.agent_id.as_str());
+
+    let Some(agent) = clients.registry.resolve(agent_id) else {
+        tracing::warn!(
+            target: "synapse::tasks",
+            task_id = %record.task_id,
+            agent_id,
+            "dispatch: agent is no longer registered"
+        );
+        apply_and_record(broker, clients, record, UpstreamEvent::UpstreamUnavailable).await;
+        return;
+    };
+
+    // Quota is re-acquired, never bypassed (module docs): a fresh lease
+    // against the task's own tenant, immediately before this call —
+    // exactly like a first-time dispatch, and strictly before any upstream
+    // HTTP call is made below.
+    let req_ctx = build_request_ctx(resume, record);
+    let quota_policy = clients.gateway.quota_policy();
+    let quota_check = QuotaCheck {
+        surface: QuotaSurface::A2a,
+        default_tenant: &clients.gateway.default_tenant,
+        ctx: &req_ctx,
+        target: QuotaTarget {
+            a2a_agent: Some(&agent.id),
+            ..Default::default()
+        },
+        estimated_input_tokens: 0,
+    };
+    let mut quota_lease = match clients.gateway.quota_tracker().acquire_observed(
+        &quota_policy,
+        &quota_check,
+        clients.gateway.metrics(),
+    ) {
+        Ok(lease) => lease,
+        Err(rej) => {
+            tracing::info!(
+                target: "synapse::tasks",
+                task_id = %record.task_id,
+                policy = %rej.policy,
+                "dispatch: quota denied a human-approved action; rejecting (quota_after_approval)"
+            );
+            apply_and_record(
+                broker,
+                clients,
+                record,
+                UpstreamEvent::QuotaDeniedAfterApproval,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let Some(body) = resume.get("body").cloned() else {
+        apply_and_record(broker, clients, record, UpstreamEvent::UpstreamUnavailable).await;
+        return;
+    };
+    let Ok(outbound_bytes) = serde_json::to_vec(&body) else {
+        apply_and_record(broker, clients, record, UpstreamEvent::UpstreamUnavailable).await;
+        return;
+    };
+    let Ok(url) = reqwest::Url::parse(&agent.endpoint_url) else {
+        apply_and_record(broker, clients, record, UpstreamEvent::UpstreamUnavailable).await;
+        return;
+    };
+
+    let mut req = clients
+        .http
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    req = stamp_identity_headers(req, resume);
+
+    let resp = match req.body(outbound_bytes).send().await {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!(
+                target: "synapse::tasks",
+                task_id = %record.task_id,
+                error = %err,
+                "dispatch: upstream agent unreachable"
+            );
+            quota_lease.record_usage(0, 0.0);
+            apply_and_record(broker, clients, record, UpstreamEvent::UpstreamUnavailable).await;
+            return;
+        }
+    };
+    let status = status_to_reason(resp.status());
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(_) => {
+            quota_lease.record_usage(0, 0.0);
+            apply_and_record(broker, clients, record, UpstreamEvent::UpstreamUnavailable).await;
+            return;
+        }
+    };
+    quota_lease.record_usage(0, 0.0);
+
+    record_dispatch_result(broker, record, status, &bytes).await;
+
+    if !status.is_success() {
+        apply_and_record(broker, clients, record, UpstreamEvent::UpstreamUnavailable).await;
+        return;
+    }
+
+    let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
+    let result = parsed.as_ref().and_then(|v| v.get("result"));
+    match result.map(derive_event_from_envelope) {
+        Some(Some(event)) => {
+            apply_and_record(broker, clients, record, event).await;
+        }
+        // A result with no derivable state: either an artifact-only frame
+        // (still carries the upstream task's own id — a later frame, if one
+        // ever arrives through the ordinary data-plane `apply` call sites
+        // in `a2a_proxy.rs`, still reaches it) or a bare A2A `Message`
+        // reply, which carries no task id at all. The latter means the
+        // interaction genuinely completed — A2A permits `message/send` to
+        // answer with a `Message` instead of a `Task` — and must not leave
+        // this record stuck at `Working` forever: nothing in this crate
+        // reclaims a *leased*, non-terminal task that no further frame will
+        // ever arrive for (the lease reaper, a later milestone, only
+        // reclaims lease-*expired* tasks, not every non-terminal one), so
+        // an orphan here would accumulate without bound and leak
+        // `synapse_a2a_task_active` upward — exactly the failure mode
+        // `a2a_proxy.rs::apply_task_mirroring`'s own `carried_no_task_id`
+        // branch exists to prevent on the live data-plane path, mirrored
+        // here for the same reason.
+        Some(None) => {
+            if extract_upstream_task_id(result.expect("result is Some in this match arm")).is_none()
+            {
+                apply_and_record(
+                    broker,
+                    clients,
+                    record,
+                    UpstreamEvent::Frame(TaskState::Completed),
+                )
+                .await;
+            }
+        }
+        // No JSON-RPC `result` object at all (an `error` envelope, or a
+        // response this worker could not even parse as JSON).
+        None => {
+            apply_and_record(broker, clients, record, UpstreamEvent::UpstreamUnavailable).await;
+        }
+    }
+}
+
+/// A tiny, `Copy`-able stand-in for `reqwest::StatusCode` so the status can
+/// be threaded past the `resp.bytes()` await (which consumes `resp`)
+/// without holding onto the response itself.
+#[derive(Clone, Copy)]
+struct DispatchStatus {
+    code: u16,
+    success: bool,
+}
+
+impl DispatchStatus {
+    fn is_success(self) -> bool {
+        self.success
+    }
+}
+
+fn status_to_reason(status: reqwest::StatusCode) -> DispatchStatus {
+    DispatchStatus {
+        code: status.as_u16(),
+        success: status.is_success(),
+    }
+}
+
+/// Stamps the identity headers Task 14's `handle_approval_park` captured at
+/// park time (`resume.identity`) — the exact `x-synapse-*` headers the
+/// original call would have sent upstream, not whatever happens to be live
+/// now. Mirrors `a2a_proxy.rs::insert_verified_header`'s header set
+/// (`x-request-id`, `x-synapse-tenant`, `x-synapse-workspace`,
+/// `x-synapse-user`, `x-synapse-agent-id`); unlike that function, a missing
+/// or invalid value is simply skipped rather than refused — this call has
+/// no client-facing response to fail on a malformed header.
+fn stamp_identity_headers(
+    mut req: reqwest::RequestBuilder,
+    resume: &Value,
+) -> reqwest::RequestBuilder {
+    let Some(identity) = resume.get("identity") else {
+        return req;
+    };
+    const HEADERS: &[&str] = &[
+        "x-request-id",
+        "x-synapse-tenant",
+        "x-synapse-workspace",
+        "x-synapse-user",
+        "x-synapse-agent-id",
+    ];
+    for name in HEADERS {
+        if let Some(value) = identity
+            .get(*name)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(hv) = reqwest::header::HeaderValue::from_str(value) {
+                req = req.header(*name, hv);
+            }
+        }
+    }
+    req
+}
+
+/// Builds the `RequestCtx` a fresh quota check runs against: the task's own
+/// `tenant` (the store's authoritative value, not whatever the resume
+/// payload's `ctx.tenant` says — the module docs' "re-acquired against the
+/// task's tenant"), with every other attribution field carried over from
+/// the parked request's own captured `ctx` so the quota scope (agent/user
+/// partitions) matches what the original call would have been scoped
+/// against.
+fn build_request_ctx(resume: &Value, record: &TaskRecord) -> RequestCtx {
+    let ctx = resume.get("ctx");
+    let str_field = |key: &str| -> Option<String> {
+        ctx.and_then(|c| c.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    RequestCtx {
+        tenant: Some(record.tenant.clone()),
+        workspace: str_field("workspace").or_else(|| record.workspace.clone()),
+        user: str_field("user").or_else(|| record.user.clone()),
+        agent_id: str_field("agent_id"),
+        scopes: ctx
+            .and_then(|c| c.get("scopes"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        thread: str_field("thread"),
+        message: str_field("message"),
+        user_task_type: str_field("user_task_type"),
+        ai_task_type: str_field("ai_task_type"),
+        request_id: str_field("request_id"),
+    }
+}
+
+/// Appends a diagnostic `"dispatch_result"` event recording this dispatch
+/// attempt's raw upstream response (status plus parsed body, or a base64
+/// fallback when the body is not valid JSON) — operator visibility into
+/// what the resumed call actually got back. Best-effort: a failure to
+/// append is logged and swallowed, exactly like `fire_notify_event` in
+/// `a2a_proxy.rs` — this is observational, never load-bearing for the
+/// task's own state, which `apply_and_record`'s separate call already
+/// durably recorded.
+async fn record_dispatch_result(
+    broker: &TaskBroker,
+    record: &TaskRecord,
+    status: DispatchStatus,
+    body: &bytes::Bytes,
+) {
+    let parsed_body = serde_json::from_slice::<Value>(body)
+        .unwrap_or_else(|_| json!({ "raw_base64": B64.encode(body) }));
+    let event = NewTaskEvent {
+        timestamp: Utc::now(),
+        event_type: DISPATCH_RESULT_EVENT_TYPE.to_string(),
+        details: json!({ "status": status.code, "body": parsed_body }),
+    };
+    if let Err(e) = broker.append_event(&record.task_id, &event).await {
+        tracing::warn!(
+            target: "synapse::tasks",
+            task_id = %record.task_id,
+            error = %e,
+            "failed to record dispatch_result event"
+        );
+    }
+}
+
+/// Applies `event` to `record.task_id` and records the same
+/// `synapse_a2a_task_*` metrics the live data-plane path records for an
+/// equivalent transition (`a2a_proxy.rs::apply_broker_event_and_record_metrics`):
+/// `task_transition`, and — on entering a terminal state —
+/// `task_active_dec`/`task_duration`. Compares state before and after
+/// `TaskBroker::apply` (never the late-frame counter alone — an
+/// `Unparseable` frame is absorbed by a different counter and would
+/// otherwise look like a genuine transition) so a late frame absorbed after
+/// the task already reached a terminal state double-counts nothing.
+///
+/// Returns `None` when `apply` itself failed, or when the transition was
+/// absorbed as a late frame (the task raced to terminal via some other
+/// path) — in both cases nothing was recorded, and the caller must not
+/// treat this as the transition it asked for having happened.
+async fn apply_and_record(
+    broker: &TaskBroker,
+    clients: &DispatchClients,
+    record: &TaskRecord,
+    event: UpstreamEvent,
+) -> Option<synapse_task_store::TaskRecord> {
+    let before = broker
+        .get(&record.task_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|r| r.state);
+    let late_before = broker.late_frame_count();
+    let updated = broker.apply(&record.task_id, event).await.ok()?;
+    if broker.late_frame_count() > late_before {
+        return None;
+    }
+    if before == Some(updated.state) {
+        return Some(updated);
+    }
+
+    let state_label = state_to_str(updated.state);
+    clients
+        .gateway
+        .metrics()
+        .task_transition(&record.agent_id, state_label);
+    if updated.state.is_terminal() {
+        clients.gateway.metrics().task_active_dec(&record.agent_id);
+        let secs = Utc::now()
+            .signed_duration_since(updated.created_at)
+            .to_std()
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        clients
+            .gateway
+            .metrics()
+            .task_duration(&record.agent_id, state_label, secs);
+    }
+    Some(updated)
+}

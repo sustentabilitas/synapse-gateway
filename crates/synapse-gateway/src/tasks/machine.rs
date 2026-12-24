@@ -20,6 +20,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use serde_json::{json, Value};
@@ -27,8 +28,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use synapse_task_store::{
-    NewTaskEvent, ParkedRequest, PushConfig, TaskEvent, TaskRecord, TaskState, TaskStore,
-    TaskStoreError,
+    LeaseClaim, NewTaskEvent, ParkedRequest, PushConfig, TaskEvent, TaskRecord, TaskState,
+    TaskStore, TaskStoreError,
 };
 
 use super::{TaskLimits, TasksMode};
@@ -56,6 +57,18 @@ pub enum UpstreamEvent {
     /// blocks the data plane; absorbed by `apply` as a degraded-marking, not a
     /// state transition.
     Unparseable,
+    /// Task 16: a fresh quota lease, re-acquired against the task's tenant
+    /// immediately before dispatching an approved action, was denied.
+    /// Deliberately a distinct variant from `QuotaDenied` (not reused) so the
+    /// stored `failure_reason` — `"quota_after_approval"` — can never be
+    /// confused with an ordinary pre-admission quota rejection: an operator
+    /// reading the record must see at a glance that a human already approved
+    /// this action and quota still stopped it, not that approval was somehow
+    /// a way around the spend ceiling.
+    QuotaDeniedAfterApproval,
+    /// Task 16: the pending-approval deadline (`SYNAPSE_TASKS_APPROVAL_TTL_SECS`,
+    /// spec §5.5) elapsed before an operator recorded a decision.
+    ApprovalExpired,
 }
 
 impl UpstreamEvent {
@@ -63,12 +76,14 @@ impl UpstreamEvent {
     /// `TaskState` carried by `Frame` does not affect which match arm of
     /// `next_state` fires (the arm only inspects the variant tag), so any value
     /// is representative.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::GuardBlocked,
         Self::QuotaDenied,
         Self::UpstreamUnavailable,
         Self::Frame(TaskState::Working),
         Self::Unparseable,
+        Self::QuotaDeniedAfterApproval,
+        Self::ApprovalExpired,
     ];
 }
 
@@ -100,6 +115,8 @@ pub fn next_state(from: TaskState, ev: &UpstreamEvent) -> Result<TaskState, Tran
         (_, UpstreamEvent::QuotaDenied) => Ok(TaskState::Rejected),
         (_, UpstreamEvent::UpstreamUnavailable) => Ok(TaskState::Failed),
         (_, UpstreamEvent::Frame(to)) => Ok(*to),
+        (_, UpstreamEvent::QuotaDeniedAfterApproval) => Ok(TaskState::Rejected),
+        (_, UpstreamEvent::ApprovalExpired) => Ok(TaskState::Rejected),
     }
 }
 
@@ -111,6 +128,8 @@ fn failure_reason_for(ev: &UpstreamEvent) -> Option<&'static str> {
         UpstreamEvent::GuardBlocked => Some("content_policy"),
         UpstreamEvent::QuotaDenied => Some("quota"),
         UpstreamEvent::UpstreamUnavailable => Some("upstream_unavailable"),
+        UpstreamEvent::QuotaDeniedAfterApproval => Some("quota_after_approval"),
+        UpstreamEvent::ApprovalExpired => Some("approval_expired"),
         UpstreamEvent::Frame(_) | UpstreamEvent::Unparseable => None,
     }
 }
@@ -442,6 +461,25 @@ impl TaskBroker {
         task_id: &str,
     ) -> Result<Option<ParkedRequest>, TaskStoreError> {
         self.store.take_parked(task_id).await
+    }
+
+    /// Claims a lease on a task via the store's compare-and-swap (spec
+    /// §5.7) — a plain passthrough to `TaskStore::claim_lease`, kept on the
+    /// broker for the same reason every other store operation here is.
+    /// Task 16's dispatch worker is the first caller: it is the single
+    /// arbiter that guarantees an approved task is ever dispatched upstream
+    /// by at most one replica. See `TaskStore::claim_lease`'s own docs for
+    /// the exact CAS semantics (`expected: None` asserts "currently
+    /// unleased"; a lost race is `Ok(LeaseClaim::Conflict { .. })`, not an
+    /// error).
+    pub async fn claim_lease(
+        &self,
+        task_id: &str,
+        owner: &str,
+        expected: Option<&str>,
+        ttl: Duration,
+    ) -> Result<LeaseClaim, TaskStoreError> {
+        self.store.claim_lease(task_id, owner, expected, ttl).await
     }
 
     /// Lists tasks for the admin inbox (Task 15, spec §5.5) — a plain

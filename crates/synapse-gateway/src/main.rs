@@ -154,6 +154,11 @@ async fn main() -> Result<()> {
         };
         Arc::new(broker)
     });
+    // Task 16: the resumption worker needs its own clone of the broker —
+    // the one below is moved into `ReloadCoordinator::bootstrap_with_tracer`
+    // — plus the `Gateway`/`A2aRegistry` that coordinator builds, so it is
+    // not actually spawned until after that call (see below).
+    let task_broker_for_dispatch = task_broker.clone();
 
     let k8s_controller = if config.k8s_watch {
         let controller =
@@ -208,6 +213,27 @@ async fn main() -> Result<()> {
         config.admin_addr == AdminAddr::Shared,
         auth,
     );
+
+    // Task 16: resumes approved tasks (claimed via the lease CAS, spec
+    // §5.7) and expires pending approvals past `SYNAPSE_TASKS_APPROVAL_TTL_SECS`
+    // (spec §5.5). Spawned only when a task broker exists at all — the same
+    // zero-change guarantee `TasksMode::Disabled` gives every other
+    // task-aware surface in this crate. Kept alive for the life of this
+    // function (dropping it aborts the sweep loop); there is nothing to
+    // gracefully drain, since the longest a single sweep iteration holds
+    // anything is one bounded upstream HTTP call.
+    let _dispatch_handle = task_broker_for_dispatch.map(|broker| {
+        let clients = synapse::tasks::dispatch::DispatchClients {
+            gateway: Arc::clone(coordinator.gateway()),
+            registry: Arc::clone(coordinator.a2a_registry()),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap_or_default(),
+        };
+        synapse::tasks::dispatch::DispatchWorker::spawn(broker, clients, Duration::from_secs(5))
+    });
 
     let admin_listener_and_app = match (admin_app, &config.admin_addr) {
         (Some(admin_router), AdminAddr::Listen(addr)) => {
