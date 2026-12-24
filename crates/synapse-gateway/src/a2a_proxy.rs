@@ -968,7 +968,7 @@ async fn proxy_a2a_agent(
     // on a denylist (`A2A_QUERY_CONTROL_METHODS`), not an allowlist of
     // task-opening methods: every method this agent serves, `custom/
     // execute` included, is an "action" the operator declared needs a
-    // human, except the three query/control calls that are never
+    // human, except the four query/control calls that are never
     // themselves an action. A guard match's own `approve_scanners` carries
     // no such gate at all — it only ever becomes non-empty for a method
     // whose leaves were actually screened.

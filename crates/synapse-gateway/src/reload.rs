@@ -860,6 +860,7 @@ fn build_candidate_inputs(
     // way the request path does, so an implicit `"default"` pairing is
     // checked identically to an explicit one.
     validate_approve_only_on_a2a(
+        config,
         guardrails.as_ref(),
         routes.effective_policies(),
         embed_routes.effective_policies(),

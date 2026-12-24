@@ -377,7 +377,7 @@ fn check_approve_alongside_unmasked_content_scanners(
 /// scanner definitions rather than assumed:
 ///
 /// - `secrets` (`SecretsScan::new`, `guard/scanners.rs`): every one of its
-///   nine patterns is built through the `secret_pattern` helper, which
+///   eight patterns is built through the `secret_pattern` helper, which
 ///   hardcodes `.with_severity(Severity::Block)`, and `build()` offers no
 ///   severity override for `"secrets"`. So an *unset* action resolves,
 ///   via `effect()`'s severity-driven default, to `Action::Block` for
@@ -428,16 +428,19 @@ fn content_scanner_may_leak_unblocked(s: &ScannerSpec) -> bool {
 /// enumerate, because neither is alias-bound — both resolve to the
 /// literal name `"default"` unconditionally, verified by reading each
 /// call site rather than assumed to share one pattern (fix round 2's own
-/// lesson):
+/// lesson). Both are config-aware: the Gemini check fires only under
+/// `PassthroughModels::Any` (the default is `Routed`, which blocks the
+/// fallback before screening); the Jev check fires only when
+/// `TYPESAFE_API_KEY` is configured (otherwise that lane rejects before
+/// screening).
 /// - The Gemini-native passthrough lane's own fallback
 ///   (`RouteTable::passthrough_policies`): for a model *no route lists at
-///   all*, it returns `["default"]` — reachable for any caller-supplied
-///   model string, needing zero `routes.toml` content, so this is always
-///   in scope, not merely when routes happen to be configured.
+///   all*, it returns `["default"]`, but only under `PassthroughModels::Any`.
 /// - The Jev-native passthrough lane (`server.rs`'s `forward_jev`):
 ///   screens every request via `guard_lane(..., None, GuardLane::Jev,
-///   ...)` — always `None`, never alias-dependent at all.
+///   ...)`, but only when `TYPESAFE_API_KEY` is set.
 pub fn validate_approve_only_on_a2a<'a>(
+    config: &crate::config::Config,
     guardrails: Option<&GuardrailsConfig>,
     chat_routes: impl IntoIterator<Item = (&'a str, &'a str)>,
     embedding_routes: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -454,15 +457,22 @@ pub fn validate_approve_only_on_a2a<'a>(
         embedding_routes,
     )?;
     check_no_approve_ref(cfg, "mcp", "mcp server", mcp_servers)?;
-    check_no_approve_ref(
-        cfg,
-        "passthrough",
-        "passthrough lane",
-        [
-            ("gemini-native (any model no route lists)", "default"),
-            ("jev-native", "default"),
-        ],
-    )?;
+
+    // Gemini passthrough fallback is only reachable under PassthroughModels::Any
+    if config.passthrough_models == crate::config::PassthroughModels::Any {
+        check_no_approve_ref(
+            cfg,
+            "passthrough",
+            "gemini-native (any model no route lists)",
+            [("default", "default")],
+        )?;
+    }
+
+    // Jev passthrough is only reachable when TYPESAFE_API_KEY is configured
+    if config.env.contains_key("TYPESAFE_API_KEY") {
+        check_no_approve_ref(cfg, "passthrough", "jev-native", [("default", "default")])?;
+    }
+
     Ok(())
 }
 
@@ -481,13 +491,19 @@ fn check_no_approve_ref<'a>(
             .iter()
             .find(|s| s.action() == Some(Action::Approve))
         {
+            let remedy = if surface == "passthrough" {
+                format!("rename policy '{policy_name}' to avoid the implicit fallback, or use block/mask/log on '{}'", s.kind())
+            } else {
+                format!(
+                    "use block/mask/log on '{}' or stop naming '{policy_name}' from {surface}",
+                    s.kind()
+                )
+            };
             anyhow::bail!(
                 "{entity_label} '{id}' names policy '{policy_name}' whose scanner '{}' uses \
                  action \"approve\", but {surface} has no approval-parking mechanism (only \
-                 A2A agents do) — use block/mask/log on '{}' or stop naming '{policy_name}' \
-                 from {surface}",
+                 A2A agents do) — {remedy}",
                 s.kind(),
-                s.kind()
             );
         }
     }
@@ -561,6 +577,23 @@ mod tests {
                legs = [{ provider = "vertex", model = "x" }]"#,
         )
         .unwrap()
+    }
+
+    fn test_config() -> crate::config::Config {
+        use std::collections::HashMap;
+        let mut env = HashMap::new();
+        env.insert("SYNAPSE_LISTEN".to_string(), "0.0.0.0:0".to_string());
+        env.insert("SYNAPSE_ADMIN".to_string(), "0.0.0.0:0".to_string());
+        crate::config::Config::from_env_map(&env).unwrap()
+    }
+
+    fn test_config_with_passthrough_any() -> crate::config::Config {
+        use std::collections::HashMap;
+        let mut env = HashMap::new();
+        env.insert("SYNAPSE_LISTEN".to_string(), "0.0.0.0:0".to_string());
+        env.insert("SYNAPSE_ADMIN".to_string(), "0.0.0.0:0".to_string());
+        env.insert("SYNAPSE_PASSTHROUGH_MODELS".to_string(), "any".to_string());
+        crate::config::Config::from_env_map(&env).unwrap()
     }
 
     fn cfg(toml: &str) -> GuardrailsConfig {
@@ -885,6 +918,7 @@ mod tests {
     fn approve_policy_named_by_a_chat_route_fails_boot() {
         let cfg = cfg(APPROVE_POLICY);
         let err = validate_approve_only_on_a2a(
+            &test_config(),
             Some(&cfg),
             [("fast-chat", "default")],
             std::iter::empty(),
@@ -905,6 +939,7 @@ mod tests {
     fn approve_policy_named_by_an_embedding_route_fails_boot() {
         let cfg = cfg(APPROVE_POLICY);
         let err = validate_approve_only_on_a2a(
+            &test_config(),
             Some(&cfg),
             std::iter::empty(),
             [("embed-default", "default")],
@@ -922,6 +957,7 @@ mod tests {
     fn approve_policy_named_by_an_mcp_server_fails_boot() {
         let cfg = cfg(APPROVE_POLICY);
         let err = validate_approve_only_on_a2a(
+            &test_config(),
             Some(&cfg),
             std::iter::empty(),
             std::iter::empty(),
@@ -946,6 +982,7 @@ mod tests {
         // No chat/embedding/mcp refs at all — only A2A would ever name
         // this policy, which is exactly what `Action::Approve` is for.
         assert!(validate_approve_only_on_a2a(
+            &test_config(),
             Some(&approve_cfg),
             std::iter::empty(),
             std::iter::empty(),
@@ -955,6 +992,7 @@ mod tests {
         // A non-approve policy shared across every surface is fine too.
         let plain = cfg("[guardrails.default]\nscanners = [\"secrets\"]");
         assert!(validate_approve_only_on_a2a(
+            &test_config(),
             Some(&plain),
             [("fast-chat", "default")],
             [("embed-default", "default")],
@@ -962,6 +1000,7 @@ mod tests {
         )
         .is_ok());
         assert!(validate_approve_only_on_a2a(
+            &test_config(),
             None,
             std::iter::empty(),
             std::iter::empty(),
@@ -980,6 +1019,7 @@ mod tests {
     fn approve_policy_named_default_fails_boot_via_constant_passthrough_fallback_alone() {
         let cfg = cfg(APPROVE_POLICY);
         let err = validate_approve_only_on_a2a(
+            &test_config_with_passthrough_any(),
             Some(&cfg),
             std::iter::empty(),
             std::iter::empty(),
