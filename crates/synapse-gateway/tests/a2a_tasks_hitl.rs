@@ -3226,10 +3226,19 @@ async fn expiry_apply_failure_re_parks_rather_than_losing_the_request() {
         registry: registry.clone(),
         http: reqwest::Client::new(),
     };
-    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
+    let handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
 
     // Several sweep ticks for the (failing) expiry attempt to run.
     tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Minor 1 (fix round 2): stop the sweep before asserting. The TTL (20ms)
+    // is permanently expired while the sweep keeps ticking at 10ms, so every
+    // tick re-enters `take_parked -> apply(fail) -> re_park`; this test's own
+    // `take_parked` below could otherwise land inside the worker's own
+    // unparked window (three store round-trips wide) and flakily observe
+    // `None` in the one test whose whole point is that the row is never
+    // missing.
+    handle.stop();
 
     let record = failing_store.get(&task_id).await.unwrap().unwrap();
     assert_eq!(
@@ -3242,6 +3251,468 @@ async fn expiry_apply_failure_re_parks_rather_than_losing_the_request() {
         reparked.is_some(),
         "a failed expiry apply must re-park the original request, not lose it"
     );
+}
+
+/// A `TaskStore` decorator for Minor 6 (fix round 2): deterministically
+/// reproduces the *other* reason `apply_and_record` can return `None` in
+/// `maybe_expire` — not a store error (Important 3's `FailTransitionStore`
+/// above), but the task having already raced to a terminal state via some
+/// other path, which `TaskBroker::apply` correctly absorbs as a late frame
+/// rather than erroring. Immediately after delegating `take_parked` for the
+/// target task to `inner` (so the parked row is genuinely consumed, as in
+/// production), it drives that same task straight to `Completed` through
+/// the broker — simulating a concurrent resolution landing in the exact
+/// window `maybe_expire`'s own module docs describe ("if an operator's
+/// decision landed in the window between this sweep's `list` snapshot and
+/// this call") — before `maybe_expire`'s own `apply_and_record
+/// (ApprovalExpired)` call ever runs, so that call is absorbed as a late
+/// frame, not failed.
+///
+/// `park` is also instrumented: it records whether it was ever invoked
+/// while the task was already terminal — exactly the spurious,
+/// store-refused re-park (`TaskStoreError::TerminalState`, `sqlite.rs`'s
+/// own `WHERE state NOT IN (...)` guard on `park`) the old code triggered
+/// whenever it could not tell a late frame apart from a genuine apply
+/// failure, producing a "may now require manual intervention" warning for
+/// a task that had in fact resolved correctly.
+struct RacesToTerminalBeforeExpiryApply {
+    inner: Arc<dyn TaskStore>,
+    target_task_id: OnceLock<String>,
+    broker_back_ref: OnceLock<Arc<TaskBroker>>,
+    fired: AtomicBool,
+    park_attempted_while_terminal: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl TaskStore for RacesToTerminalBeforeExpiryApply {
+    async fn create(&self, record: &TaskRecord) -> Result<(), TaskStoreError> {
+        self.inner.create(record).await
+    }
+    async fn get(&self, task_id: &str) -> Result<Option<TaskRecord>, TaskStoreError> {
+        self.inner.get(task_id).await
+    }
+    async fn transition(
+        &self,
+        task_id: &str,
+        to: TaskState,
+        reason: Option<&str>,
+    ) -> Result<TaskRecord, TaskStoreError> {
+        self.inner.transition(task_id, to, reason).await
+    }
+    async fn mark_degraded(&self, task_id: &str) -> Result<TaskRecord, TaskStoreError> {
+        self.inner.mark_degraded(task_id).await
+    }
+    async fn append_event(
+        &self,
+        task_id: &str,
+        event: &NewTaskEvent,
+    ) -> Result<u64, TaskStoreError> {
+        self.inner.append_event(task_id, event).await
+    }
+    async fn read_events(
+        &self,
+        task_id: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<TaskEvent>, TaskStoreError> {
+        self.inner.read_events(task_id, after_seq, limit).await
+    }
+    async fn claim_lease(
+        &self,
+        task_id: &str,
+        owner: &str,
+        expected: Option<&str>,
+        ttl: Duration,
+    ) -> Result<LeaseClaim, TaskStoreError> {
+        self.inner.claim_lease(task_id, owner, expected, ttl).await
+    }
+    async fn heartbeat(
+        &self,
+        task_id: &str,
+        owner: &str,
+        ttl: Duration,
+    ) -> Result<(), TaskStoreError> {
+        self.inner.heartbeat(task_id, owner, ttl).await
+    }
+    async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
+        self.inner.expired_leases(limit).await
+    }
+    async fn park(&self, task_id: &str, request: &ParkedRequest) -> Result<(), TaskStoreError> {
+        if let Ok(Some(current)) = self.inner.get(task_id).await {
+            if current.state.is_terminal() {
+                self.park_attempted_while_terminal
+                    .store(true, Ordering::SeqCst);
+            }
+        }
+        self.inner.park(task_id, request).await
+    }
+    async fn take_parked(&self, task_id: &str) -> Result<Option<ParkedRequest>, TaskStoreError> {
+        let taken = self.inner.take_parked(task_id).await?;
+        let is_target = self.target_task_id.get().is_some_and(|id| id == task_id);
+        if is_target && !self.fired.swap(true, Ordering::SeqCst) {
+            if let Some(broker) = self.broker_back_ref.get() {
+                let _ = broker
+                    .apply(task_id, UpstreamEvent::Frame(TaskState::Completed))
+                    .await;
+            }
+        }
+        Ok(taken)
+    }
+    async fn list(&self, filter: &TaskListFilter) -> Result<Vec<TaskListRow>, TaskStoreError> {
+        self.inner.list(filter).await
+    }
+    async fn set_push_config(&self, task_id: &str, cfg: &PushConfig) -> Result<(), TaskStoreError> {
+        self.inner.set_push_config(task_id, cfg).await
+    }
+    async fn push_configs(&self, task_id: &str) -> Result<Vec<PushConfig>, TaskStoreError> {
+        self.inner.push_configs(task_id).await
+    }
+    async fn delete_push_config(
+        &self,
+        task_id: &str,
+        config_id: &str,
+    ) -> Result<bool, TaskStoreError> {
+        self.inner.delete_push_config(task_id, config_id).await
+    }
+    async fn add_usage(
+        &self,
+        task_id: &str,
+        input: u64,
+        output: u64,
+        cost_usd: f64,
+    ) -> Result<(), TaskStoreError> {
+        self.inner.add_usage(task_id, input, output, cost_usd).await
+    }
+    async fn set_upstream_task_id(
+        &self,
+        task_id: &str,
+        upstream_task_id: &str,
+    ) -> Result<(), TaskStoreError> {
+        self.inner
+            .set_upstream_task_id(task_id, upstream_task_id)
+            .await
+    }
+    fn supports_broker_mode(&self) -> bool {
+        self.inner.supports_broker_mode()
+    }
+    fn backend_name(&self) -> &'static str {
+        "races-to-terminal-before-expiry-apply-test-double"
+    }
+}
+
+/// Minor 6 (fix round 2): `apply_and_record` returns `None` both when
+/// `apply` fails (Important 3, above) and when the transition was absorbed
+/// as a late frame — the task had already raced to a terminal state via
+/// some other path, which resolved it correctly. The old code treated both
+/// identically (`re_park` unconditionally), producing a spurious,
+/// store-refused re-park attempt and its "may now require manual
+/// intervention" warning for a task that needed no intervention at all.
+///
+/// RED evidence: reverting the fix (calling `re_park` unconditionally
+/// again, as round 1 did) makes `RacesToTerminalBeforeExpiryApply::park`
+/// observe a call while the task is already `Completed`
+/// (`park_attempted_while_terminal` flips to `true`) — exactly the
+/// store-refused call this fix must prevent.
+#[tokio::test]
+async fn late_frame_during_expiry_does_not_trigger_a_spurious_re_park() {
+    let sqlite_store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let decorated: Arc<RacesToTerminalBeforeExpiryApply> =
+        Arc::new(RacesToTerminalBeforeExpiryApply {
+            inner: sqlite_store.clone(),
+            target_task_id: OnceLock::new(),
+            broker_back_ref: OnceLock::new(),
+            fired: AtomicBool::new(false),
+            park_attempted_while_terminal: AtomicBool::new(false),
+        });
+    let store: Arc<dyn TaskStore> = decorated.clone();
+    let limits = TaskLimits {
+        approval_ttl: Duration::from_millis(20),
+        ..TaskLimits::default()
+    };
+    let (gw, broker) =
+        build_gateway_for_dispatch_with_store(store.clone(), APPROVE_GUARDRAILS, limits).await;
+    assert!(decorated.broker_back_ref.set(broker.clone()).is_ok());
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", "http://127.0.0.1:1");
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    let task_id = park_task(app.clone(), "worker", "tenant-a").await;
+    assert!(decorated.target_task_id.set(task_id.clone()).is_ok());
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
+
+    let after = wait_for_task_state(&store, &task_id, TaskState::is_terminal).await;
+    handle.stop();
+
+    assert_eq!(
+        after.state,
+        TaskState::Completed,
+        "the concurrent resolution must win, not be reverted by the expiry sweep: {after:?}"
+    );
+    assert!(
+        !decorated
+            .park_attempted_while_terminal
+            .load(Ordering::SeqCst),
+        "a late-frame None must never trigger a re-park attempt on an already-terminal task"
+    );
+    assert!(
+        store.take_parked(&task_id).await.unwrap().is_none(),
+        "nothing must ever be (re-)parked for a task that resolved to a terminal state"
+    );
+}
+
+/// A `TaskStore` decorator for Important 1 (fix round 2): `transition` fails
+/// exactly once for a chosen task (then recovers, like `FailTransitionStore`
+/// but transient rather than permanent), reproducing the exact condition
+/// `dispatch_approved`'s `apply_and_record(Frame(Working))` call can hit
+/// after winning the lease. `claim_lease` is otherwise a faithful
+/// passthrough — a lease, once claimed, is never released by anything in
+/// this crate (Ruling E; that is Task 17's) — *except* while
+/// `simulate_future_lease_release` has been armed by the test: then an
+/// `expected: None` claim (exactly what `dispatch_approved` always passes)
+/// is rewritten to `expected: Some(current_owner)` against the real store,
+/// a legitimate CAS the existing `claim_lease` API already supports
+/// (lease renewal/transfer), rather than a new release primitive. This
+/// purely-test-side simulation stands in for the lease-reclaim mechanism
+/// Task 17 will eventually add, so this test can isolate and verify only
+/// the marker-ordering fix Important 1 is about, independent of that
+/// already-acknowledged, separately-scoped gap (round 1's Critical 1
+/// report: "a task that needs a *second* dispatch after already having one
+/// lease claimed on it stays stuck until Task 17").
+struct TransitionFailsOnceThenRecoversStore {
+    inner: Arc<dyn TaskStore>,
+    target_task_id: OnceLock<String>,
+    fired: AtomicBool,
+    simulate_future_lease_release: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl TaskStore for TransitionFailsOnceThenRecoversStore {
+    async fn create(&self, record: &TaskRecord) -> Result<(), TaskStoreError> {
+        self.inner.create(record).await
+    }
+    async fn get(&self, task_id: &str) -> Result<Option<TaskRecord>, TaskStoreError> {
+        self.inner.get(task_id).await
+    }
+    async fn transition(
+        &self,
+        task_id: &str,
+        to: TaskState,
+        reason: Option<&str>,
+    ) -> Result<TaskRecord, TaskStoreError> {
+        let is_target = self.target_task_id.get().is_some_and(|id| id == task_id);
+        match is_target && !self.fired.swap(true, Ordering::SeqCst) {
+            true => Err(TaskStoreError::Backend(
+                "injected one-shot transition failure".into(),
+            )),
+            false => self.inner.transition(task_id, to, reason).await,
+        }
+    }
+    async fn mark_degraded(&self, task_id: &str) -> Result<TaskRecord, TaskStoreError> {
+        self.inner.mark_degraded(task_id).await
+    }
+    async fn append_event(
+        &self,
+        task_id: &str,
+        event: &NewTaskEvent,
+    ) -> Result<u64, TaskStoreError> {
+        self.inner.append_event(task_id, event).await
+    }
+    async fn read_events(
+        &self,
+        task_id: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<TaskEvent>, TaskStoreError> {
+        self.inner.read_events(task_id, after_seq, limit).await
+    }
+    async fn claim_lease(
+        &self,
+        task_id: &str,
+        owner: &str,
+        expected: Option<&str>,
+        ttl: Duration,
+    ) -> Result<LeaseClaim, TaskStoreError> {
+        match (
+            expected,
+            self.simulate_future_lease_release.load(Ordering::SeqCst),
+        ) {
+            (None, true) => match self.inner.get(task_id).await? {
+                None => Err(TaskStoreError::NotFound),
+                Some(current) => {
+                    self.inner
+                        .claim_lease(task_id, owner, current.lease_owner.as_deref(), ttl)
+                        .await
+                }
+            },
+            _ => self.inner.claim_lease(task_id, owner, expected, ttl).await,
+        }
+    }
+    async fn heartbeat(
+        &self,
+        task_id: &str,
+        owner: &str,
+        ttl: Duration,
+    ) -> Result<(), TaskStoreError> {
+        self.inner.heartbeat(task_id, owner, ttl).await
+    }
+    async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
+        self.inner.expired_leases(limit).await
+    }
+    async fn park(&self, task_id: &str, request: &ParkedRequest) -> Result<(), TaskStoreError> {
+        self.inner.park(task_id, request).await
+    }
+    async fn take_parked(&self, task_id: &str) -> Result<Option<ParkedRequest>, TaskStoreError> {
+        self.inner.take_parked(task_id).await
+    }
+    async fn list(&self, filter: &TaskListFilter) -> Result<Vec<TaskListRow>, TaskStoreError> {
+        self.inner.list(filter).await
+    }
+    async fn set_push_config(&self, task_id: &str, cfg: &PushConfig) -> Result<(), TaskStoreError> {
+        self.inner.set_push_config(task_id, cfg).await
+    }
+    async fn push_configs(&self, task_id: &str) -> Result<Vec<PushConfig>, TaskStoreError> {
+        self.inner.push_configs(task_id).await
+    }
+    async fn delete_push_config(
+        &self,
+        task_id: &str,
+        config_id: &str,
+    ) -> Result<bool, TaskStoreError> {
+        self.inner.delete_push_config(task_id, config_id).await
+    }
+    async fn add_usage(
+        &self,
+        task_id: &str,
+        input: u64,
+        output: u64,
+        cost_usd: f64,
+    ) -> Result<(), TaskStoreError> {
+        self.inner.add_usage(task_id, input, output, cost_usd).await
+    }
+    async fn set_upstream_task_id(
+        &self,
+        task_id: &str,
+        upstream_task_id: &str,
+    ) -> Result<(), TaskStoreError> {
+        self.inner
+            .set_upstream_task_id(task_id, upstream_task_id)
+            .await
+    }
+    fn supports_broker_mode(&self) -> bool {
+        self.inner.supports_broker_mode()
+    }
+    fn backend_name(&self) -> &'static str {
+        "transition-fails-once-test-double"
+    }
+}
+
+/// Important 1 (fix round 2): `dispatch_approved` used to append the
+/// `task_dispatched` marker *before* confirming the `InputRequired ->
+/// Working` transition had actually committed — so a store error on that
+/// transition (exactly what `TransitionFailsOnceThenRecoversStore` injects)
+/// left the marker durably written anyway. From that moment,
+/// `pending_approval`'s seq filter (`task_dispatched` seq now exceeding
+/// `task_approved` seq) made the approval permanently unrecoverable: it
+/// would never dispatch, never expire (`parked == None`), and never reach
+/// a terminal state — not even once the transient store failure clears, and
+/// (per the finding) not even once a future lease-reclaim mechanism
+/// (Task 17) lets the task be re-claimed, because the marker itself — not
+/// only the lease — was what blocked it.
+///
+/// RED evidence: reverting the fix (restoring the marker-append block to
+/// its round 1 position, before `apply_and_record`) makes this test hang
+/// at `wait_for_requests`/`wait_for_task_state` — the task never reaches
+/// `Working` and upstream is never called, because the marker burned on the
+/// failing attempt permanently blocks `pending_approval` even after this
+/// test's own simulated lease-release lets the lease be re-claimed.
+#[tokio::test]
+async fn failed_transition_does_not_burn_the_dispatched_marker_so_recovery_still_dispatches() {
+    let upstream = MockServer::start().await;
+    mount_message_send_working(&upstream).await;
+
+    let sqlite_store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let decorated: Arc<TransitionFailsOnceThenRecoversStore> =
+        Arc::new(TransitionFailsOnceThenRecoversStore {
+            inner: sqlite_store.clone(),
+            target_task_id: OnceLock::new(),
+            fired: AtomicBool::new(false),
+            simulate_future_lease_release: AtomicBool::new(false),
+        });
+    let store: Arc<dyn TaskStore> = decorated.clone();
+    let (gw, broker) = build_gateway_for_dispatch_with_store(
+        store.clone(),
+        APPROVE_GUARDRAILS,
+        TaskLimits::default(),
+    )
+    .await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    // A genuine approval, via the real `approve` route.
+    let task_id = park_task(app.clone(), "worker", "tenant-a").await;
+    assert!(decorated.target_task_id.set(task_id.clone()).is_ok());
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "tenant-a",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
+
+    // Let the first sweep tick win the lease and hit the injected transition
+    // failure. The task must stay `InputRequired`, and — the actual
+    // Important 1 invariant — no `task_dispatched` marker must have been
+    // written for this failed attempt.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mid = store.get(&task_id).await.unwrap().unwrap();
+    assert_eq!(
+        mid.state,
+        TaskState::InputRequired,
+        "the failed transition must not leave the task anywhere but InputRequired: {mid:?}"
+    );
+    assert!(
+        mid.lease_owner.is_some(),
+        "the lease CAS must have been won before the transition failed: {mid:?}"
+    );
+    let events_after_failure = store.read_events(&task_id, 0, 100).await.unwrap();
+    assert!(
+        !events_after_failure
+            .iter()
+            .any(|e| e.event_type == "task_dispatched"),
+        "a failed transition must not burn the task_dispatched marker: {events_after_failure:?}"
+    );
+
+    // Simulate the lease-reclaim mechanism Task 17 will eventually add
+    // (see the struct's own docs) so this test can observe the fix's real
+    // end-to-end effect — the approval dispatching once the task is
+    // reachable again — without this round adding any such mechanism
+    // itself.
+    decorated
+        .simulate_future_lease_release
+        .store(true, Ordering::SeqCst);
+
+    let after = wait_for_task_state(&store, &task_id, |s| s == TaskState::Working).await;
+    assert_eq!(after.state, TaskState::Working, "{after:?}");
+    wait_for_requests(&upstream, 1).await;
 }
 
 /// A `TaskStore` decorator that deterministically reproduces the exact race
@@ -3460,23 +3931,42 @@ async fn concurrent_late_frame_on_another_task_does_not_abort_a_successful_dispa
     assert_eq!(after.state, TaskState::Working, "{after:?}");
 }
 
+/// Mirrors `a2a_proxy::MAX_PARKED_BODY_BYTES` (1 MiB), which is `pub(crate)`
+/// and so unreachable from this external integration-test crate (fix round
+/// 2, Minor 2: re-derived here rather than widened for test-only reuse).
+const MAX_PARKED_BODY_BYTES_FOR_TEST: usize = 1024 * 1024;
+
 /// Important 6: `record_dispatch_result` embedded the whole parsed upstream
 /// body in `details`, with no response-size limit on the HTTP client that
 /// receives it. Mounts a reply over `MAX_PARKED_BODY_BYTES` (1 MiB) and
 /// asserts the recorded `dispatch_result` event itself stays bounded,
 /// never embedding the oversized body whole.
+///
+/// Fix round 2, Minor 2: the original assertion (`encoded_len < 2 * 1024 *
+/// 1024` against this same 2 MiB reply) didn't pin the cap at all — fix
+/// round 1's own report measured the *uncapped* recording of this exact
+/// reply at 2097268 bytes, under the 2 MiB bound by sheer JSON overhead
+/// alone, so that assertion would have passed with a cap anywhere below
+/// ~2 MiB, including effectively no cap. Asserts against the real constant
+/// plus a small encoding-overhead margin instead, and pins the truncation
+/// shape (`truncated`, `original_len`) rather than only a byte count.
 #[tokio::test]
 async fn oversized_upstream_reply_is_capped_in_the_dispatch_result_event() {
     let upstream = MockServer::start().await;
     let huge = "x".repeat(2 * 1024 * 1024);
+    let response_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": { "id": "upstream-1", "status": { "state": "completed" }, "junk": huge }
+    });
+    // The exact wire length of the reply above — not a guessed "2 MiB", since
+    // the surrounding JSON-RPC envelope adds a few dozen bytes on top of the
+    // 2 MiB `junk` string itself.
+    let expected_original_len = serde_json::to_vec(&response_body).unwrap().len();
     Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path("/a2a"))
         .and(MethodIs("message/send"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "result": { "id": "upstream-1", "status": { "state": "completed" }, "junk": huge }
-        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response_body))
         .mount(&upstream)
         .await;
 
@@ -3511,26 +4001,53 @@ async fn oversized_upstream_reply_is_capped_in_the_dispatch_result_event() {
         .find(|e| e.event_type == "dispatch_result")
         .expect("dispatch must still record a dispatch_result event for an oversized reply");
     let encoded_len = serde_json::to_vec(&dispatch_result.details).unwrap().len();
+    // The cap is enforced on the *raw* prefix (`MAX_PARKED_BODY_BYTES`), but
+    // that prefix is then base64-encoded into `body_prefix_base64` — a ~4/3
+    // expansion — before being embedded in `details`, so the bound here
+    // must account for that encoding, not just a flat JSON-overhead margin.
+    let max_encoded_prefix_len = base64::engine::general_purpose::STANDARD
+        .encode(vec![0u8; MAX_PARKED_BODY_BYTES_FOR_TEST])
+        .len();
     assert!(
-        encoded_len < 2 * 1024 * 1024,
-        "an oversized upstream reply must not be embedded whole in the event log: \
+        encoded_len <= max_encoded_prefix_len + 4096,
+        "an oversized upstream reply must be capped at MAX_PARKED_BODY_BYTES (base64-encoded) \
+         plus a small JSON-overhead margin, not merely under the 2 MiB reply size: \
          {encoded_len} bytes"
+    );
+    assert_eq!(
+        dispatch_result.details["truncated"], true,
+        "{:?}",
+        dispatch_result.details
+    );
+    assert_eq!(
+        dispatch_result.details["original_len"], expected_original_len,
+        "{:?}",
+        dispatch_result.details
     );
 }
 
-/// Minor 9: `build_request_ctx` set `agent_id` only from `resume.ctx.
-/// agent_id`, with no fallback to `record.agent_id`, unlike `workspace`/
-/// `user` immediately above it — a quota rule scoped on `QuotaScope::Agent`
-/// (which partitions on exactly this field) would see `None` and bucket
-/// the re-check under `"_anonymous"`, the same bucket the original,
-/// unrelated admission request also fell into (neither call in this test
-/// ever sends `x-synapse-agent-id`), rather than under this task's own
-/// agent. Proven by partition collision: a `requests_per_minute = 1` rule
-/// scoped by agent is exhausted by the original parking call's own
-/// admission; without the fallback, the dispatch's re-check collides with
-/// that same `"_anonymous"` bucket and is wrongly denied.
+/// Fix round 2, Minor 5 (Ruling F): round 1's Minor 9 added a fallback from
+/// `resume.ctx.agent_id` to `record.agent_id` in `build_request_ctx`, "for
+/// consistency with `workspace`/`user` immediately above it". That finding
+/// was wrong and the fallback has been reverted — `record.agent_id` is the
+/// registered **target** A2A agent, not the same namespace as
+/// `resume.ctx.agent_id` (the caller's own `x-synapse-agent-id`), unlike
+/// `workspace`/`user`, which genuinely are the same namespace as their
+/// `record` counterparts.
+///
+/// This test used to assert the fallback's own effect (the dispatch
+/// succeeding by bucketing under the target agent, `"worker"`, rather than
+/// under the admission's own `"_anonymous"` bucket). It now guards against
+/// that fallback reappearing: admission and the post-approval re-check must
+/// stay bound to the *same* quota bucket (both `"_anonymous"`, since
+/// neither call in this test ever sends `x-synapse-agent-id`), so the
+/// re-check correctly collides with the bucket the admission itself already
+/// exhausted and is denied — exactly the quota-pairing guarantee
+/// `quota_denial_after_approval_rejects_without_bypassing` proves for
+/// `scope_by = "tenant"`, here proven for `scope_by = "agent"` specifically
+/// because that is the scope the reverted fallback would have broken.
 #[tokio::test]
-async fn agent_id_falls_back_to_the_task_s_own_agent_for_quota_scoping() {
+async fn agent_id_has_no_fallback_so_admission_and_recheck_share_one_quota_bucket() {
     let upstream = MockServer::start().await;
     mount_message_send_working(&upstream).await;
 
@@ -3579,16 +4096,21 @@ async fn agent_id_falls_back_to_the_task_s_own_agent_for_quota_scoping() {
     };
     let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
 
-    let after = wait_for_task_state(&store, &task_id, |s| {
-        s == TaskState::Working || s.is_terminal()
-    })
-    .await;
+    let after = wait_for_task_state(&store, &task_id, TaskState::is_terminal).await;
     assert_eq!(
         after.state,
-        TaskState::Working,
-        "the fresh quota re-check must scope to this task's own agent (\"worker\"), not fall \
-         back to the \"_anonymous\" bucket the original parking admission already exhausted: \
-         {after:?}"
+        TaskState::Rejected,
+        "with no fallback, the re-check stays scoped to the caller's own namespace \
+         (\"_anonymous\" here) and must share — not escape — the bucket the original \
+         admission already exhausted: {after:?}"
     );
-    wait_for_requests(&upstream, 1).await;
+    assert_eq!(
+        after.failure_reason.as_deref(),
+        Some("quota_after_approval"),
+        "{after:?}"
+    );
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "a correctly paired quota denial must never reach upstream"
+    );
 }
