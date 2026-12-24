@@ -23,7 +23,7 @@ use futures::future::BoxFuture;
 use futures::{Stream, StreamExt};
 use serde_json::{json, Map, Value};
 use synapse_a2a::{is_valid_agent_id, A2aRegistry};
-use synapse_task_store::TaskState;
+use synapse_task_store::{ParkedRequest, TaskState};
 
 use crate::error::GatewayError;
 use crate::extensions::{ExtensionRequest, ExtensionSurface, ExtensionTarget, ExtensionVerdict};
@@ -40,6 +40,12 @@ use crate::tasks::rewrite::{extract_upstream_task_id, rewrite_inbound, rewrite_o
 
 /// Maximum request and unary response body size (`16 MiB`).
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum size of a request parked for approval (Task 14, spec §5.5):
+/// `1 MiB`, far below `MAX_BODY_BYTES` — an approval-gated action payload is
+/// not a bulk upload. A body over this cap is refused with `-32001`, never
+/// silently truncated: a resumption worker (Task 16) must never replay a
+/// request it was never shown as truncated.
+const MAX_PARKED_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum buffered size of a single SSE frame (`4 MiB`).
 const MAX_SSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Slice granularity when feeding incoming network chunks into the SSE buffer.
@@ -793,6 +799,14 @@ async fn proxy_a2a_agent(
     // that block has (maybe) minted one, rather than silently dropping the
     // notify for exactly the first-turn case it matters most for.
     let mut pending_notify: Option<Vec<String>> = None;
+    // `Action::Approve` (Task 14, spec §5.5): names of scanners whose match
+    // wants the request parked for human approval instead of forwarded.
+    // Unlike `pending_notify`, this never needs a deferral slot of its own —
+    // the park check below runs *after* Mirror-mode task creation, by which
+    // point a task exists whenever one ever will for this request. Every
+    // non-`Ok` arm of the match below returns, so this is always assigned
+    // by the time it is read after the match.
+    let approve_scanners: Vec<String>;
 
     let input_masked = match guard_decision {
         Ok(d) => {
@@ -814,6 +828,7 @@ async fn proxy_a2a_agent(
                     _ => pending_notify = Some(d.notify_scanners.clone()),
                 }
             }
+            approve_scanners = d.approve_scanners;
             d.masked
         }
         Err(GatewayError::ContentBlocked {
@@ -911,6 +926,64 @@ async fn proxy_a2a_agent(
     if let Some(scanners) = pending_notify {
         if let (Some(task), Some(broker)) = (telemetry.task(), state.gateway.task_broker.as_ref()) {
             fire_notify_event(broker, &task.synapse_id, policy, &scanners).await;
+        }
+    }
+
+    // `Action::Approve` (Task 14, spec §5.5) and the CRD's own
+    // `requiresApproval` flag: either source means this request must be
+    // parked in `InputRequired` with an approval artifact instead of ever
+    // reaching upstream — the blocking half of human-in-the-loop, unlike
+    // `Notify`'s forward-unchanged behaviour above. Gated on `method`
+    // carrying task semantics for the CRD flag (the same check Mirror-mode
+    // task creation above uses): `tasks/get`/`tasks/cancel` are queries or
+    // control calls, never themselves an "action" to approve. A guard
+    // match's own `approve_scanners` carries no such gate — it only ever
+    // becomes non-empty for a method whose leaves were actually screened.
+    let approval_reason: Option<(&'static str, Vec<String>)> = if !approve_scanners.is_empty() {
+        Some(("guard_match", approve_scanners))
+    } else if agent.requires_approval
+        && (method == "message/send" || STREAM_OPENING_METHODS.contains(&method.as_str()))
+    {
+        Some(("agent_requires_approval", Vec::new()))
+    } else {
+        None
+    };
+
+    if let Some((reason, scanners)) = approval_reason {
+        match (telemetry.task(), state.gateway.task_broker.as_ref()) {
+            (Some(task), Some(broker)) => {
+                return handle_approval_park(
+                    &telemetry,
+                    broker,
+                    &task.synapse_id,
+                    policy,
+                    reason,
+                    &scanners,
+                    rpc_id,
+                    Value::Object(obj),
+                    wants_stream,
+                    initial_mode,
+                )
+                .await;
+            }
+            // No task to park against — no task store configured
+            // (`TasksMode::Disabled`), or this method carries no task
+            // semantics at all (a custom method a guard match can still
+            // fire on). Approval cannot be honoured without somewhere
+            // durable to park, so this degrades to forwarding the request
+            // exactly as it would have before Task 14 — the same
+            // zero-change-when-disabled guarantee every other task-aware
+            // path in this handler keeps.
+            _ => {
+                tracing::warn!(
+                    target: "synapse::guard",
+                    agent = %id,
+                    method = %method,
+                    reason,
+                    "approval required but no task is available to park against; \
+                     forwarding without an approval gate"
+                );
+            }
         }
     }
 
@@ -1895,6 +1968,190 @@ async fn fire_notify_event(broker: &TaskBroker, task_id: &str, policy: &str, sca
     }
 }
 
+/// Parks `body` for human approval instead of ever forwarding it upstream
+/// (Task 14, spec §5.5). `reason` is `"guard_match"` (a configured
+/// action-risk scanner's `action = "approve"` matched; `scanners` names the
+/// matches) or `"agent_requires_approval"` (the agent's own
+/// `SynapseA2aAgent.spec.requiresApproval`; `scanners` is empty — there is
+/// no scanner to name).
+///
+/// The parked payload — `body` (the full inbound JSON-RPC object), the
+/// resolved `RequestCtx`, and the stamped `x-synapse-*` identity this call
+/// would otherwise have sent upstream (spec §5.5) — is capped at
+/// `MAX_PARKED_BODY_BYTES` and refused outright, never truncated, when it
+/// would exceed that. `TaskBroker::park` is atomic with the move to
+/// `InputRequired` (store guarantee 5), so a client that gets `200`/one SSE
+/// frame back from this function is guaranteed the park already happened
+/// durably — never merely in this process's memory.
+///
+/// Resolution (the admin routes that record an approve/reject decision) is
+/// Task 15 and resumption (replaying the parked body upstream) is Task 16;
+/// this function only ever parks.
+#[allow(clippy::too_many_arguments)]
+async fn handle_approval_park(
+    telemetry: &A2aTelemetryCtx<'_>,
+    broker: &TaskBroker,
+    task_id: &str,
+    policy: &str,
+    reason: &'static str,
+    scanners: &[String],
+    rpc_id: Value,
+    body: Value,
+    wants_stream: bool,
+    initial_mode: &'static str,
+) -> Response {
+    let ctx = telemetry.ctx;
+    let request_id = telemetry.request_id;
+    let tenant = telemetry.tenant;
+    let agent_id = telemetry.agent_id;
+
+    let data = json!({
+        "body": body,
+        "ctx": {
+            "tenant": ctx.tenant,
+            "workspace": ctx.workspace,
+            "user": ctx.user,
+            "agent_id": ctx.agent_id,
+            "scopes": ctx.scopes,
+            "thread": ctx.thread,
+            "message": ctx.message,
+            "user_task_type": ctx.user_task_type,
+            "ai_task_type": ctx.ai_task_type,
+            "request_id": ctx.request_id,
+        },
+        // The `x-synapse-*` headers this call would have stamped on the
+        // upstream request (see the real forwarding path's own
+        // `insert_verified_header` calls below) — captured here so a later
+        // resumption (Task 16) can replay the exact identity this request
+        // carried, not whatever happens to be live when it resumes.
+        "identity": {
+            "x-request-id": request_id,
+            "x-synapse-tenant": tenant,
+            "x-synapse-workspace": ctx.workspace,
+            "x-synapse-user": ctx.user,
+            "x-synapse-agent-id": ctx.agent_id,
+        },
+        "agent_id": agent_id,
+        "policy": policy,
+        "reason": reason,
+        "scanners": scanners,
+        "created_at": chrono::Utc::now().to_rfc3339(),
+    });
+
+    let encoded_len = serde_json::to_vec(&data)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX);
+    if encoded_len > MAX_PARKED_BODY_BYTES {
+        telemetry
+            .record(initial_mode, "bad_request", "bad_request")
+            .await;
+        return jsonrpc_error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            rpc_id,
+            -32001,
+            "Request body too large to park for approval (max 1 MiB)",
+            Some(json!({
+                "type": "approval_payload_too_large",
+                "max_bytes": MAX_PARKED_BODY_BYTES,
+            })),
+            None,
+        );
+    }
+
+    let parked = ParkedRequest {
+        request_id: request_id.to_string(),
+        data,
+    };
+    if let Err(e) = broker.park(task_id, &parked).await {
+        tracing::warn!(
+            target: "synapse::tasks",
+            task_id,
+            error = %e,
+            "failed to park request for approval"
+        );
+        telemetry
+            .record(initial_mode, "bad_request", "park_failed")
+            .await;
+        return jsonrpc_error_response(
+            StatusCode::BAD_REQUEST,
+            request_id,
+            rpc_id,
+            -32001,
+            "Task could not be parked for approval",
+            None,
+            None,
+        );
+    }
+    telemetry
+        .gateway
+        .metrics
+        .task_transition(agent_id, "input-required");
+    telemetry.record(initial_mode, "parked", "parked").await;
+
+    if wants_stream {
+        let frame = format_input_required_event(&rpc_id, task_id, policy, scanners);
+        let stream = futures::stream::once(async move { Ok::<Bytes, Infallible>(frame) });
+        let mut resp = (StatusCode::OK, Body::from_stream(stream)).into_response();
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        if let Ok(hv) = HeaderValue::from_str(request_id) {
+            resp.headers_mut().insert("x-request-id", hv);
+        }
+        resp
+    } else {
+        let result = json!({
+            "id": task_id,
+            "kind": "task",
+            "status": { "state": "input-required" },
+            "artifacts": [{
+                "artifactId": "approval-required",
+                "name": "approval-required",
+                "parts": [{
+                    "kind": "data",
+                    "data": { "policy": policy, "reason": reason, "scanners": scanners },
+                }],
+            }],
+        });
+        jsonrpc_success_response(request_id, rpc_id, result)
+    }
+}
+
+/// Builds the single `TaskStatusUpdateEvent` SSE frame a parked streaming
+/// call (`message/stream` / `tasks/sendSubscribe`) gets instead of ever
+/// reaching upstream (Task 14, spec §5.5). Deliberately carries no `final`
+/// key at all: the task is `input-required`, not terminal, so there is
+/// nothing to set it to. The stream still closes right after this one
+/// frame — there is nothing left to forward — but closing the transport and
+/// marking the task finished are different things, and this frame must
+/// never conflate them.
+fn format_input_required_event(
+    rpc_id: &Value,
+    task_id: &str,
+    policy: &str,
+    scanners: &[String],
+) -> Bytes {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "result": {
+            "kind": "status-update",
+            "taskId": task_id,
+            "status": { "state": "input-required" },
+            "metadata": {
+                "type": "approval_required",
+                "policy": policy,
+                "scanners": scanners,
+            },
+        },
+    });
+    Bytes::from(format!("data: {payload}\n\n"))
+}
+
 /// Runs Mirror-mode bookkeeping on a successful JSON-RPC `result` object:
 /// learns the upstream task id on first contact, translates it back to the
 /// Synapse id the client already holds (spec §5.6), and — only when
@@ -2589,6 +2846,12 @@ fn parse_sse_result(frame: &[u8]) -> Option<Value> {
 struct LifecycleWork {
     promote_working: bool,
     learned_upstream_id: Option<String>,
+    /// Task 14 (closing Task 10's gap 1): a frame derived `UpstreamEvent::
+    /// Frame(TaskState::InputRequired)`, bounded to fire at most once per
+    /// stream by `lifecycle_work_for`'s own `reached_input_required` latch.
+    /// Disjoint from `terminal` by construction — a single frame derives at
+    /// most one `TaskState`, and `InputRequired` is never terminal.
+    input_required: bool,
     terminal: Option<TaskState>,
 }
 
@@ -2607,6 +2870,15 @@ impl LifecycleWork {
             if let Some(broker) = gateway.task_broker.as_ref() {
                 let _ = broker.set_upstream_task_id(task_id, &upstream_id).await;
             }
+        }
+        if self.input_required {
+            apply_broker_event_and_record_metrics(
+                gateway,
+                agent_id,
+                task_id,
+                UpstreamEvent::Frame(TaskState::InputRequired),
+            )
+            .await;
         }
         if let Some(state) = self.terminal {
             apply_broker_event_and_record_metrics(
@@ -2664,6 +2936,15 @@ struct A2aSseStream<S> {
     /// Set at most once, so a buggy upstream repeating a terminal-looking
     /// frame cannot re-trigger `apply` for every one of them.
     reached_terminal: bool,
+    /// Whether a frame has already been seen deriving `TaskState::
+    /// InputRequired` (Task 14's closure of Task 10's gap 1: `lifecycle_
+    /// work_for` previously dropped every non-terminal signal but the
+    /// initial `Submitted -> Working` promotion, so an `input-required`
+    /// frame on a stream-minted task never transitioned the record and
+    /// `notify_input_required` never fired for it). Same bounded-once
+    /// shape as `reached_terminal` — Task 10's ruling that transitions must
+    /// never become per-frame applies here identically.
+    reached_input_required: bool,
     /// Cached upstream agent task id for live id translation (spec §5.6,
     /// Task 12 gap 2 — the live path's own counterpart to
     /// `events::translate_frame`'s replay-path translation, reused rather
@@ -2710,6 +2991,7 @@ impl<S> A2aSseStream<S> {
             task_id,
             promoted_to_working: false,
             reached_terminal: false,
+            reached_input_required: false,
             upstream_task_id,
             upstream_task_id_recorded,
         }
@@ -2825,6 +3107,24 @@ impl<S> A2aSseStream<S> {
             self.upstream_task_id_recorded = true;
         }
 
+        // Task 14 (closing Task 10's gap 1): the same bounded-once shape as
+        // `terminal` below, so an `input-required` frame on a stream-minted
+        // task actually transitions the record (and fires
+        // `notify_input_required`, via `apply_broker_event_and_record_
+        // metrics` -> `TaskBroker::apply` -> `notify_push`) instead of being
+        // silently dropped the way every non-terminal, non-initial signal
+        // was before this fix. Checked before `terminal` so a frame that is
+        // actually terminal is never miscounted as input-required — the two
+        // are mutually exclusive derivations of the same single `state`.
+        let input_required = result
+            .as_ref()
+            .filter(|_| !self.reached_input_required)
+            .and_then(derive_event_from_envelope)
+            .is_some_and(|event| matches!(event, UpstreamEvent::Frame(TaskState::InputRequired)));
+        if input_required {
+            self.reached_input_required = true;
+        }
+
         let terminal = result
             .as_ref()
             .filter(|_| !self.reached_terminal)
@@ -2840,6 +3140,7 @@ impl<S> A2aSseStream<S> {
         LifecycleWork {
             promote_working,
             learned_upstream_id,
+            input_required,
             terminal,
         }
     }
@@ -3754,6 +4055,7 @@ mod tests {
             }),
             ttl: None,
             policy: None,
+            requires_approval: false,
         }));
 
         let (app, _) = crate::server::apps(gw, a2a_reg, false);
@@ -4028,6 +4330,7 @@ mod tests {
             }),
             ttl: None,
             policy: None,
+            requires_approval: false,
         }));
 
         let (app, _) = crate::server::apps(gw, a2a_reg, false);

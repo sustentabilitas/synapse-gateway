@@ -22,6 +22,9 @@ pub struct RegisterA2aAgentRequest {
         deserialize_with = "crate::registry::deserialize_policy"
     )]
     pub policy: Option<String>,
+    /// See [`crate::registry::RegisteredA2aAgent::requires_approval`].
+    #[serde(default)]
+    pub requires_approval: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

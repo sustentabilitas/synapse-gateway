@@ -292,6 +292,7 @@ async fn span_hierarchy_and_openllmetry_attributes_across_unary_and_barrier_sse_
         }),
         ttl: None,
         policy: None,
+        requires_approval: false,
     }));
 
     let (app, _) = apps_with_registries(gw, a2a_reg, mcp_reg, false, GatewayAuth::disabled());

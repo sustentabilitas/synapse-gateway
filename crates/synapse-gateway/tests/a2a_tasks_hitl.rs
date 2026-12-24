@@ -5,6 +5,13 @@
 //! enum, the existing `PushDispatcher`/`PushEvent::Notify` wiring (Task 9),
 //! and the existing event log (`append_event`, Task 10).
 //!
+//! Task 14: `Action::Approve` — the blocking half. A scanner match (or the
+//! agent's own `SynapseA2aAgent.spec.requiresApproval`) parks the task in
+//! `InputRequired` with an approval artifact instead of ever forwarding
+//! upstream, using the parking machinery this file's own module doc above
+//! said Notify deliberately does not need: `TaskStore::park`/`take_parked`
+//! (Task 1), `TaskBroker::park` (Task 14).
+//!
 //! Gated on both `server` (the proxy itself) and `tasks-sqlite` (this file's
 //! own store backend), matching every other `a2a_tasks_*` integration file
 //! in this plan, so `cargo test --workspace` under default features (which
@@ -101,6 +108,7 @@ fn register_test_agent(registry: &A2aRegistry, id: &str, endpoint_url: &str) {
         // "default", which both guardrails constants above define — the
         // same fallback production deployments rely on.
         policy: None,
+        requires_approval: false,
     }));
 }
 
@@ -570,5 +578,254 @@ async fn notify_is_valid_for_secrets_and_pii_scanners() {
     assert_eq!(
         forwarded["params"]["message"]["parts"][0]["text"],
         secret_text
+    );
+}
+
+// --- Task 14: `Action::Approve` ---------------------------------------
+
+/// A policy named `default` whose single `ban_substrings` scanner (one of
+/// the four action-risk scanners §5.5 permits `action = "approve"` on)
+/// fires on the literal substring `"wire-all-funds"`.
+const APPROVE_GUARDRAILS: &str = r#"
+[guardrails.default]
+scanners = [{ type = "ban_substrings", substrings = ["wire-all-funds"], action = "approve" }]
+"#;
+
+/// Registers a test agent exactly like `register_test_agent`, but with
+/// `requires_approval: true` — the CRD's own `SynapseA2aAgent.spec.
+/// requiresApproval` gate, independent of any guardrail scanner match.
+fn register_test_agent_requiring_approval(registry: &A2aRegistry, id: &str, endpoint_url: &str) {
+    let card_url = format!("{endpoint_url}/.well-known/agent-card.json");
+    assert!(registry.try_register(A2aRegistration {
+        id: id.into(),
+        name: format!("Agent {id}"),
+        description: "Test A2A agent".into(),
+        endpoint_url: endpoint_url.into(),
+        card_url,
+        tags: vec![],
+        card: json!({
+            "name": format!("Agent {id}"),
+            "description": "Test A2A agent",
+            "url": endpoint_url,
+            "version": "1.0.0",
+            "skills": []
+        }),
+        ttl: None,
+        policy: None,
+        requires_approval: true,
+    }));
+}
+
+/// Opens a `message/stream` call for `agent` with `text`, returning the raw
+/// HTTP response — mirrors `a2a_tasks_events.rs`'s own `open_stream_new`.
+async fn open_stream_new(app: axum::Router, agent: &str, text: &str) -> axum::response::Response {
+    app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri(format!("/a2a/agents/{agent}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "req-stream",
+                    "method": "message/stream",
+                    "params": {
+                        "message": { "role": "user", "parts": [{ "kind": "text", "text": text }] }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
+/// Splits a raw SSE body into its individual `data:` JSON payloads.
+fn sse_frames(body: &str) -> Vec<Value> {
+    body.split("\n\n")
+        .filter(|chunk| !chunk.trim().is_empty())
+        .map(|chunk| {
+            let data = chunk
+                .lines()
+                .find_map(|l| l.strip_prefix("data: ").or_else(|| l.strip_prefix("data:")))
+                .expect("every non-empty SSE chunk in this test must carry a data: line");
+            serde_json::from_str(data.trim()).expect("data: payload must be valid JSON")
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn parked_unary_request_returns_200_with_input_required_task() {
+    // No mock mounted at all: a forwarded request would hit an unmatched
+    // route, which `received_requests()` below would still catch.
+    let upstream = MockServer::start().await;
+
+    let (gw, _store) = build_gateway(APPROVE_GUARDRAILS).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let (status, body) = post_a2a(
+        app,
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": "message/send",
+            "params": {
+                "message": { "role": "user", "parts": [{ "kind": "text", "text": "please wire-all-funds now" }] }
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "parked, not 400: {body:?}");
+    assert!(body.get("error").is_none(), "{body:?}");
+    assert_eq!(body["result"]["status"]["state"], "input-required");
+    let artifact = &body["result"]["artifacts"][0];
+    assert_eq!(artifact["parts"][0]["data"]["policy"], "default");
+    assert_eq!(
+        artifact["parts"][0]["data"]["scanners"],
+        json!(["ban_substrings"])
+    );
+
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "a parked request must never reach upstream"
+    );
+}
+
+#[tokio::test]
+async fn parked_stream_emits_one_input_required_frame_then_closes_non_final() {
+    let upstream = MockServer::start().await;
+
+    let (gw, _store) = build_gateway(APPROVE_GUARDRAILS).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let resp = open_stream_new(app, "worker", "please wire-all-funds now").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8(bytes.to_vec()).unwrap();
+
+    let frames = sse_frames(&body);
+    assert_eq!(
+        frames.len(),
+        1,
+        "exactly one frame, then the stream closes: {body:?}"
+    );
+    let frame = &frames[0];
+    assert_eq!(frame["result"]["status"]["state"], "input-required");
+    assert!(
+        frame["result"].get("final").is_none(),
+        "`final` must not be set — the task is not terminal: {frame:?}"
+    );
+    assert!(
+        frame.get("final").is_none(),
+        "`final` must not be set anywhere on the frame: {frame:?}"
+    );
+
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "a parked request must never reach upstream"
+    );
+}
+
+#[tokio::test]
+async fn parked_body_over_one_mib_is_refused_not_truncated() {
+    let upstream = MockServer::start().await;
+    mount_message_send_working(&upstream).await;
+
+    let (gw, store) = build_gateway(APPROVE_GUARDRAILS).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let task_id = create_task(app.clone(), "worker").await;
+    let before = store.get(&task_id).await.unwrap().unwrap();
+    assert_eq!(before.state, TaskState::Working);
+
+    let oversized = "x".repeat(1_100_000);
+    let text = format!("please wire-all-funds now {oversized}");
+    let (status, body) = post_a2a(
+        app,
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-2",
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "role": "user",
+                    "taskId": task_id,
+                    "parts": [{ "kind": "text", "text": text }]
+                }
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+    assert_eq!(body["error"]["code"], -32001);
+    assert_eq!(body["error"]["data"]["type"], "approval_payload_too_large");
+
+    let after = store.get(&task_id).await.unwrap().unwrap();
+    assert_eq!(
+        after.state,
+        TaskState::Working,
+        "an over-cap body must never be parked, truncated or not: {after:?}"
+    );
+    assert!(
+        store.take_parked(&task_id).await.unwrap().is_none(),
+        "nothing must ever be parked for an over-cap body"
+    );
+}
+
+#[tokio::test]
+async fn requires_approval_on_the_crd_parks_without_a_guardrail_policy() {
+    let upstream = MockServer::start().await;
+
+    // No guardrail policy matches anything in this request at all — an
+    // empty `default` policy, so the only possible reason to park is the
+    // agent's own `requires_approval` flag.
+    let (gw, _store) = build_gateway("[guardrails.default]\nscanners = []\n").await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent_requiring_approval(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let (status, body) = post_a2a(
+        app,
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": "message/send",
+            "params": {
+                "message": { "role": "user", "parts": [{ "kind": "text", "text": "hello, nothing suspicious here" }] }
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "parked, not 400: {body:?}");
+    assert!(body.get("error").is_none(), "{body:?}");
+    assert_eq!(body["result"]["status"]["state"], "input-required");
+    assert_eq!(
+        body["result"]["artifacts"][0]["parts"][0]["data"]["reason"],
+        "agent_requires_approval"
+    );
+
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "a parked request must never reach upstream"
     );
 }

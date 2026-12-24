@@ -393,6 +393,7 @@ mod tests {
             card: sample_card(),
             ttl: None,
             policy: Some("strict-ghg".into()),
+            requires_approval: false,
         });
     }
 

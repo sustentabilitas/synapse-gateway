@@ -164,6 +164,20 @@ pub fn validate_mcp_policies(
 }
 
 const MASKABLE: [&str; 3] = ["secrets", "pii", "ban_substrings"];
+/// Scanners `action = "approve"` (Task 14, spec §5.5) may be configured on.
+/// A parked payload must be persisted to be resumable, and a payload parked
+/// by a content-disclosure scanner (`secrets`, `pii`) would, by
+/// construction, contain the exact credential or PII the scanner found —
+/// so no flagged credential is ever written to the task store. This also
+/// matches what the gate is actually for: gating risky agent *actions*,
+/// never releasing a content-disclosure scanner's false positive, which is
+/// a policy-tuning problem, not an approval-queue problem.
+const ACTION_RISK_SCANNERS: [&str; 4] = [
+    "data_exfil",
+    "isolation_bypass",
+    "role_override",
+    "ban_substrings",
+];
 /// Scanners `output_scanners` rejects, with the reason shown in the error.
 const INPUT_ONLY: [(&str, &str); 3] = [
     ("token_limit", ""),
@@ -186,6 +200,12 @@ pub fn validate_policy_keys(cfg: &GuardrailsConfig, routes: &RouteTable) -> anyh
 pub(crate) fn check_policy(name: &str, p: &Policy) -> anyhow::Result<()> {
     check_masks(name, "scanners", &p.scanners)?;
     check_masks(name, "output_scanners", &p.output_scanners)?;
+    check_approves(name, "scanners", &p.scanners)?;
+    // `output_scanners` screen an already-dispatched upstream response:
+    // there is no inbound request left to park by the time they run, so
+    // `action = "approve"` is refused there unconditionally — never merely
+    // restricted to the action-risk list the way `scanners` is above.
+    check_no_approve_in_output(name, &p.output_scanners)?;
     if let Some((kind, why)) = p
         .output_scanners
         .iter()
@@ -209,6 +229,37 @@ fn check_masks(policy: &str, key: &str, specs: &[ScannerSpec]) -> anyhow::Result
     {
         Some(s) => anyhow::bail!(
             "policy '{policy}': {key} scanner '{}' cannot use action \"mask\" (only secrets, pii, ban_substrings)",
+            s.kind()
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Fails on `action = "approve"` configured on a scanner outside
+/// `ACTION_RISK_SCANNERS` (spec §5.5, the user's binding restriction — see
+/// `Action::Approve`'s own docs for the reason). Names the policy and the
+/// scanner, the same shape `check_masks` uses for its own restriction.
+fn check_approves(policy: &str, key: &str, specs: &[ScannerSpec]) -> anyhow::Result<()> {
+    match specs
+        .iter()
+        .find(|s| s.action() == Some(Action::Approve) && !ACTION_RISK_SCANNERS.contains(&s.kind()))
+    {
+        Some(s) => anyhow::bail!(
+            "policy '{policy}': {key} scanner '{}' cannot use action \"approve\" \
+             (only data_exfil, isolation_bypass, role_override, ban_substrings)",
+            s.kind()
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Fails on any `output_scanners` entry configured with `action = "approve"`,
+/// regardless of scanner kind — see `check_policy`'s call site for why.
+fn check_no_approve_in_output(policy: &str, specs: &[ScannerSpec]) -> anyhow::Result<()> {
+    match specs.iter().find(|s| s.action() == Some(Action::Approve)) {
+        Some(s) => anyhow::bail!(
+            "policy '{policy}': output_scanners scanner '{}' cannot use action \"approve\" \
+             (there is no inbound request left to park once output is being scanned)",
             s.kind()
         ),
         None => Ok(()),
@@ -240,6 +291,17 @@ fn check_classifier(policy: &str, c: &ClassifierConfig, routes: &RouteTable) -> 
         if spec.action == Some(Action::Mask) {
             anyhow::bail!(
                 "policy '{policy}': classifier question '{q}' cannot use action \"mask\""
+            );
+        }
+        // A classifier question's match is named `classifier.<question>`,
+        // never one of `ACTION_RISK_SCANNERS` — so `approve` is refused
+        // here unconditionally, the same restriction `check_approves`
+        // enforces for `scanners`/`output_scanners`, for the same §5.5
+        // reason (see `Action::Approve`'s own docs).
+        if spec.action == Some(Action::Approve) {
+            anyhow::bail!(
+                "policy '{policy}': classifier question '{q}' cannot use action \"approve\" \
+                 (only data_exfil, isolation_bypass, role_override, ban_substrings scanners)"
             );
         }
         Ok(())
@@ -440,6 +502,76 @@ mod tests {
     #[test]
     fn holdback_alone_is_accepted() {
         check("[guardrails.p]\nscanners = []\noutput_holdback_chars = 64").unwrap();
+    }
+
+    #[test]
+    fn approve_action_on_secrets_scanner_fails_validation() {
+        let err = check(
+            r#"[guardrails.p]
+            scanners = [{ type = "secrets", action = "approve" }]"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("'p'") && err.contains("secrets") && err.contains("approve"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn approve_action_on_pii_scanner_fails_validation() {
+        let err = check(
+            r#"[guardrails.p]
+            scanners = [{ type = "pii", action = "approve" }]"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("'p'") && err.contains("pii") && err.contains("approve"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn approve_action_on_action_risk_scanners_validates() {
+        check(
+            r#"[guardrails.p]
+            scanners = [
+              { type = "data_exfil", action = "approve" },
+              { type = "isolation_bypass", action = "approve" },
+              { type = "role_override", action = "approve" },
+              { type = "ban_substrings", substrings = ["x"], action = "approve" },
+            ]"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn approve_action_is_refused_on_output_scanners_even_for_action_risk_kinds() {
+        let err = check(
+            r#"[guardrails.p]
+            scanners = []
+            output_scanners = [{ type = "ban_substrings", substrings = ["x"], action = "approve" }]"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("'p'") && err.contains("output_scanners") && err.contains("approve"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn approve_action_on_a_classifier_question_fails_validation() {
+        let toml = "[guardrails.p]\nscanners = []\n[guardrails.p.classifier]\n\
+                     route = \"guard-classifier\"\n\
+                     [guardrails.p.classifier.questions.q]\ninstructions = \"x\"\n\
+                     threshold = 0.5\naction = \"approve\"";
+        let err = check(toml).unwrap_err().to_string();
+        assert!(
+            err.contains("'p'") && err.contains("classifier") && err.contains("approve"),
+            "{err}"
+        );
     }
 
     #[test]

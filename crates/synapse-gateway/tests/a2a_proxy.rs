@@ -131,6 +131,7 @@ fn register_test_agent(registry: &A2aRegistry, id: &str, endpoint_url: &str, pol
         }),
         ttl: None,
         policy: policy.map(str::to_string),
+        requires_approval: false,
     }));
 }
 

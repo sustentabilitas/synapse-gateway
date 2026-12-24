@@ -594,6 +594,9 @@ spec:
                     type: string
                 policy:
                   type: string
+                requiresApproval:
+                  type: boolean
+                  description: When true, every message/send (or stream-opening call) to this agent is parked for human approval, regardless of guardrail content matches.
                 card:
                   type: object
                   description: Optional inline A2A Agent Card JSON object; when omitted, fetched from cardUrl or {endpointUrl}/.well-known/agent.json.

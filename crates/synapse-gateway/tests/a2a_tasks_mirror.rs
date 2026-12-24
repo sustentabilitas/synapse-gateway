@@ -207,6 +207,7 @@ fn register_test_agent(registry: &A2aRegistry, id: &str, endpoint_url: &str) {
         }),
         ttl: None,
         policy: None,
+        requires_approval: false,
     }));
 }
 

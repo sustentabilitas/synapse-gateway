@@ -39,6 +39,7 @@ async fn register_agent(
         card: req.card,
         ttl: req.ttl_seconds.map(Duration::from_secs),
         policy: normalize_policy(req.policy),
+        requires_approval: req.requires_approval,
     });
     StatusCode::NO_CONTENT
 }

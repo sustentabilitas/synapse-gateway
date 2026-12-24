@@ -29,6 +29,22 @@ pub enum Action {
     /// nothing sensitive is ever parked or persisted beyond the event's own
     /// policy/scanner names — valid for `secrets` and `pii` scanners too.
     Notify,
+    /// Blocking human-in-the-loop (Task 14, spec §5.5): a match parks the
+    /// request in `InputRequired` with an approval artifact, instead of
+    /// forwarding it or returning `400`. Unlike `Notify`, a parked payload
+    /// must be durably persisted so a later admin decision (Task 15) and
+    /// resumption (Task 16) can read it back — and a payload parked by a
+    /// content-disclosure scanner (`secrets`, `pii`) would, by construction,
+    /// contain the exact credential or PII the scanner found. That is why
+    /// `Approve` is valid **only** for action-risk scanners (`data_exfil`,
+    /// `isolation_bypass`, `role_override`, `ban_substrings`) —
+    /// `guard::validate` fails boot naming the policy and the scanner for
+    /// any other combination — and also why `secrets`/`pii` are restricted
+    /// to `Block`/`Mask`/`Log` only: a false positive from those scanners is
+    /// a policy-tuning problem, never an approval-queue problem. Also valid
+    /// for the gate's actual purpose: gating risky agent *actions*, not
+    /// releasing scanner false positives on sensitive content.
+    Approve,
 }
 
 /// What a classifier or Model Armor failure does to the request.

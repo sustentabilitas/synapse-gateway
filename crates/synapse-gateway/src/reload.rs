@@ -1444,6 +1444,7 @@ card_url = "{}/stale/card.json"
                 card: agent_card("Runtime A2A", "http://runtime-a2a/a2a"),
                 ttl: None,
                 policy: None,
+                requires_approval: false,
             }));
 
         let (api_app, admin_opt) = apps_with_reload(
@@ -2027,6 +2028,7 @@ policy = "strict"
                 card: agent_card("Inline Agent", "https://inline-agent.internal/a2a"),
                 ttl: None,
                 policy: Some("crd-strict".into()),
+                requires_approval: false,
             }),
         );
 
@@ -2473,6 +2475,7 @@ card_url = "{}/redirect-card.json"
                 card: agent_card("Synth", "https://synth.internal/a2a"),
                 ttl: None,
                 policy: None,
+                requires_approval: false,
             }),
         );
         coordinator.reload(ReloadTrigger::K8s).await.unwrap();
@@ -2521,6 +2524,7 @@ card_url = "{}/redirect-card.json"
                     card: agent_card("Bad", "https://ok.internal/a2a"),
                     ttl: None,
                     policy: None,
+                    requires_approval: false,
                 }),
             );
             *overlay.state.lock().unwrap() = ov;
@@ -2549,6 +2553,7 @@ card_url = "{}/redirect-card.json"
                     card: serde_json::json!("not-an-object"),
                     ttl: None,
                     policy: None,
+                    requires_approval: false,
                 }),
             );
             *overlay.state.lock().unwrap() = ov;
@@ -2574,6 +2579,7 @@ card_url = "{}/redirect-card.json"
                     tags: vec![],
                     ttl_seconds: None,
                     policy: None,
+                    requires_approval: false,
                 }),
             );
             *overlay.state.lock().unwrap() = ov;
@@ -2596,6 +2602,7 @@ card_url = "{}/redirect-card.json"
             card: agent_card("Dup", "https://ok.internal/a2a"),
             ttl: None,
             policy: None,
+            requires_approval: false,
         });
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())

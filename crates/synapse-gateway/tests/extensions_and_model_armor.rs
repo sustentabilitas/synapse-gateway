@@ -351,6 +351,7 @@ fn register_test_a2a_agent(
         }),
         ttl: None,
         policy: policy.map(str::to_string),
+        requires_approval: false,
     }));
 }
 

@@ -27,7 +27,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use synapse_task_store::{
-    NewTaskEvent, PushConfig, TaskEvent, TaskRecord, TaskState, TaskStore, TaskStoreError,
+    NewTaskEvent, ParkedRequest, PushConfig, TaskEvent, TaskRecord, TaskState, TaskStore,
+    TaskStoreError,
 };
 
 use super::{TaskLimits, TasksMode};
@@ -414,6 +415,35 @@ impl TaskBroker {
         Ok(seq)
     }
 
+    /// Parks `request` for human approval (Task 14, spec §5.5): a plain
+    /// passthrough to `TaskStore::park`, which is atomic with the move to
+    /// `InputRequired` (store guarantee 5), plus firing `notify_input_required`
+    /// on success through the same `push_notifier` `apply` uses for an
+    /// upstream `input-required` frame — a push subscriber must not be able
+    /// to tell a guard-parked task apart from an upstream-signaled one.
+    /// Deliberately bypasses `next_state`/`apply` entirely: the store's own
+    /// atomicity already covers the state move, and there is no
+    /// `UpstreamEvent` to derive here — the caller (`a2a_proxy.rs`) decided
+    /// to park *before* any upstream call was ever made.
+    pub async fn park(&self, task_id: &str, request: &ParkedRequest) -> Result<(), TaskStoreError> {
+        self.store.park(task_id, request).await?;
+        if let Some(notifier) = self.push_notifier.as_ref() {
+            notifier.notify_input_required(task_id);
+        }
+        Ok(())
+    }
+
+    /// Retrieves and consumes a task's parked request (if any) — a plain
+    /// passthrough to `TaskStore::take_parked`, kept on the broker for the
+    /// same reason `get`/`mark_degraded` are. Single-shot by the store's own
+    /// contract: a second call returns `Ok(None)`.
+    pub async fn take_parked(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<ParkedRequest>, TaskStoreError> {
+        self.store.take_parked(task_id).await
+    }
+
     pub async fn create(&self, spec: NewTask) -> Result<TaskRecord, TaskStoreError> {
         let now = Utc::now();
         let record = TaskRecord {
@@ -759,6 +789,61 @@ mod tests {
         let events = broker.read_events(&record.task_id, 0, 10).await.unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, "notify");
+    }
+
+    /// `TaskBroker::park` (Task 14) moves the task to `InputRequired` and
+    /// fires `notify_input_required` — the same push signal `apply` fires
+    /// for an upstream `input-required` frame, never `notify_terminal`/
+    /// `notify_ambient` — and `take_parked` returns the exact request that
+    /// was parked, exactly once.
+    #[tokio::test]
+    async fn park_transitions_to_input_required_and_fires_the_same_push_signal() {
+        let (broker, spy) = test_broker_with_notifier();
+        let record = broker
+            .create(NewTask {
+                agent_id: "agent".into(),
+                tenant: "tenant".into(),
+                workspace: None,
+                user: None,
+                context_id: None,
+            })
+            .await
+            .unwrap();
+        let task_id = record.task_id;
+        broker
+            .apply(&task_id, UpstreamEvent::Frame(TaskState::Working))
+            .await
+            .unwrap();
+
+        let parked = ParkedRequest {
+            request_id: "req-1".to_string(),
+            data: json!({ "policy": "default", "scanners": ["role_override"] }),
+        };
+        broker.park(&task_id, &parked).await.unwrap();
+
+        let current = broker.get(&task_id).await.unwrap().unwrap();
+        assert_eq!(current.state, TaskState::InputRequired);
+        assert_eq!(
+            *spy.input_required.lock(),
+            vec![task_id.clone()],
+            "park must fire notify_input_required, the same signal an \
+             upstream input-required frame fires"
+        );
+        assert!(spy.terminal.lock().is_empty());
+        assert!(spy.ambient.lock().is_empty());
+
+        let taken = broker
+            .take_parked(&task_id)
+            .await
+            .unwrap()
+            .expect("the parked request must be retrievable");
+        assert_eq!(taken.request_id, "req-1");
+        assert_eq!(taken.data["policy"], "default");
+
+        assert!(
+            broker.take_parked(&task_id).await.unwrap().is_none(),
+            "take_parked must be single-shot"
+        );
     }
 
     #[test]

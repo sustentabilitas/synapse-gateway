@@ -110,6 +110,15 @@ pub struct GuardDecision {
     /// signal `a2a_proxy.rs` uses to fire a push notification and append a
     /// `"notify"` task event, never a reason to block or mask on its own.
     pub notify_scanners: Vec<String>,
+    /// Names of scanners whose match wanted `Action::Approve` (Task 14,
+    /// spec §5.5), sorted and deduplicated. Always empty unless at least one
+    /// configured scanner's action is `approve` and it matched this
+    /// request, and never populated when anything in the same screen
+    /// blocked (`into_decision` returns `Err` in that case, before this
+    /// struct is ever built) — the signal `a2a_proxy.rs` uses to park the
+    /// request in `InputRequired` with an approval artifact instead of
+    /// forwarding it.
+    pub approve_scanners: Vec<String>,
 }
 
 /// A screen's outcome, with the classifier's answer whether or not it blocked.
@@ -147,6 +156,9 @@ struct SegmentVerdict {
     /// separate from `matched` (every match, regardless of action) because
     /// only this subset flows into `GuardDecision::notify_scanners`.
     notified: Vec<String>,
+    /// Scanner names whose match wanted `Action::Approve` (Task 14) — same
+    /// rationale as `notified`, flowing into `GuardDecision::approve_scanners`.
+    approved: Vec<String>,
 }
 
 /// Holds compiled pipelines keyed by policy name. Construct once at startup
@@ -953,6 +965,9 @@ impl GuardEngine {
             if wanted == Action::Notify {
                 verdict.notified.push(m.scanner.to_string());
             }
+            if wanted == Action::Approve {
+                verdict.approved.push(m.scanner.to_string());
+            }
             verdict.wanted.push(wanted);
             verdict.effects.push(eff);
         }
@@ -1253,6 +1268,7 @@ impl SegmentVerdict {
         self.masked |= other.masked;
         self.classified.extend(other.classified);
         self.notified.extend(other.notified);
+        self.approved.extend(other.approved);
         self
     }
 
@@ -1261,6 +1277,7 @@ impl SegmentVerdict {
             return Ok(GuardDecision {
                 masked: self.masked,
                 notify_scanners: sorted_dedup(self.notified),
+                approve_scanners: sorted_dedup(self.approved),
             });
         }
         self.blockers.sort();

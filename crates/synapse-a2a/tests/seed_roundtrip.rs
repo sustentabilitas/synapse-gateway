@@ -42,6 +42,7 @@ async fn seed_then_admin_add_both_in_catalog() {
         tags: vec!["ghg".into()],
         ttl_seconds: None,
         policy: Some("strict-ghg".into()),
+        requires_approval: false,
     };
     seed_agents(&registry, &[seeded], &client).await.unwrap();
 

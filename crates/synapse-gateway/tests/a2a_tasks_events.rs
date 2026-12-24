@@ -243,6 +243,7 @@ fn register_test_agent(registry: &A2aRegistry, id: &str, endpoint_url: &str) {
         }),
         ttl: None,
         policy: None,
+        requires_approval: false,
     }));
 }
 
@@ -408,6 +409,70 @@ async fn spawn_upstream_with_lifecycle() -> SocketAddr {
                 let frames = vec![
                     Ok::<_, std::convert::Infallible>(Bytes::from(format!("data: {frame1}\n\n"))),
                     Ok(Bytes::from(format!("data: {frame2}\n\n"))),
+                ];
+                return axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(futures::stream::iter(frames)))
+                    .unwrap();
+            }
+
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "id": "upstream-x" } })
+                        .to_string(),
+                ))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    addr
+}
+
+/// Spawns an upstream whose `message/stream` response carries a genuine
+/// `working` -> `input-required` -> `completed` lifecycle and its own
+/// upstream task id — for Task 14's closure of Task 10's gap 1
+/// (`lifecycle_work_for` previously dropped every non-terminal signal but
+/// the initial `Submitted -> Working` promotion, so an `input-required`
+/// frame on a stream-minted task never transitioned the record). The
+/// trailing `completed` frame proves the fix is bounded-once, not a
+/// per-frame change: the task must still reach its real terminal state
+/// afterward, exactly as `spawn_upstream_with_lifecycle`'s two-frame
+/// sequence already proves for `working` -> `completed` alone.
+async fn spawn_upstream_with_input_required_then_completion() -> SocketAddr {
+    let router = Router::new().route(
+        "/a2a",
+        post(|body: Bytes| async move {
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let method = parsed["method"].as_str().unwrap_or_default();
+            let rpc_id = parsed["id"].clone();
+
+            if method == "message/stream" {
+                let frame1 = json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": { "id": "upstream-ir-1", "status": { "state": "working" } },
+                });
+                let frame2 = json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": { "id": "upstream-ir-1", "status": { "state": "input-required" } },
+                });
+                let frame3 = json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": { "id": "upstream-ir-1", "status": { "state": "completed" } },
+                });
+                let frames = vec![
+                    Ok::<_, std::convert::Infallible>(Bytes::from(format!("data: {frame1}\n\n"))),
+                    Ok(Bytes::from(format!("data: {frame2}\n\n"))),
+                    Ok(Bytes::from(format!("data: {frame3}\n\n"))),
                 ];
                 return axum::response::Response::builder()
                     .status(StatusCode::OK)
@@ -864,6 +929,71 @@ async fn stream_opened_without_existing_task_id_mints_a_task_that_reaches_its_te
         rows[0].task_id.is_some(),
         "the streaming call's own ledger row must carry the task id: {:?}",
         rows[0]
+    );
+}
+
+/// Task 14's closure of Task 10's gap 1: before this fix,
+/// `lifecycle_work_for` dropped every non-terminal signal but the initial
+/// `Submitted -> Working` promotion, so an `input-required` frame on a
+/// stream-minted task never transitioned the record — the human-in-the-loop
+/// path was unary-only. [`spawn_upstream_with_input_required_then_completion`]'s
+/// three-frame `working` -> `input-required` -> `completed` sequence proves
+/// both halves at once: the middle frame actually transitions the task (the
+/// `synapse_a2a_tasks_total{state="input-required"}` counter), and the
+/// bounded-once latch does not swallow the real terminal transition that
+/// follows it — the task must still reach `Completed`, not get stuck.
+#[tokio::test]
+async fn live_input_required_frame_transitions_a_stream_minted_task() {
+    let up_addr = spawn_upstream_with_input_required_then_completion().await;
+    let store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let (gw, broker, _ledger, exporter) =
+        build_gateway_with_broker(store, TasksMode::Broker, TaskLimits::default()).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(
+        &registry,
+        "input-required-agent",
+        &format!("http://{up_addr}/a2a"),
+    );
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let resp = open_stream_new(app, "input-required-agent").await;
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.contains(r#""state":"working""#), "{text}");
+    assert!(text.contains(r#""state":"input-required""#), "{text}");
+    assert!(text.contains(r#""state":"completed""#), "{text}");
+
+    let task_id = text
+        .split("\"id\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the first frame must carry a translated Synapse task id");
+    let record = broker
+        .get(task_id)
+        .await
+        .unwrap()
+        .expect("the translated id must be a task Synapse itself brokered");
+    assert_eq!(
+        record.state,
+        TaskState::Completed,
+        "the bounded-once input-required latch must not swallow the later \
+         real terminal transition"
+    );
+
+    let metrics_text = scrape(&exporter);
+    assert!(
+        metrics_text.contains(
+            r#"synapse_a2a_tasks_total{agent="input-required-agent",state="input-required"} 1"#
+        ),
+        "the input-required frame must have actually transitioned the task \
+         (not been silently dropped, Task 10's gap 1): {metrics_text}"
+    );
+    assert!(
+        metrics_text.contains(
+            r#"synapse_a2a_tasks_total{agent="input-required-agent",state="completed"} 1"#
+        ),
+        "{metrics_text}"
     );
 }
 

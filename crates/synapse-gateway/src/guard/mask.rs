@@ -13,6 +13,13 @@ pub enum Effect {
     Block,
     Mask,
     Record,
+    /// `Action::Approve` matched under `PolicyMode::Block` (Task 14, spec
+    /// §5.5): the request is parked for human approval rather than blocked,
+    /// masked, or forwarded unchanged. Under `PolicyMode::Observe` an
+    /// approve-actioned match still only records (see the wildcard arm of
+    /// `effect` below) — observe mode never parks, the same way it never
+    /// blocks or masks.
+    Approve,
 }
 
 /// The wanted action (explicit, else from severity) and what it does under `mode`.
@@ -30,6 +37,7 @@ pub fn effect(action: Option<Action>, severity: Severity, mode: PolicyMode) -> (
         (Action::Log, _) | (Action::Notify, _) | (_, PolicyMode::Observe) => Effect::Record,
         (Action::Block, PolicyMode::Block) => Effect::Block,
         (Action::Mask, PolicyMode::Block) => Effect::Mask,
+        (Action::Approve, PolicyMode::Block) => Effect::Approve,
     };
     (wanted, effect)
 }
@@ -37,9 +45,18 @@ pub fn effect(action: Option<Action>, severity: Severity, mode: PolicyMode) -> (
 /// The `outcome` metric label for one scan. `"notify"` is reported before
 /// the catch-all `"observe"` bucket so a `notify`-actioned match is never
 /// misreported as an observe-mode would-have-blocked — it never would have.
+/// `"approve"` (`Effect::Approve`, Task 14) is checked ahead of `"masked"`:
+/// a request that is being parked was never actually masked, even if some
+/// other matched scanner in the same screen also wanted `Mask`. Under
+/// `PolicyMode::Observe` an approve-actioned match never produces
+/// `Effect::Approve` at all (see `effect`'s own docs), so it falls through
+/// to the ordinary `"observe"` would-have-parked bucket below, exactly like
+/// every other non-`Log` action does in that mode.
 pub fn outcome_label(wanted: &[Action], effects: &[Effect]) -> &'static str {
     if effects.contains(&Effect::Block) {
         "block"
+    } else if effects.contains(&Effect::Approve) {
+        "approve"
     } else if effects.contains(&Effect::Mask) {
         "masked"
     } else if wanted.contains(&Action::Notify) {
@@ -180,6 +197,18 @@ mod tests {
     }
 
     #[test]
+    fn approve_action_parks_under_block_mode_and_only_records_under_observe() {
+        assert_eq!(
+            effect(Some(Action::Approve), Severity::Block, PolicyMode::Block),
+            (Action::Approve, Effect::Approve)
+        );
+        assert_eq!(
+            effect(Some(Action::Approve), Severity::Warn, PolicyMode::Observe),
+            (Action::Approve, Effect::Record)
+        );
+    }
+
+    #[test]
     fn outcome_labels() {
         assert_eq!(outcome_label(&[], &[]), "pass");
         assert_eq!(outcome_label(&[Action::Log], &[Effect::Record]), "flag");
@@ -198,6 +227,26 @@ mod tests {
         assert_eq!(
             outcome_label(&[Action::Notify], &[Effect::Record]),
             "notify"
+        );
+        assert_eq!(
+            outcome_label(&[Action::Approve], &[Effect::Approve]),
+            "approve"
+        );
+        // Approve wins over a co-occurring mask: the request is parked, not
+        // masked and forwarded.
+        assert_eq!(
+            outcome_label(
+                &[Action::Mask, Action::Approve],
+                &[Effect::Mask, Effect::Approve]
+            ),
+            "approve"
+        );
+        // Under Observe mode, Approve never produces `Effect::Approve` (see
+        // `effect`'s own docs) and falls through to the generic
+        // would-have-acted bucket, the same as every other non-`Log` action.
+        assert_eq!(
+            outcome_label(&[Action::Approve], &[Effect::Record]),
+            "observe"
         );
     }
 

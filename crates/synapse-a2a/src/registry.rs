@@ -63,6 +63,10 @@ pub struct RegisteredA2aAgent {
     pub tags: Vec<String>,
     pub card: Value,
     pub policy: Option<String>,
+    /// Task 14, spec §5.5: every `message/send` (or stream-opening call) to
+    /// this agent must be parked for human approval, independent of any
+    /// guardrail content match — the CRD's `SynapseA2aAgent.spec.requiresApproval`.
+    pub requires_approval: bool,
     pub source: RegistrationSource,
     expires_at: Option<Instant>,
 }
@@ -79,6 +83,8 @@ pub struct A2aRegistration {
     pub card: Value,
     pub ttl: Option<Duration>,
     pub policy: Option<String>,
+    /// See [`RegisteredA2aAgent::requires_approval`].
+    pub requires_approval: bool,
 }
 
 /// Registry of A2A agents, keyed by id. Registration is insert-only:
@@ -124,6 +130,7 @@ impl A2aRegistry {
                 tags: reg.tags,
                 card: reg.card,
                 policy: normalize_policy(reg.policy),
+                requires_approval: reg.requires_approval,
                 source,
                 expires_at: expiry_from_ttl(reg.ttl),
             },
@@ -159,6 +166,7 @@ impl A2aRegistry {
                     tags: reg.tags,
                     card: reg.card,
                     policy: normalize_policy(reg.policy),
+                    requires_approval: reg.requires_approval,
                     source: RegistrationSource::Declarative,
                     expires_at: expiry_from_ttl(reg.ttl),
                 },
@@ -236,6 +244,7 @@ mod tests {
             card: serde_json::json!({}),
             ttl,
             policy: None,
+            requires_approval: false,
         }));
     }
 
@@ -253,6 +262,7 @@ mod tests {
             card,
             ttl: None,
             policy: Some("strict-pii".into()),
+            requires_approval: false,
         }));
         let resolved = r.resolve("ghg-emissions");
         assert_eq!(
@@ -282,6 +292,7 @@ mod tests {
             card: serde_json::json!({"v": 1}),
             ttl: None,
             policy: None,
+            requires_approval: false,
         }));
         assert!(!r.try_register(A2aRegistration {
             id: "ghg".into(),
@@ -293,6 +304,7 @@ mod tests {
             card: serde_json::json!({"v": 2}),
             ttl: None,
             policy: Some("other".into()),
+            requires_approval: false,
         }));
         let agent = r.resolve("ghg").unwrap();
         assert_eq!(agent.endpoint_url, "http://old/a2a");
@@ -374,6 +386,7 @@ mod tests {
                 card: serde_json::json!({}),
                 ttl: None,
                 policy: None,
+                requires_approval: false,
             }));
         }
         assert!(r.list().is_empty());
@@ -406,6 +419,7 @@ mod tests {
                 card: serde_json::json!({"v": 1}),
                 ttl: None,
                 policy: Some("  strict-a2a  ".into()),
+                requires_approval: false,
             },
             A2aRegistration {
                 id: "decl-a".into(),
@@ -417,6 +431,7 @@ mod tests {
                 card: serde_json::json!({}),
                 ttl: None,
                 policy: None,
+                requires_approval: false,
             },
             A2aRegistration {
                 id: "../bad".into(),
@@ -428,6 +443,7 @@ mod tests {
                 card: serde_json::json!({}),
                 ttl: None,
                 policy: None,
+                requires_approval: false,
             },
         ]);
 
@@ -458,6 +474,7 @@ mod tests {
             card: serde_json::json!({"v": 2}),
             ttl: None,
             policy: None,
+            requires_approval: false,
         }]);
 
         assert!(r.resolve("shared-id").is_none());

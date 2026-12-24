@@ -253,6 +253,12 @@ pub struct SynapseA2aAgentSpec {
     pub policy: Option<String>,
     #[serde(default)]
     pub card: Option<Value>,
+    /// Task 14, spec §5.5: every `message/send` (or stream-opening call) to
+    /// this agent is parked for human approval regardless of guardrail
+    /// content matches — the CRD-level counterpart of a scanner configured
+    /// with `action = "approve"`.
+    #[serde(default, alias = "requiresApproval")]
+    pub requires_approval: bool,
 }
 
 fn redact_serde_string_values(msg: &str) -> String {
@@ -679,6 +685,7 @@ impl OverlaySource for K8sResourceStore {
                         card: card_val,
                         ttl: None,
                         policy,
+                        requires_approval: spec.requires_approval,
                     })
                 }
                 None => {
@@ -705,6 +712,7 @@ impl OverlaySource for K8sResourceStore {
                         tags: spec.tags,
                         ttl_seconds: None,
                         policy,
+                        requires_approval: spec.requires_approval,
                     })
                 }
             };
@@ -2176,6 +2184,7 @@ mod tests {
                 "endpointUrl": "https://agents.internal/invoice",
                 "tags": ["finance"],
                 "policy": "enterprise",
+                "requiresApproval": true,
                 "card": {
                     "name": "Invoice Agent",
                     "url": "https://agents.internal/invoice",
@@ -2298,10 +2307,16 @@ mod tests {
         let mcp = &overlay.mcp_servers["erp"];
         assert_eq!(mcp.headers["Authorization"], "Bearer mcp-live-secret");
 
-        assert!(matches!(
-            overlay.a2a_agents.get("invoice-agent"),
-            Some(DeclarativeA2aEntry::Inline(_))
-        ));
+        match overlay.a2a_agents.get("invoice-agent") {
+            Some(DeclarativeA2aEntry::Inline(reg)) => {
+                assert!(
+                    reg.requires_approval,
+                    "spec.requiresApproval=true must thread through to the \
+                     declarative A2aRegistration"
+                );
+            }
+            other => panic!("expected an Inline entry for invoice-agent, got {other:?}"),
+        }
         match overlay.a2a_agents.get("seed-agent") {
             Some(DeclarativeA2aEntry::Seed(seed)) => {
                 assert_eq!(
