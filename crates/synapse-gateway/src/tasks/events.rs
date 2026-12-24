@@ -352,13 +352,14 @@ where
 /// marker" without a store call, since `after_seq` has no valid
 /// predecessor to ask the store about.
 ///
-/// A free function (not an `EventLog` method) so both
-/// `EventLog::ensure_truncation_marker`'s append-side check and
-/// [`truncated_at_or_before`]'s replay-side check (review round 2,
-/// Important: the previous replay-side implementation paged through the
-/// whole log from seq 0 — up to ~18 full pages of base64 frame bodies for
-/// a resubscribe near the default 10,000-event cap — when this single
-/// one-row read already answers the question) share one implementation.
+/// A free function (not an `EventLog` method) so it can be called from
+/// outside `impl EventLog` — today only `EventLog::ensure_truncation_marker`'s
+/// append-side check does. (Review round 2's replay-side check also
+/// called this, on the theory that the marker is always the log's single
+/// most recent entry; round 3, Item 1 found that false — see
+/// [`truncated_at_or_before`]'s own docs — and replaced that call with a
+/// cheaper, more robust check that does not depend on this function at
+/// all.)
 async fn last_event_is_truncation_marker(
     broker: &TaskBroker,
     task_id: &str,
@@ -375,44 +376,58 @@ async fn last_event_is_truncation_marker(
         .is_some_and(|event| event.event_type == TRUNCATED_EVENT_TYPE)
 }
 
-/// Review round 1, Finding 6 (and round 2's Critical fix to it): a
-/// resubscribe whose `after_seq` is already at or past the truncation
-/// marker's own seq would otherwise read nothing but empty pages forever
+/// Review round 1, Finding 6 (and two further fixes to it since): a
+/// resubscribe whose `after_seq` is already at or past the point the
+/// cap took effect would otherwise read nothing but empty pages forever
 /// and close cleanly once the task goes terminal — a truncated task's
 /// *empty* history served as though it were complete. Checked once,
-/// before the main tail loop's own per-page detection ever gets a chance
-/// to run (that per-page detection in `translate_page` remains the only
-/// path for a marker that falls *inside* the replay window, i.e.
-/// `marker_seq > after_seq` — this function must say `false` for that
-/// case, not pre-empt it, or the survivors preceding the marker are never
-/// delivered at all).
+/// before the main tail loop's own per-page detection ever gets a
+/// chance to run (that per-page detection in [`translate_page`] remains
+/// the only path for a marker that falls *inside* the replay window,
+/// i.e. `after_seq` small enough that the real survivors preceding the
+/// cap should still be delivered first — this function must say `false`
+/// for that case, not pre-empt it).
 ///
 /// Round 2, Critical: the first version of this function returned `true`
 /// on finding a marker *anywhere* in the pages it scanned, without ever
-/// comparing the marker's own seq to `after_seq` — so any truncated task
-/// whose marker fell within the pages scanned (which, scanning from seq
-/// 0, is every truncated task sooner or later) had *every* resubscribe,
-/// `afterSeq` present or not, answered with the gap frame alone, even
-/// when `after_seq` was small enough that the real survivors preceding
-/// the marker should have been delivered first. Fixed by reading the
-/// task's current overall `last_seq` (one `get`) and asking
-/// [`last_event_is_truncation_marker`] whether *that* position is the
-/// marker: if it is, its own seq *is* that `last_seq`, so comparing it
-/// against `after_seq` is the exact "at or before" check the review
-/// named — and if the marker is not the single most recent entry (an
-/// in-window marker, or one buried under later push-delivery events —
-/// see that function's own caveat), this correctly answers `false` and
-/// leaves the per-page path to do its job.
+/// comparing the marker's own seq to `after_seq` — every resubscribe
+/// against any truncated task got the gap frame alone, survivors
+/// dropped. Fixed (that round) by reading the task's current overall
+/// `last_seq` and asking whether *that* position held the marker,
+/// reasoning that the marker's own seq would then equal `last_seq`.
+///
+/// Round 3, Item 1: that reasoning assumed the marker is always the
+/// log's single most recent entry. It is not: `PushDispatcher::record_push_event`
+/// (Task 9) appends `push_delivery_exhausted`/`push_delivery_dropped`
+/// directly via `TaskStore::append_event`, bypassing `EventLog`'s cap
+/// path (and the marker) entirely, and these events share this task's
+/// own seq sequence (module docs). A log ending `[…, marker @M,
+/// push_delivery_exhausted @M+1]` has `last_seq == M+1`, whose own entry
+/// is *not* the marker — the round-2 check read `false` for every
+/// `after_seq`, so this function never reported the gap, and (because a
+/// marker that precedes `after_seq` is never read into any page either)
+/// neither did the per-page path: an empty history — or, for a
+/// non-terminal task, a tail that never ends — presented as complete.
+///
+/// Fixed by using the cap condition itself,
+/// `record.last_seq >= max_events_per_task`, as the truncation signal
+/// instead of requiring the marker to be the last entry — the same
+/// `get` already in hand makes this available at no extra cost, and it
+/// is exactly the condition under which a marker was, or will
+/// eventually be, ensured (`EventLog::ensure_truncation_marker`),
+/// regardless of how many non-frame events land after it. The one
+/// imprecision this accepts: a task whose *last-ever* frame happens to
+/// land exactly on the cap, with nothing more ever sent (so no marker
+/// is written either, since nothing ever attempts another frame after
+/// it), reads as truncated when it is in fact complete — a conservative
+/// false positive, never the dangerous false-negative direction a
+/// marker-position check gets wrong.
 async fn truncated_at_or_before(broker: &TaskBroker, task_id: &str, after_seq: u64) -> bool {
-    let Some(last_seq) = retry_transient(|| broker.get(task_id))
-        .await
-        .ok()
-        .flatten()
-        .map(|record| record.last_seq)
-    else {
+    let Some(record) = retry_transient(|| broker.get(task_id)).await.ok().flatten() else {
         return false;
     };
-    last_seq <= after_seq && last_event_is_truncation_marker(broker, task_id, last_seq).await
+    let max_events = u64::from(broker.limits().max_events_per_task);
+    record.last_seq >= max_events && after_seq >= max_events
 }
 
 /// One step of [`EventLog::replay_then_tail`]'s `unfold`: waits out
@@ -504,13 +519,22 @@ async fn tail_step(
     // fresh re-read — strictly after the page, so it has had the most
     // possible time to observe the write — whenever the early snapshot
     // came back empty and there is actually a non-empty page to translate.
+    // Review round 3, Item 2: an exhausted re-read must never collapse
+    // into `None` (`.ok().flatten()`) here either — that would translate
+    // this page with `upstream_id: None`, which is a no-op
+    // (`rewrite_outbound`) that hands the client the raw upstream id,
+    // the exact thing this whole replay path exists to prevent. Routed
+    // the same way Critical 2 routes every other exhausted read in this
+    // function: one explicit `-32012` frame, stream ends.
     let upstream_id = match record.as_ref().and_then(|r| r.upstream_task_id.clone()) {
         Some(id) => Some(id),
-        None if !page.is_empty() => retry_transient(|| broker.get(task_id))
-            .await
-            .ok()
-            .flatten()
-            .and_then(|r| r.upstream_task_id),
+        None if !page.is_empty() => match retry_transient(|| broker.get(task_id)).await {
+            Ok(fresh) => fresh.and_then(|r| r.upstream_task_id),
+            Err(()) => {
+                state.finished = true;
+                return Some(vec![store_unavailable_frame()]);
+            }
+        },
         None => None,
     };
     let frames = translate_page(&page, task_id, upstream_id.as_deref());
@@ -547,14 +571,14 @@ fn store_unavailable_frame() -> Bytes {
 /// distinguish frames from the log's other entries, never forward them to
 /// the client as though they were SSE data.
 ///
-/// This is the *only* place a marker inside the replay window
-/// (`marker_seq > after_seq`) is ever turned into the gap frame — the
-/// survivors before it in this same page must reach the client first.
-/// [`truncated_at_or_before`] is the other half of truncation handling,
-/// for the complementary case (`marker_seq <= after_seq`, nothing left
-/// in this page to survive); the two must never both fire for the same
-/// marker, which is exactly why `truncated_at_or_before` reports `false`
-/// for an in-window marker rather than also pre-empting this function.
+/// This is the *only* place a marker inside the replay window — one a
+/// page starting after `after_seq` actually reads — is ever turned into
+/// the gap frame; the survivors before it in this same page must reach
+/// the client first. [`truncated_at_or_before`] is the other half of
+/// truncation handling, for the case where `after_seq` is already past
+/// where the cap took effect (nothing left in any page for this
+/// function to ever see); see that function's own docs for exactly how
+/// the two divide the work and why neither may pre-empt the other.
 fn translate_page(page: &[TaskEvent], synapse_id: &str, upstream_id: Option<&str>) -> Vec<Bytes> {
     page.iter()
         .scan(false, |truncated_seen, event| {
@@ -1796,6 +1820,272 @@ mod tests {
         let gap_text = String::from_utf8_lossy(&frames[2]);
         assert!(gap_text.contains("truncat"), "{gap_text}");
         assert!(gap_text.contains("-32011"), "{gap_text}");
+    }
+
+    /// Round 3, Item 1: the round-2 fix assumed the truncation marker is
+    /// always the log's single most recent entry. It is not —
+    /// `PushDispatcher::record_push_event` (Task 9) appends
+    /// `push_delivery_exhausted`/`push_delivery_dropped` directly via
+    /// `TaskStore::append_event`, bypassing `EventLog`'s cap path (and
+    /// the marker) entirely, sharing this task's own seq sequence. This
+    /// reproduces that exact log shape — `[…, marker, push_delivery_exhausted]`
+    /// — and resubscribes right at the marker's own seq: the gap must
+    /// still be reported even though the log's *current* last entry is
+    /// the push-delivery event, not the marker.
+    ///
+    /// Mutation check: reverting to the round-2 "is the last entry the
+    /// marker" check makes this test fail — see the Task 11 fix report
+    /// for the pasted output.
+    #[tokio::test]
+    async fn replay_then_tail_reports_the_gap_even_when_a_push_delivery_event_lands_after_the_marker(
+    ) {
+        let store: Arc<dyn TaskStore> =
+            Arc::new(synapse_task_store::memory::MemoryTaskStore::new());
+        let broker = Arc::new(TaskBroker::new(
+            store.clone(),
+            TasksMode::Broker,
+            limits_with_cap(2),
+        ));
+        let task_id = new_task(&broker).await;
+        let log = EventLog::new(broker.clone(), Arc::new(GatewayMetrics::default()));
+        for i in 0..4u32 {
+            log.append_then_forward(&task_id, &Bytes::from(format!("data: {{\"n\":{i}}}\n\n")))
+                .await
+                .unwrap();
+        }
+        let marker_seq = broker.get(&task_id).await.unwrap().unwrap().last_seq;
+
+        // Task 9's push-delivery bookkeeping, landing after the marker —
+        // exactly the shape the review described, built the same way
+        // `cap_boundary_skipped_by_an_intervening_event_still_gets_a_marker`
+        // (events.rs's own earlier test) simulates it: a direct
+        // `append_event` call, never through `EventLog`.
+        broker
+            .append_event(
+                &task_id,
+                &NewTaskEvent {
+                    timestamp: Utc::now(),
+                    event_type: "push_delivery_exhausted".to_string(),
+                    details: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+
+        let frames: Vec<Bytes> = tokio::time::timeout(
+            Duration::from_secs(5),
+            log.replay_then_tail(&task_id, marker_seq)
+                .map(|r| r.unwrap())
+                .collect(),
+        )
+        .await
+        .expect(
+            "a truncated log must report the gap immediately, never hang tailing it \
+             just because a push-delivery event landed after the marker",
+        );
+
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        let text = String::from_utf8_lossy(&frames[0]);
+        assert!(text.contains("truncat"), "{text}");
+        assert!(text.contains("-32011"), "{text}");
+    }
+
+    /// Round 3, Item 2: an exhausted re-read of the upstream id (the one
+    /// `tail_step` performs when its early snapshot came back `None` and
+    /// the page just read is non-empty) must never collapse into `None`
+    /// — that would translate the page with no upstream id to rewrite,
+    /// a no-op that hands the client the raw upstream id. Routed the
+    /// same way every other exhausted read in `tail_step` is: the
+    /// explicit `-32012` frame, stream ends.
+    ///
+    /// Mutation check: reverting the re-read to
+    /// `.ok().flatten().and_then(...)` makes this test fail — see the
+    /// Task 11 fix report for the pasted output.
+    #[tokio::test]
+    async fn tail_step_reports_an_explicit_error_when_the_upstream_id_re_read_is_exhausted_instead_of_leaking_the_raw_id(
+    ) {
+        let inner: Arc<dyn TaskStore> =
+            Arc::new(synapse_task_store::memory::MemoryTaskStore::new());
+        let failing: Arc<dyn TaskStore> = Arc::new(FailGetAfterNCallsStore {
+            inner: inner.clone(),
+            calls_allowed: std::sync::atomic::AtomicU64::new(1),
+        });
+        let broker = Arc::new(TaskBroker::new(
+            failing,
+            TasksMode::Broker,
+            TaskLimits::default(),
+        ));
+        let task_id = new_task(&broker).await;
+        // Seeded directly on `inner`, bypassing `broker` (and therefore
+        // the `get`-call budget `FailGetAfterNCallsStore` enforces) —
+        // `EventLog::append_then_forward` itself calls `broker.get` to
+        // read the current `last_seq`, which would otherwise consume the
+        // one allowed call before `tail_step` ever runs.
+        inner
+            .append_event(
+                &task_id,
+                &NewTaskEvent {
+                    timestamp: Utc::now(),
+                    event_type: FRAME_EVENT_TYPE.to_string(),
+                    details: json!({
+                        "frame_b64": B64.encode(
+                            b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"id\":\"upstream-xyz\",\"status\":{\"state\":\"working\"}}}\n\n"
+                        ),
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut state = TailState {
+            last_seq: 0,
+            caught_up: false,
+            finished: false,
+            checked_initial_truncation: true,
+        };
+        let frames = tail_step(&broker, &task_id, &mut state, Duration::from_millis(5))
+            .await
+            .expect("an exhausted re-read still emits one explicit frame before ending");
+
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        let text = String::from_utf8_lossy(&frames[0]);
+        assert!(text.contains("task event log unavailable"), "{text}");
+        assert!(
+            !text.contains("upstream-xyz"),
+            "an exhausted re-read must never leak the raw upstream id: {text}"
+        );
+        assert!(
+            state.finished,
+            "an exhausted re-read must end the stream, not spin forever"
+        );
+    }
+
+    /// Wraps a real `TaskStore` whose `get` call fails unconditionally
+    /// once more than `calls_allowed` calls have been made — for driving
+    /// [`retry_transient`]'s retry budget to exhaustion deterministically
+    /// on a *specific* `get` call (the upstream-id re-read) without
+    /// affecting earlier ones (the record snapshot, task creation).
+    struct FailGetAfterNCallsStore {
+        inner: Arc<dyn TaskStore>,
+        calls_allowed: std::sync::atomic::AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl TaskStore for FailGetAfterNCallsStore {
+        async fn create(&self, record: &TaskRecord) -> Result<(), TaskStoreError> {
+            self.inner.create(record).await
+        }
+        async fn get(&self, task_id: &str) -> Result<Option<TaskRecord>, TaskStoreError> {
+            let allowed = self
+                .calls_allowed
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok();
+            if allowed {
+                self.inner.get(task_id).await
+            } else {
+                Err(TaskStoreError::Backend("injected get failure".into()))
+            }
+        }
+        async fn transition(
+            &self,
+            task_id: &str,
+            to: TaskState,
+            reason: Option<&str>,
+        ) -> Result<TaskRecord, TaskStoreError> {
+            self.inner.transition(task_id, to, reason).await
+        }
+        async fn mark_degraded(&self, task_id: &str) -> Result<TaskRecord, TaskStoreError> {
+            self.inner.mark_degraded(task_id).await
+        }
+        async fn append_event(
+            &self,
+            task_id: &str,
+            event: &NewTaskEvent,
+        ) -> Result<u64, TaskStoreError> {
+            self.inner.append_event(task_id, event).await
+        }
+        async fn read_events(
+            &self,
+            task_id: &str,
+            after_seq: u64,
+            limit: usize,
+        ) -> Result<Vec<TaskEvent>, TaskStoreError> {
+            self.inner.read_events(task_id, after_seq, limit).await
+        }
+        async fn claim_lease(
+            &self,
+            task_id: &str,
+            owner: &str,
+            expected: Option<&str>,
+            ttl: Duration,
+        ) -> Result<LeaseClaim, TaskStoreError> {
+            self.inner.claim_lease(task_id, owner, expected, ttl).await
+        }
+        async fn heartbeat(
+            &self,
+            task_id: &str,
+            owner: &str,
+            ttl: Duration,
+        ) -> Result<(), TaskStoreError> {
+            self.inner.heartbeat(task_id, owner, ttl).await
+        }
+        async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
+            self.inner.expired_leases(limit).await
+        }
+        async fn park(&self, task_id: &str, request: &ParkedRequest) -> Result<(), TaskStoreError> {
+            self.inner.park(task_id, request).await
+        }
+        async fn take_parked(
+            &self,
+            task_id: &str,
+        ) -> Result<Option<ParkedRequest>, TaskStoreError> {
+            self.inner.take_parked(task_id).await
+        }
+        async fn set_push_config(
+            &self,
+            task_id: &str,
+            cfg: &PushConfig,
+        ) -> Result<(), TaskStoreError> {
+            self.inner.set_push_config(task_id, cfg).await
+        }
+        async fn push_configs(&self, task_id: &str) -> Result<Vec<PushConfig>, TaskStoreError> {
+            self.inner.push_configs(task_id).await
+        }
+        async fn delete_push_config(
+            &self,
+            task_id: &str,
+            config_id: &str,
+        ) -> Result<bool, TaskStoreError> {
+            self.inner.delete_push_config(task_id, config_id).await
+        }
+        async fn add_usage(
+            &self,
+            task_id: &str,
+            input: u64,
+            output: u64,
+            cost_usd: f64,
+        ) -> Result<(), TaskStoreError> {
+            self.inner.add_usage(task_id, input, output, cost_usd).await
+        }
+        async fn set_upstream_task_id(
+            &self,
+            task_id: &str,
+            upstream_task_id: &str,
+        ) -> Result<(), TaskStoreError> {
+            self.inner
+                .set_upstream_task_id(task_id, upstream_task_id)
+                .await
+        }
+        fn supports_broker_mode(&self) -> bool {
+            self.inner.supports_broker_mode()
+        }
+        fn backend_name(&self) -> &'static str {
+            "fail-get-after-n-calls-test-double"
+        }
     }
 
     /// Finding 5 (review round 1): `translate_frame` must rewrite only the
