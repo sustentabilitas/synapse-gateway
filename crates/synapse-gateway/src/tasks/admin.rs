@@ -468,7 +468,7 @@ fn approver_identity(ctx: &RequestCtx) -> (Option<String>, Option<String>) {
     (ctx.user.clone(), ctx.agent_id.clone())
 }
 
-/// A stable, deterministic digest of `value` — Ruling B (fix round 1): the
+/// A stable digest of `value` — Ruling B (fix round 1): the
 /// `task_approval` ledger row records this instead of the edited payload
 /// itself. A cost-ledger row is the wrong home for an unbounded A2A message
 /// body, and it may contain exactly the content a guardrail flagged — the
@@ -480,17 +480,27 @@ fn approver_identity(ctx: &RequestCtx) -> (Option<String>, Option<String>) {
 /// it — see `record_approval_ledger`), without the ledger ever copying
 /// sensitive material.
 ///
-/// `DefaultHasher::new()` (equivalent to `::default()` — both construct a
-/// fixed-key `SipHash13`, never a randomized one) is deterministic across
-/// calls within one build, which is all this needs: audit correlation
-/// within one deployment, not a cross-version persistence guarantee or a
-/// security boundary.
+/// SHA-256, hex-encoded (fix round 3; a 64-bit `DefaultHasher` was used
+/// through fix round 2). Two reasons that one had to go, surfaced once the
+/// digest started shipping outside this process (round 2 put it on
+/// `UsageEvent`, published to Pub/Sub and SNS): `DefaultHasher`'s algorithm
+/// is explicitly **not** guaranteed stable across Rust toolchain versions
+/// — a digest recorded today could silently stop reproducing after a
+/// compiler bump, defeating the one claim this value exists to support
+/// ("this operator pushed this exact content, at this time"), which is
+/// inherently a claim about the past and must keep matching the same input
+/// forever, not just within one build; and 64 bits is thin for an audit
+/// identifier whose entire job is "matches or doesn't", with no tolerance
+/// for an accidental collision. `sha2` was already resolved in this
+/// workspace's `Cargo.lock` (pulled in transitively by `sqlx-core`/
+/// `sqlx-macros` at `0.10.9`) before this change added it as this crate's
+/// own direct dependency at the same `0.10` line, so this costs nothing
+/// new to compile.
 fn stable_digest(value: &Value) -> String {
-    use std::hash::{Hash, Hasher};
+    use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(value).unwrap_or_default();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    let digest = Sha256::digest(&bytes);
+    format!("{digest:x}")
 }
 
 /// Restores `parked` exactly as `take_parked` found it. `broker.park` is
@@ -636,15 +646,63 @@ async fn approve_task(
         {
             Some(obj) => obj,
             None => {
+                // Fix round 3 (Important): this refusal is a sibling of
+                // the edit-blocked path just below and must leave the same
+                // kind of audit trace — a digest of whatever the operator
+                // submitted plus a task-event reference — rather than
+                // silently re-parking with no ledger row at all.
+                const REASON: &str = "the parked request's params is not a JSON object; \
+                     a message override cannot be applied to positional params";
+                // Scoped to `edit` itself — the raw `message` value the
+                // operator submitted, stored verbatim at this event's own
+                // `details.submitted_message` below, since there is no
+                // merged `data` to digest instead (the edit was refused
+                // before it could be applied to the parked request at
+                // all).
+                let digest = Some(stable_digest(&edit));
+                let seq = state
+                    .broker
+                    .append_event(
+                        &id,
+                        &NewTaskEvent {
+                            timestamp: Utc::now(),
+                            event_type: "task_approval_edit_blocked".to_string(),
+                            details: json!({
+                                "note": body.note,
+                                "reason": REASON,
+                                "submitted_message": edit,
+                            }),
+                        },
+                    )
+                    .await
+                    .ok();
                 re_park(&state, &id, &parked).await;
-                return bad_request(
+                record_approval_ledger(
+                    &state.gateway,
+                    &ctx,
+                    &tenant,
+                    &id,
+                    &record.agent_id,
                     "invalid_edit_target",
-                    "the parked request's params is not a JSON object; a message override \
-                     cannot be applied to positional params",
+                    &request_id,
+                    digest,
+                    seq,
                 );
+                return bad_request("invalid_edit_target", REASON);
             }
         };
         params_obj.insert("message".to_string(), edit.clone());
+        // Fix round 3: scoped to `edit` (the A2A `message` object the
+        // operator actually supplied in this request's own JSON body, at
+        // `message` top-level) — not `data`, the full resume/edited
+        // payload the `task_approval_edit_blocked` event below stores at
+        // `details.edited`. An auditor who has followed `approval_event_
+        // seq` to that event must extract `edited.body.params.message`
+        // from it (the exact path this same `insert` just wrote `edit`
+        // into) to reproduce this digest — deliberately that path, not
+        // `data` wholesale: the message is what the operator supplied,
+        // the rest of `data` is the gateway's own unedited bookkeeping
+        // (identity headers, policy name, timestamps) around it.
         digest = Some(stable_digest(&edit));
 
         let method = data["body"]["method"]
@@ -840,4 +898,24 @@ fn parse_rfc3339(s: &str) -> Result<chrono::DateTime<Utc>, String> {
     chrono::DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|e| format!("invalid `since` timestamp {s:?}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fix round 3: asserts a literal, known SHA-256 hex digest for a
+    /// known input — stronger evidence than a round-trip (encode then
+    /// decode the same way), since it pins the exact algorithm and byte
+    /// shape rather than only checking internal consistency.
+    /// `printf '%s' '{"text":"hello"}' | shasum -a 256` independently
+    /// confirms the expected value below.
+    #[test]
+    fn stable_digest_matches_a_known_sha256_hex_value() {
+        let value = json!({ "text": "hello" });
+        assert_eq!(
+            stable_digest(&value),
+            "cbbbdcd27692344de5dbab3abcaba413fb0f45307267de7081401576df1cb176"
+        );
+    }
 }

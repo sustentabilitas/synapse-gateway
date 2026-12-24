@@ -44,6 +44,7 @@ futures = { workspace = true }
 async-trait = "0.1"
 bytes = { workspace = true }
 base64 = "0.22"
+sha2 = "0.10"
 llm-guard = "0.2"
 tap = "1"
 uuid = { version = "1", features = ["v4", "v7"] }

@@ -965,10 +965,17 @@ async fn approve_edit_records_a_digest_not_the_payload_in_the_ledger() {
 /// \"message\" in JSON array"); this proves the admin handler refuses with
 /// `400` instead of panicking, and re-parks so the original (still
 /// unresolved) request is not lost.
+///
+/// Fix round 3 (Important): this refusal is a sibling of the edit-blocked
+/// path (`approve_edit_records_a_digest_not_the_payload_in_the_ledger`)
+/// and must leave the same kind of audit trace — a ledger row carrying a
+/// digest of whatever the operator submitted — rather than silently
+/// re-parking with no row at all.
 #[tokio::test]
 async fn approve_with_edit_on_positional_params_refuses_instead_of_panicking() {
     let upstream = MockServer::start().await;
-    let (gw, store) = build_gateway("[guardrails.default]\nscanners = []\n").await;
+    let (gw, store, ledger_store) =
+        build_gateway_with_ledger("[guardrails.default]\nscanners = []\n").await;
     let registry = Arc::new(A2aRegistry::new());
     register_test_agent_requiring_approval(&registry, "worker", &format!("{}/a2a", upstream.uri()));
     let (app, _) = apps_with_auth(gw, registry, true, GatewayAuth::disabled());
@@ -1016,6 +1023,27 @@ async fn approve_with_edit_on_positional_params_refuses_instead_of_panicking() {
         TaskState::InputRequired,
         "the refused edit must re-park the original request, not strand it"
     );
+
+    let rows: Vec<UsageEntry> = ledger_store
+        .entries
+        .lock()
+        .iter()
+        .filter(|e| e.op == "task_approval")
+        .cloned()
+        .collect();
+    assert_eq!(
+        rows.len(),
+        1,
+        "the positional-params refusal must leave an audit trace too, not just the \
+         edit-blocked sibling path: {rows:?}"
+    );
+    let row = &rows[0];
+    assert_eq!(row.status, "invalid_edit_target");
+    assert!(
+        row.approval_digest.is_some(),
+        "must carry a digest of whatever the operator submitted: {row:?}"
+    );
+    assert!(row.approval_event_seq.is_some(), "{row:?}");
 }
 
 #[tokio::test]
