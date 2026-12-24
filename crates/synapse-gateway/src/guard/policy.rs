@@ -48,10 +48,17 @@ pub enum Action {
     /// The "no flagged credential is ever written to the task store"
     /// guarantee is a property of the whole *policy*, not of this action
     /// alone: `guard::validate::check_approve_alongside_unmasked_content_
-    /// scanners` additionally fails boot when a `secrets`/`pii` scanner is
-    /// co-configured in the same policy without itself using `Block` or
-    /// `Mask` — otherwise that scanner's own match would let the credential
-    /// through into the exact request `Approve` parks verbatim.
+    /// scanners` additionally fails boot when a co-configured `secrets`/
+    /// `pii` scanner could itself let a match through un-blocked and
+    /// un-masked — otherwise that scanner's own match would let the
+    /// credential through into the exact request `Approve` parks verbatim.
+    /// Not symmetric between the two kinds: a bare `secrets` scanner (no
+    /// explicit action) is safe as-is — every one of its patterns
+    /// hardcodes `Severity::Block`, so an unset action always resolves to
+    /// `Action::Block` — while `pii` needs an *explicit* `Block`/`Mask`,
+    /// since a shape-only match (email, phone) is deliberately
+    /// `Severity::Warn` and an unset action on it resolves to
+    /// `Action::Log`. `Log`/`Notify`, explicit, are unsafe for both.
     ///
     /// Also valid **only** for A2A agents: `guard::validate::
     /// validate_approve_only_on_a2a` fails boot when a policy using this

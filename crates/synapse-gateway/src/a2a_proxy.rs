@@ -82,20 +82,30 @@ const STREAM_OPENING_METHODS: &[&str] = &[
 /// The only methods the CRD's `requiresApproval` flag (Task 14) does not
 /// park: `tasks/get`/`tasks/cancel` merely query or cancel a task's own
 /// already-brokered record rather than dispatching a new agent *action*,
-/// and `agent/authenticatedExtendedCard` only refreshes the served card.
-/// Deliberately a denylist, not an allowlist like the superseded
-/// `method == "message/send" || STREAM_OPENING_METHODS.contains(..)`
-/// predicate this replaces: an allowlist silently excludes every custom
-/// method too, which is exactly the hole `approve_match_on_a_custom_
-/// method_blocks_instead_of_forwarding` exists to close — an operator who
-/// declared every call to this agent needs a human must have `custom/
-/// execute` parked (or, with no task to park against, blocked) exactly
-/// like `message/send`. `tasks/pushNotificationConfig/*` and `tasks/
-/// resubscribe` never reach this check at all (handled, and returned
-/// from, earlier in this same handler), so they need no entry here.
+/// `agent/authenticatedExtendedCard` only refreshes the served card, and
+/// `tasks/resubscribe` only resumes an existing stream's replay — it must
+/// never flip a task to `InputRequired` on what the caller sees as a
+/// read-only resumption. Deliberately a denylist, not an allowlist like
+/// the superseded `method == "message/send" ||
+/// STREAM_OPENING_METHODS.contains(..)` predicate this replaces: an
+/// allowlist silently excludes every custom method too, which is exactly
+/// the hole `approve_match_on_a_custom_method_blocks_instead_of_
+/// forwarding` exists to close — an operator who declared every call to
+/// this agent needs a human must have `custom/execute` parked (or, with
+/// no task to park against, blocked) exactly like `message/send`.
+///
+/// `tasks/resubscribe` is *not* always handled earlier in this handler
+/// the way `tasks/pushNotificationConfig/*` always is — its own early
+/// return (just above, in the main handler) fires only under
+/// `TasksMode::Broker`; under `Mirror` it deliberately falls through to
+/// the ordinary forwarding path below, the same as `tasks/get` — so it
+/// must be named here too, matching `guard/leaves.rs`'s own
+/// `A2A_CONTROL_METHODS`, which already includes it alongside `tasks/get`/
+/// `tasks/cancel` and the push-config methods for exactly this reason.
 const A2A_QUERY_CONTROL_METHODS: &[&str] = &[
     "tasks/get",
     "tasks/cancel",
+    "tasks/resubscribe",
     "agent/authenticatedExtendedCard",
 ];
 

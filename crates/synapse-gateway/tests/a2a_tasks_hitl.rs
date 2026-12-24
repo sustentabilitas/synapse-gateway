@@ -1069,6 +1069,99 @@ async fn requires_approval_does_not_gate_tasks_get() {
     );
 }
 
+/// Fix round 3, Critical 2: `tasks/resubscribe` under `TasksMode::Mirror`
+/// falls through to the ordinary forwarding path (its own early return in
+/// the main handler fires only under `Broker`) — so it reaches the
+/// `requiresApproval` predicate exactly like `message/send` does, and
+/// must not be gated by it: a resumption call is read-only, never an
+/// agent action, and must never flip a `Working` task to `InputRequired`
+/// or write a `ParkedRequest` row.
+#[tokio::test]
+async fn requires_approval_does_not_gate_tasks_resubscribe_under_mirror_mode() {
+    let upstream = MockServer::start().await;
+    mount_message_send_working(&upstream).await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/a2a"))
+        .and(MethodIs("tasks/resubscribe"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_raw(
+                    b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"id\":\"ignored\",\"status\":{\"state\":\"working\"}}}\n\n"
+                        .to_vec(),
+                    "text/event-stream",
+                ),
+        )
+        .mount(&upstream)
+        .await;
+
+    let (gw, store) = build_gateway("[guardrails.default]\nscanners = []\n").await;
+    let registry = Arc::new(A2aRegistry::new());
+    // Register two agents pointing to the same upstream endpoint:
+    // "worker" (no approval requirement) for creating the task,
+    // "worker-strict" (requires approval) for testing that resubscribe doesn't get gated
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    register_test_agent_requiring_approval(
+        &registry,
+        "worker-strict",
+        &format!("{}/a2a", upstream.uri()),
+    );
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let task_id = create_task(app.clone(), "worker").await;
+    let before = store.get(&task_id).await.unwrap().unwrap();
+    assert_eq!(before.state, TaskState::Working);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/a2a/agents/worker-strict")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "text/event-stream")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "req-resub",
+                        "method": "tasks/resubscribe",
+                        "params": { "id": task_id }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body_text = String::from_utf8_lossy(&bytes);
+    assert!(
+        !body_text.contains("input-required"),
+        "requiresApproval must never gate tasks/resubscribe — a resumption \
+         call is read-only, never an action: {body_text}"
+    );
+    assert!(
+        body_text.contains("working"),
+        "the forwarded upstream frame must reach the client unchanged: {body_text}"
+    );
+    assert!(
+        !upstream.received_requests().await.unwrap().is_empty(),
+        "tasks/resubscribe must still reach upstream under Mirror mode, \
+         proving it was not gated and not parked"
+    );
+
+    let after = store.get(&task_id).await.unwrap().unwrap();
+    assert_eq!(
+        after.state,
+        TaskState::Working,
+        "tasks/resubscribe must never flip the task to InputRequired"
+    );
+    assert!(
+        store.take_parked(&task_id).await.unwrap().is_none(),
+        "tasks/resubscribe must never write a ParkedRequest row"
+    );
+}
+
 /// Important 5: `TaskBroker::park` itself appends no event, so without
 /// persisting the input-required frame, a client reconnecting through
 /// `tasks/resubscribe` would replay an empty history. Asserts the task's

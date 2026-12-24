@@ -331,20 +331,24 @@ fn check_no_approve_in_output(policy: &str, specs: &[ScannerSpec]) -> anyhow::Re
 }
 
 /// Fails when a policy's `scanners` mixes an `action = "approve"` scanner
-/// with a `secrets`/`pii` scanner that is not itself configured to
-/// `"block"` or `"mask"` (i.e. its action is unset — which, for a non-
-/// `Block`-severity match, resolves to `Action::Log` — or is explicitly
-/// `"log"`). "No flagged credential is ever written to the task store"
-/// (the reason `Action::Approve` is restricted to action-risk scanners in
-/// the first place) is a property of the *policy*, not of the approve-
-/// configured scanner alone: a co-configured `secrets`/`pii` scanner that
-/// neither blocks nor masks lets the exact credential or PII it found
-/// through untouched into the same request `handle_approval_park` then
-/// persists verbatim. Reviewed and ruled by the user: extend validation
-/// rather than merely documenting the gap, so an operator who wants
-/// approval-on-exfil *and* logging-on-secrets is forced to pick `mask`
-/// (or `block`) for the secrets/pii scanner instead of silently keeping
-/// the credential on disk.
+/// with a `secrets`/`pii` scanner that could let its own match through
+/// un-blocked and un-masked. "No flagged credential is ever written to
+/// the task store" (the reason `Action::Approve` is restricted to
+/// action-risk scanners in the first place) is a property of the
+/// *policy*, not of the approve-configured scanner alone: a co-configured
+/// `secrets`/`pii` scanner that neither blocks nor masks lets the exact
+/// credential or PII it found through untouched into the same request
+/// `handle_approval_park` then persists verbatim. Reviewed and ruled by
+/// the user: extend validation rather than merely documenting the gap, so
+/// an operator who wants approval-on-exfil *and* logging-on-secrets is
+/// forced to pick `mask` (or `block`) for the secrets/pii scanner instead
+/// of silently keeping the credential on disk.
+///
+/// Deliberately **not** symmetric between the two kinds — see
+/// `content_scanner_may_leak_unblocked`'s own docs for why an *unset*
+/// action is safe for `secrets` but not for `pii`; a fix-round-1 version
+/// of this check treated both the same and refused a safe configuration
+/// as a result.
 fn check_approve_alongside_unmasked_content_scanners(
     policy: &str,
     specs: &[ScannerSpec],
@@ -352,10 +356,7 @@ fn check_approve_alongside_unmasked_content_scanners(
     if !specs.iter().any(|s| s.action() == Some(Action::Approve)) {
         return Ok(());
     }
-    match specs.iter().find(|s| {
-        matches!(s.kind(), "secrets" | "pii")
-            && !matches!(s.action(), Some(Action::Block) | Some(Action::Mask))
-    }) {
+    match specs.iter().find(|s| content_scanner_may_leak_unblocked(s)) {
         Some(s) => anyhow::bail!(
             "policy '{policy}': scanner '{}' is configured alongside an \"approve\"-actioned \
              scanner but does not use action \"block\" or \"mask\" — a parked request would \
@@ -366,6 +367,36 @@ fn check_approve_alongside_unmasked_content_scanners(
         ),
         None => Ok(()),
     }
+}
+
+/// Whether a `secrets`/`pii` scanner spec could let its own match through
+/// un-blocked and un-masked — `false` for every other scanner kind, which
+/// this check does not apply to at all.
+///
+/// Not symmetric between the two kinds, verified against the actual
+/// scanner definitions rather than assumed:
+///
+/// - `secrets` (`SecretsScan::new`, `guard/scanners.rs`): every one of its
+///   nine patterns is built through the `secret_pattern` helper, which
+///   hardcodes `.with_severity(Severity::Block)`, and `build()` offers no
+///   severity override for `"secrets"`. So an *unset* action resolves,
+///   via `effect()`'s severity-driven default, to `Action::Block` for
+///   every possible match — genuinely safe, identical to spelling out
+///   `action = "block"`. Only an *explicit* `Log`/`Notify` is unsafe: it
+///   overrides that default and neuters the block for every match
+///   regardless of severity.
+/// - `pii` (`llm_guard::PiiPatterns`): not uniform. A checksum-validated
+///   match (credit card via Luhn, IBAN via mod-97) is `Severity::Block`,
+///   but a shape-only match (email, phone — no checksum to run) is
+///   deliberately `Severity::Warn`, so the caller can decide whether to
+///   refuse or just log + redact. An *unset* action resolves a `Warn`
+///   match to `Action::Log` — exactly the "neither blocks nor masks" case
+///   this restriction exists to catch — so `pii` needs an *explicit*
+///   `Block`/`Mask` to be safe; unset is not enough.
+fn content_scanner_may_leak_unblocked(s: &ScannerSpec) -> bool {
+    let explicitly_safe = matches!(s.action(), Some(Action::Block) | Some(Action::Mask));
+    let unset_is_safe = s.kind() == "secrets" && s.action().is_none();
+    matches!(s.kind(), "secrets" | "pii") && !explicitly_safe && !unset_is_safe
 }
 
 /// Fails at boot (and on every later hot-reload candidate) when a policy
@@ -392,6 +423,20 @@ fn check_approve_alongside_unmasked_content_scanners(
 /// only explicit references (e.g. `RouteTable::route_policies`) would miss
 /// that pairing entirely; `RouteTable`/`EmbeddingRouteTable::
 /// effective_policies` resolve it the same way the request path does.
+///
+/// Also checks two surfaces no caller-supplied reference set could ever
+/// enumerate, because neither is alias-bound — both resolve to the
+/// literal name `"default"` unconditionally, verified by reading each
+/// call site rather than assumed to share one pattern (fix round 2's own
+/// lesson):
+/// - The Gemini-native passthrough lane's own fallback
+///   (`RouteTable::passthrough_policies`): for a model *no route lists at
+///   all*, it returns `["default"]` — reachable for any caller-supplied
+///   model string, needing zero `routes.toml` content, so this is always
+///   in scope, not merely when routes happen to be configured.
+/// - The Jev-native passthrough lane (`server.rs`'s `forward_jev`):
+///   screens every request via `guard_lane(..., None, GuardLane::Jev,
+///   ...)` — always `None`, never alias-dependent at all.
 pub fn validate_approve_only_on_a2a<'a>(
     guardrails: Option<&GuardrailsConfig>,
     chat_routes: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -409,6 +454,15 @@ pub fn validate_approve_only_on_a2a<'a>(
         embedding_routes,
     )?;
     check_no_approve_ref(cfg, "mcp", "mcp server", mcp_servers)?;
+    check_no_approve_ref(
+        cfg,
+        "passthrough",
+        "passthrough lane",
+        [
+            ("gemini-native (any model no route lists)", "default"),
+            ("jev-native", "default"),
+        ],
+    )?;
     Ok(())
 }
 
@@ -883,7 +937,12 @@ mod tests {
 
     #[test]
     fn approve_policy_named_only_by_a2a_passes() {
-        let approve_cfg = cfg(APPROVE_POLICY);
+        // Named anything *other* than "default" — the two constant-
+        // fallback passthrough surfaces (fix round 3, Important 3) always
+        // reach "default" regardless of routes.toml content, so a policy
+        // actually scoped to A2A only must not be named that.
+        let approve_cfg = cfg(r#"[guardrails.a2a-only]
+            scanners = [{ type = "role_override", action = "approve" }]"#);
         // No chat/embedding/mcp refs at all — only A2A would ever name
         // this policy, which is exactly what `Action::Approve` is for.
         assert!(validate_approve_only_on_a2a(
@@ -911,31 +970,78 @@ mod tests {
         .is_ok());
     }
 
+    /// Fix round 3, Important 3: a policy named `"default"` carrying an
+    /// approve scanner fails boot *even with zero chat/embedding/mcp refs
+    /// at all* — the Gemini-native passthrough fallback (any model no
+    /// route lists) and the Jev-native passthrough lane both resolve to
+    /// exactly that literal name unconditionally, so no amount of leaving
+    /// routes/embeddings/mcp unconfigured makes this configuration safe.
     #[test]
-    fn approve_alongside_unmasked_secrets_scanner_fails_validation() {
-        let err = check(
-            r#"[guardrails.p]
-            scanners = [{ type = "role_override", action = "approve" }, { type = "secrets" }]"#,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("'p'") && err.contains("secrets"), "{err}");
-
-        let err_explicit_log = check(
-            r#"[guardrails.p]
-            scanners = [{ type = "role_override", action = "approve" },
-                        { type = "secrets", action = "log" }]"#,
+    fn approve_policy_named_default_fails_boot_via_constant_passthrough_fallback_alone() {
+        let cfg = cfg(APPROVE_POLICY);
+        let err = validate_approve_only_on_a2a(
+            Some(&cfg),
+            std::iter::empty(),
+            std::iter::empty(),
+            std::iter::empty(),
         )
         .unwrap_err()
         .to_string();
         assert!(
-            err_explicit_log.contains("'p'") && err_explicit_log.contains("secrets"),
-            "{err_explicit_log}"
+            err.contains("passthrough")
+                && err.contains("'default'")
+                && err.contains("role_override")
+                && err.contains("approve"),
+            "{err}"
         );
     }
 
     #[test]
-    fn approve_alongside_unmasked_pii_scanner_fails_validation() {
+    fn approve_alongside_a_bare_secrets_scanner_passes_validation() {
+        // Fix round 3, Critical 1: every `secrets` pattern hardcodes
+        // `Severity::Block` (`secret_pattern`, `guard/scanners.rs`), and
+        // `build()` offers no severity override for `"secrets"`, so an
+        // *unset* action always resolves to `Action::Block` — a blocking
+        // match never reaches `approve_scanners` at all (`guard/
+        // engine.rs`'s blockers-take-precedence check). This is safe, and
+        // must not fail boot: a fix-round-1 version of this check treated
+        // it the same as `pii` and refused this exact safe configuration.
+        check(
+            r#"[guardrails.p]
+            scanners = [{ type = "role_override", action = "approve" }, "secrets"]"#,
+        )
+        .unwrap();
+        check(
+            r#"[guardrails.p]
+            scanners = [{ type = "role_override", action = "approve" }, { type = "secrets" }]"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn approve_alongside_secrets_set_to_log_or_notify_fails_validation() {
+        // An *explicit* Log/Notify, unlike an unset action, overrides the
+        // scanner's own always-Block severity and genuinely neither
+        // blocks nor masks — still unsafe.
+        for action in ["log", "notify"] {
+            let err = check(&format!(
+                r#"[guardrails.p]
+                scanners = [{{ type = "role_override", action = "approve" }},
+                            {{ type = "secrets", action = "{action}" }}]"#
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("'p'") && err.contains("secrets"), "{err}");
+        }
+    }
+
+    #[test]
+    fn approve_alongside_an_unset_or_logged_pii_scanner_fails_validation() {
+        // Unlike `secrets`, `pii` (`llm_guard::PiiPatterns`) is not
+        // uniform severity: a shape-only match (email, phone) is
+        // `Severity::Warn`, which an unset action resolves to
+        // `Action::Log` — so unset is *not* safe for `pii`, unlike for
+        // `secrets`.
         let err = check(
             r#"[guardrails.p]
             scanners = [{ type = "data_exfil", action = "approve" }, { type = "pii" }]"#,
@@ -943,6 +1049,18 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("'p'") && err.contains("pii"), "{err}");
+
+        let err_log = check(
+            r#"[guardrails.p]
+            scanners = [{ type = "data_exfil", action = "approve" },
+                        { type = "pii", action = "log" }]"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_log.contains("'p'") && err_log.contains("pii"),
+            "{err_log}"
+        );
     }
 
     #[test]
@@ -952,6 +1070,15 @@ mod tests {
             scanners = [{ type = "role_override", action = "approve" },
                         { type = "secrets", action = "mask" },
                         { type = "pii", action = "block" }]"#,
+        )
+        .unwrap();
+        // Explicit "block" on secrets, and explicit "mask" on pii, both
+        // safe too.
+        check(
+            r#"[guardrails.p]
+            scanners = [{ type = "role_override", action = "approve" },
+                        { type = "secrets", action = "block" },
+                        { type = "pii", action = "mask" }]"#,
         )
         .unwrap();
     }
