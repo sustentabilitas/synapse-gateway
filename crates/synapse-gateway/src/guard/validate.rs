@@ -3,6 +3,7 @@
 use crate::config::GuardrailsMode;
 use crate::routing::embeddings::EmbeddingRouteTable;
 use crate::routing::table::RouteTable;
+use crate::tasks::TasksMode;
 
 use super::policy::{Action, ClassifierConfig, GuardrailsConfig, Policy, ScannerSpec};
 
@@ -161,6 +162,63 @@ pub fn validate_mcp_policies(
         .iter()
         .filter_map(|s| s.policy.as_deref().map(|p| (s.name.as_str(), p)));
     validate_mcp_policy_refs(mode, path, guardrails, servers)
+}
+
+/// Fails at boot (and on every later hot-reload candidate, since this is
+/// called from the same `build_candidate_inputs` path both go through) when
+/// an approval-gated setting — a policy scanner's `action = "approve"`, or
+/// an A2A agent's `requiresApproval` — is configured while
+/// `SYNAPSE_TASKS_MODE` is `Disabled`.
+///
+/// This is deliberately a hard failure, not a `warn!`: `TasksMode::Disabled`
+/// means no task store is ever connected, so `Action::Approve` (and the
+/// CRD's `requiresApproval`) would have nowhere to park a request — the
+/// operator's own stated intent ("this must not reach the agent without a
+/// human") would silently do nothing at request time instead. Guardrail
+/// policies and `SYNAPSE_TASKS_MODE` are configured independently, so this
+/// is easy to misconfigure; catching it here surfaces the conflict once, at
+/// boot, before any traffic, rather than once per request into a log line
+/// an operator has to go looking for.
+///
+/// Scoped to what is known declaratively at boot/reload time (the seed file
+/// and the k8s overlay's `a2a_agents`, merged into one `DeclarativeA2aEntry`
+/// map by the caller) — the same scope `validate_a2a_policies` already has
+/// for policy references. An agent registered later through the runtime
+/// admin API is outside this check, exactly as it is outside every other
+/// boot-time validation in this module.
+pub fn validate_approve_requires_tasks_enabled<'a>(
+    tasks_mode: TasksMode,
+    guardrails: Option<&GuardrailsConfig>,
+    a2a_agents: impl IntoIterator<Item = (&'a str, bool)>,
+) -> anyhow::Result<()> {
+    if tasks_mode != TasksMode::Disabled {
+        return Ok(());
+    }
+    if let Some(cfg) = guardrails {
+        if let Some((name, scanner)) = cfg.guardrails.iter().find_map(|(name, p)| {
+            p.scanners
+                .iter()
+                .find(|s| s.action() == Some(Action::Approve))
+                .map(|s| (name.as_str(), s.kind()))
+        }) {
+            anyhow::bail!(
+                "policy '{name}': scanner '{scanner}' uses action \"approve\", but \
+                 SYNAPSE_TASKS_MODE is disabled; approval parking requires a task \
+                 store (set SYNAPSE_TASKS_MODE=mirror or broker)"
+            );
+        }
+    }
+    if let Some((id, _)) = a2a_agents
+        .into_iter()
+        .find(|(_, requires_approval)| *requires_approval)
+    {
+        anyhow::bail!(
+            "a2a agent '{id}' sets requiresApproval=true, but SYNAPSE_TASKS_MODE \
+             is disabled; approval parking requires a task store (set \
+             SYNAPSE_TASKS_MODE=mirror or broker)"
+        );
+    }
+    Ok(())
 }
 
 const MASKABLE: [&str; 3] = ["secrets", "pii", "ban_substrings"];
@@ -572,6 +630,82 @@ mod tests {
             err.contains("'p'") && err.contains("classifier") && err.contains("approve"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn approve_action_configured_with_tasks_disabled_fails_boot_naming_policy_and_mode() {
+        let cfg = cfg(r#"[guardrails.p]
+            scanners = [{ type = "role_override", action = "approve" }]"#);
+        let err = validate_approve_requires_tasks_enabled(
+            TasksMode::Disabled,
+            Some(&cfg),
+            std::iter::empty(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("'p'")
+                && err.contains("role_override")
+                && err.contains("approve")
+                && err.to_ascii_lowercase().contains("disabled"),
+            "error must name both the offending policy/scanner and the mode: {err}"
+        );
+    }
+
+    #[test]
+    fn agent_requires_approval_with_tasks_disabled_fails_boot_naming_agent_and_mode() {
+        // No guardrail policy at all — the agent's own `requiresApproval`
+        // flag is the only reason this must fail, proving the agent check
+        // runs independently of the guardrails-config check above it.
+        let err = validate_approve_requires_tasks_enabled(
+            TasksMode::Disabled,
+            None,
+            [("ghg-agent", true)],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("'ghg-agent'")
+                && err.to_ascii_lowercase().contains("disabled")
+                && err.contains("SYNAPSE_TASKS_MODE"),
+            "error must name both the offending agent and the mode: {err}"
+        );
+    }
+
+    #[test]
+    fn approve_configured_with_tasks_enabled_passes() {
+        let cfg = cfg(r#"[guardrails.p]
+            scanners = [{ type = "role_override", action = "approve" }]"#);
+        assert!(validate_approve_requires_tasks_enabled(
+            TasksMode::Mirror,
+            Some(&cfg),
+            [("ghg-agent", true)],
+        )
+        .is_ok());
+        assert!(validate_approve_requires_tasks_enabled(
+            TasksMode::Broker,
+            Some(&cfg),
+            [("ghg-agent", true)],
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn neither_approve_nor_requires_approval_passes_even_with_tasks_disabled() {
+        let cfg =
+            cfg("[guardrails.p]\nscanners = [{ type = \"role_override\", action = \"block\" }]");
+        assert!(validate_approve_requires_tasks_enabled(
+            TasksMode::Disabled,
+            Some(&cfg),
+            [("agent-a", false), ("agent-b", false)],
+        )
+        .is_ok());
+        assert!(validate_approve_requires_tasks_enabled(
+            TasksMode::Disabled,
+            None,
+            std::iter::empty()
+        )
+        .is_ok());
     }
 
     #[test]

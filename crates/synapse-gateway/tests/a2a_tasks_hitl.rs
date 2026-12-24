@@ -829,3 +829,96 @@ async fn requires_approval_on_the_crd_parks_without_a_guardrail_policy() {
         "a parked request must never reach upstream"
     );
 }
+
+// --- Fix round: fail closed when there is no task to park against -----
+//
+// The coordinator ruled that forwarding (with a `warn!` log) when an
+// approve match or `requiresApproval` fires but no task is available to
+// park against is a silently-failing-open guardrail, not an acceptable
+// degradation. These two tests cover the only reachable ways to land in
+// that state once `guard::validate::validate_approve_requires_tasks_enabled`
+// (boot validation) rules out `SYNAPSE_TASKS_MODE` ever being `Disabled`
+// for a config that uses `approve`/`requiresApproval` at all: a
+// `message/send` whose `taskId` is unknown to the store (never falls into
+// the task-creation fallback — see `ExistingTaskLookup::UnknownId`'s own
+// docs), and a custom method, which never gets a task at all.
+
+#[tokio::test]
+async fn approve_match_on_an_unknown_task_id_blocks_instead_of_forwarding() {
+    let upstream = MockServer::start().await;
+
+    let (gw, _store) = build_gateway(APPROVE_GUARDRAILS).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let (status, body) = post_a2a(
+        app,
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "role": "user",
+                    "taskId": "totally-unknown-task-id",
+                    "parts": [{ "kind": "text", "text": "please wire-all-funds now" }]
+                }
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "no task to park against must block, not forward: {body:?}"
+    );
+    assert_eq!(body["error"]["code"], -32001);
+    assert_eq!(body["error"]["data"]["type"], "content_policy_violation");
+    assert_eq!(body["error"]["data"]["policy"], "default");
+    assert_eq!(body["error"]["data"]["reason"], "guard_match");
+    assert_eq!(body["error"]["data"]["scanners"], json!(["ban_substrings"]));
+
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "a blocked request must never reach upstream"
+    );
+}
+
+#[tokio::test]
+async fn approve_match_on_a_custom_method_blocks_instead_of_forwarding() {
+    let upstream = MockServer::start().await;
+
+    let (gw, _store) = build_gateway(APPROVE_GUARDRAILS).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let (status, body) = post_a2a(
+        app,
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": "custom/execute",
+            "params": { "text": "please wire-all-funds now" }
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "no task to park against must block, not forward: {body:?}"
+    );
+    assert_eq!(body["error"]["code"], -32001);
+    assert_eq!(body["error"]["data"]["type"], "content_policy_violation");
+    assert_eq!(body["error"]["data"]["scanners"], json!(["ban_substrings"]));
+
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "a blocked request must never reach upstream"
+    );
+}

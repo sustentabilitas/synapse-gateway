@@ -966,22 +966,41 @@ async fn proxy_a2a_agent(
                 )
                 .await;
             }
-            // No task to park against — no task store configured
-            // (`TasksMode::Disabled`), or this method carries no task
-            // semantics at all (a custom method a guard match can still
-            // fire on). Approval cannot be honoured without somewhere
-            // durable to park, so this degrades to forwarding the request
-            // exactly as it would have before Task 14 — the same
-            // zero-change-when-disabled guarantee every other task-aware
-            // path in this handler keeps.
+            // No task to park against. Boot/reload validation
+            // (`guard::validate::validate_approve_requires_tasks_enabled`)
+            // guarantees that whenever any policy's scanner or any agent's
+            // `requiresApproval` could reach this point at all,
+            // `SYNAPSE_TASKS_MODE` is not `Disabled` — a config that pairs
+            // `action = "approve"` (or `requiresApproval: true`) with
+            // `Disabled` never boots. So the only way to land here is
+            // `task_broker: Some` but no task resolved for *this specific*
+            // request: a custom method a guard match can still fire on, or
+            // a `message/send`/stream-open call carrying a task id unknown
+            // to the store (`ExistingTaskLookup::UnknownId` deliberately
+            // never falls into the creation fallback — see its own docs).
+            // Approve cannot be honoured without somewhere durable to park
+            // it, so this blocks with the same content-policy response
+            // shape a genuine scanner block uses, rather than silently
+            // forwarding the exact content an operator configured a human
+            // gate for — a `warn!` log is not an access control.
             _ => {
-                tracing::warn!(
-                    target: "synapse::guard",
-                    agent = %id,
-                    method = %method,
-                    reason,
-                    "approval required but no task is available to park against; \
-                     forwarding without an approval gate"
+                telemetry.record(initial_mode, "blocked", "blocked").await;
+                return jsonrpc_error_response(
+                    StatusCode::BAD_REQUEST,
+                    &request_id,
+                    rpc_id,
+                    -32001,
+                    &format!(
+                        "Request requires approval under policy '{policy}' but no task \
+                         is available to park against"
+                    ),
+                    Some(json!({
+                        "type": "content_policy_violation",
+                        "policy": policy,
+                        "scanners": scanners,
+                        "reason": reason,
+                    })),
+                    Some("blocked"),
                 );
             }
         }

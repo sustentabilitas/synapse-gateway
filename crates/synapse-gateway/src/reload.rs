@@ -23,8 +23,8 @@ use crate::embeddings::EmbeddingProvider;
 use crate::extensions::ExtensionChain;
 use crate::gateway::{Gateway, GatewaySnapshot, GatewaySnapshotParts};
 use crate::guard::{
-    validate_a2a_policy_refs, validate_guardrails, validate_mcp_policy_refs, GuardrailsConfig,
-    Policy,
+    validate_a2a_policy_refs, validate_approve_requires_tasks_enabled, validate_guardrails,
+    validate_mcp_policy_refs, GuardrailsConfig, Policy,
 };
 use crate::jev_native::JevNativeProvider;
 use crate::ledger::LedgerHandle;
@@ -124,6 +124,14 @@ impl DeclarativeA2aEntry {
         match self {
             Self::Seed(seed) => seed.policy.as_deref(),
             Self::Inline(reg) => reg.policy.as_deref(),
+        }
+    }
+
+    /// See [`synapse_a2a::registry::RegisteredA2aAgent::requires_approval`].
+    pub fn requires_approval(&self) -> bool {
+        match self {
+            Self::Seed(seed) => seed.requires_approval,
+            Self::Inline(reg) => reg.requires_approval,
         }
     }
 }
@@ -810,6 +818,20 @@ fn build_candidate_inputs(
         &config.guardrails_path,
         guardrails.as_ref(),
         mcp_policy_refs,
+    )?;
+
+    // Task 14 fix round: an `action = "approve"` scanner or an agent's own
+    // `requiresApproval` with `SYNAPSE_TASKS_MODE` disabled is a guardrail
+    // that silently does nothing at request time — fail this candidate
+    // (boot, or any later hot-reload through this same path) outright
+    // rather than let it through on a `warn!`.
+    let a2a_requires_approval = a2a_entries
+        .values()
+        .map(|entry| (entry.id(), entry.requires_approval()));
+    validate_approve_requires_tasks_enabled(
+        config.tasks_mode,
+        guardrails.as_ref(),
+        a2a_requires_approval,
     )?;
 
     let catalog = Catalog::rebuild_preserving(
@@ -2078,6 +2100,56 @@ policy = "strict"
         let summary2 = coordinator.reload(ReloadTrigger::K8s).await.unwrap();
         assert_eq!(summary2.revision, 2);
         assert_eq!(summary2.routes, 2);
+    }
+
+    /// Task 14 fix round: proves the real `ReloadCoordinator::bootstrap`
+    /// wiring — not just the unit-level `validate_approve_requires_tasks_
+    /// enabled` function — fails when a declarative `SynapseA2aAgent`
+    /// (via the k8s overlay, same `DeclarativeA2aEntry` the seed-file path
+    /// also funnels through) sets `requiresApproval: true` while
+    /// `SYNAPSE_TASKS_MODE` is left at its default (`disabled`). A
+    /// guardrail that silently does nothing at request time must fail
+    /// loudly at boot instead.
+    #[tokio::test]
+    async fn boot_fails_when_requires_approval_is_set_but_tasks_mode_is_disabled() {
+        let empty_dir = TempDir::new().unwrap();
+        let mut overlay = ConfigOverlay::default();
+        overlay.a2a_agents.insert(
+            "approval-agent".into(),
+            DeclarativeA2aEntry::Inline(synapse_a2a::A2aRegistration {
+                id: "approval-agent".into(),
+                name: "Approval Agent".into(),
+                description: "d".into(),
+                endpoint_url: "https://approval-agent.internal/a2a".into(),
+                card_url: "https://approval-agent.internal/.well-known/agent.json".into(),
+                tags: vec![],
+                card: agent_card("Approval Agent", "https://approval-agent.internal/a2a"),
+                ttl: None,
+                policy: None,
+                requires_approval: true,
+            }),
+        );
+        let overlay_source = Arc::new(MockOverlaySource {
+            state: Mutex::new(overlay),
+        });
+
+        let err = ReloadCoordinator::bootstrap(
+            base_config(empty_dir.path(), &[("SYNAPSE_GUARDRAILS", "optional")]),
+            test_ledger(),
+            GatewayMetrics::noop(),
+            Some(overlay_source),
+        )
+        .await
+        .err()
+        .expect(
+            "requiresApproval=true with SYNAPSE_TASKS_MODE disabled (the \
+             default) must fail boot, not silently succeed",
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("approval-agent") && msg.to_ascii_lowercase().contains("disabled"),
+            "error must name both the offending agent and the mode: {msg}"
+        );
     }
 
     #[cfg(unix)]
