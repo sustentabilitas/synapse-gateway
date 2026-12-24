@@ -515,8 +515,16 @@ fn stable_digest(value: &Value) -> String {
 /// task retryable, not a second place for that decision to be made. A
 /// failure here is logged, since it means the task may now need manual
 /// intervention (stuck `InputRequired` with no parked row).
-async fn re_park(state: &AdminState, id: &str, parked: &ParkedRequest) {
-    if let Err(e) = state.broker.park(id, parked).await {
+///
+/// `pub(crate)`, taking the broker directly rather than this module's own
+/// `AdminState`: fix round 1, Important 3 makes `tasks/dispatch.rs`'s
+/// `maybe_expire` the third sibling of this exact pattern (`approve`'s
+/// durable-append failure, `reject`'s state-write failure, and now the
+/// approval-TTL sweep's own expiry `apply` failure) — one re-park
+/// implementation shared across all three, not a duplicated copy per
+/// module.
+pub(crate) async fn re_park(broker: &TaskBroker, id: &str, parked: &ParkedRequest) {
+    if let Err(e) = broker.park(id, parked).await {
         tracing::warn!(
             target: "synapse::tasks",
             task_id = %id,
@@ -677,7 +685,7 @@ async fn approve_task(
                     )
                     .await
                     .ok();
-                re_park(&state, &id, &parked).await;
+                re_park(&state.broker, &id, &parked).await;
                 record_approval_ledger(
                     &state.gateway,
                     &ctx,
@@ -732,7 +740,7 @@ async fn approve_task(
                 )
                 .await
                 .ok();
-            re_park(&state, &id, &parked).await;
+            re_park(&state.broker, &id, &parked).await;
             record_approval_ledger(
                 &state.gateway,
                 &ctx,
@@ -795,7 +803,7 @@ async fn approve_task(
             // deleted the only other copy), so its failure must not be
             // swallowed into a `warn!` behind a `200`. Restore the
             // original parked request and fail loudly.
-            re_park(&state, &id, &parked).await;
+            re_park(&state.broker, &id, &parked).await;
             service_unavailable(format!(
                 "failed to durably record the approval decision: {e}"
             ))
@@ -843,7 +851,7 @@ async fn reject_task(
     {
         Ok(outcome) => outcome.record,
         Err(e) => {
-            re_park(&state, &id, &parked).await;
+            re_park(&state.broker, &id, &parked).await;
             return service_unavailable(format!(
                 "failed to durably record the rejection decision: {e}"
             ));

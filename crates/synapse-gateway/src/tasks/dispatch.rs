@@ -16,10 +16,16 @@
 //!
 //! - **still awaiting a decision** — `TaskListRow::parked` is `Some`. The
 //!   approval-TTL sweep ([`sweep_once`] → [`maybe_expire`]) owns this one:
-//!   past `TaskLimits::approval_ttl` since the task entered `InputRequired`
-//!   (`TaskRecord::updated_at`, bumped by `TaskStore::park` and touched by
-//!   nothing else while a request sits there unresolved), it is rejected
-//!   with `failure_reason = "approval_expired"`.
+//!   past `TaskLimits::approval_ttl` since the parked request was created
+//!   (`ParkedRequest::data["created_at"]`, stamped once by
+//!   `handle_approval_park` and never touched again), it is rejected with
+//!   `failure_reason = "approval_expired"`. **Not** `TaskRecord::updated_at`
+//!   (fix round 1, Important 4): that column is bumped by `append_event`
+//!   and `mark_degraded` too, not only by `park` — a `push_delivery_
+//!   exhausted`/`push_delivery_dropped` append on a parked task would
+//!   otherwise restart this clock every time one fires. A parked row
+//!   written before `created_at` existed falls back to `updated_at`, the
+//!   best available approximation for data that predates the field.
 //! - **approved, not yet dispatched** — `take_parked` already consumed the
 //!   row (Task 15's `approve_task`), so `parked` is `None`. This is
 //!   [`dispatch_approved`]'s job: claim the task's lease via the store's
@@ -87,11 +93,15 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::Utc;
 use serde_json::{json, Value};
 use synapse_a2a::A2aRegistry;
-use synapse_task_store::{LeaseClaim, NewTaskEvent, TaskListFilter, TaskRecord, TaskState};
+use synapse_task_store::{
+    LeaseClaim, NewTaskEvent, ParkedRequest, TaskListFilter, TaskRecord, TaskState,
+};
 
+use crate::a2a_proxy::MAX_PARKED_BODY_BYTES;
 use crate::gateway::{Gateway, RequestCtx};
 use crate::quotas::{QuotaCheck, QuotaSurface, QuotaTarget};
 
+use super::admin::re_park;
 use super::machine::{derive_event_from_envelope, TaskBroker, UpstreamEvent};
 use super::rewrite::extract_upstream_task_id;
 use super::state_to_str;
@@ -100,6 +110,13 @@ use super::state_to_str;
 /// response — see the module docs on why this is distinct from
 /// `events::FRAME_EVENT_TYPE`.
 const DISPATCH_RESULT_EVENT_TYPE: &str = "dispatch_result";
+
+/// `event_type` for the durable "this approval was acted on" marker (fix
+/// round 1, Important 2 / Ruling D). Appended once, immediately after this
+/// worker wins the lease and re-confirms a dispatchable approval is still
+/// present, strictly before the live upstream call — see
+/// [`dispatch_approved`] and [`pending_approval`].
+const TASK_DISPATCHED_EVENT_TYPE: &str = "task_dispatched";
 
 /// How many tasks [`sweep_once`] pages through per call to `TaskBroker::list`.
 /// `synapse_task_store::MAX_TASK_LIST_LIMIT` — every backend caps a single
@@ -205,7 +222,7 @@ async fn sweep_once(broker: &TaskBroker, clients: &DispatchClients, owner: &str)
 
         for row in rows {
             match row.parked {
-                Some(_) => maybe_expire(broker, clients, &row.record).await,
+                Some(parked) => maybe_expire(broker, clients, &row.record, &parked).await,
                 None => dispatch_approved(broker, clients, owner, &row.record).await,
             }
         }
@@ -220,18 +237,38 @@ async fn sweep_once(broker: &TaskBroker, clients: &DispatchClients, owner: &str)
     }
 }
 
+/// The instant `TaskLimits::approval_ttl` counts down from — see the module
+/// docs' "still awaiting a decision" bullet (fix round 1, Important 4) for
+/// why this is `parked.data["created_at"]`, not `TaskRecord::updated_at`.
+/// Falls back to `updated_at` only when `created_at` is absent or
+/// unparseable (a parked row written before Task 14 started stamping it).
+fn approval_started_at(record: &TaskRecord, parked: &ParkedRequest) -> chrono::DateTime<Utc> {
+    parked
+        .data
+        .get("created_at")
+        .and_then(Value::as_str)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or(record.updated_at)
+}
+
 /// Rejects `record` with `failure_reason = "approval_expired"` once
-/// `TaskLimits::approval_ttl` has elapsed since it entered `InputRequired`
-/// — but only if it is genuinely still awaiting a decision. `take_parked`
-/// is the single-shot arbiter (the same one Task 15's `approve`/`reject`
-/// routes rely on): if an operator's decision landed in the window between
-/// this sweep's `list` snapshot and this call, `take_parked` returns
-/// `Ok(None)` and this is a no-op — the task is left exactly as the
-/// decision left it, never double-resolved.
-async fn maybe_expire(broker: &TaskBroker, clients: &DispatchClients, record: &TaskRecord) {
+/// `TaskLimits::approval_ttl` has elapsed since it was parked — but only if
+/// it is genuinely still awaiting a decision. `take_parked` is the
+/// single-shot arbiter (the same one Task 15's `approve`/`reject` routes
+/// rely on): if an operator's decision landed in the window between this
+/// sweep's `list` snapshot and this call, `take_parked` returns `Ok(None)`
+/// and this is a no-op — the task is left exactly as the decision left it,
+/// never double-resolved.
+async fn maybe_expire(
+    broker: &TaskBroker,
+    clients: &DispatchClients,
+    record: &TaskRecord,
+    parked: &ParkedRequest,
+) {
     let ttl = broker.limits().approval_ttl;
     let age = Utc::now()
-        .signed_duration_since(record.updated_at)
+        .signed_duration_since(approval_started_at(record, parked))
         .to_std()
         .unwrap_or_default();
     if age < ttl {
@@ -239,8 +276,19 @@ async fn maybe_expire(broker: &TaskBroker, clients: &DispatchClients, record: &T
     }
 
     match broker.take_parked(&record.task_id).await {
-        Ok(Some(_)) => {
-            apply_and_record(broker, clients, record, UpstreamEvent::ApprovalExpired).await;
+        Ok(Some(taken)) => {
+            let applied =
+                apply_and_record(broker, clients, record, UpstreamEvent::ApprovalExpired).await;
+            if applied.is_none() {
+                // Important 3 (fix round 1): the third sibling of
+                // `admin.rs`'s own re-park pattern — a failed `apply` must
+                // not strand the task with its parked request already
+                // consumed and gone (every later `approve`/`reject` would
+                // then see `take_parked` return `Ok(None)` and 409
+                // forever, while this sweep would find `parked == None`
+                // with no `task_approved` event and leave it untouched).
+                re_park(broker, &record.task_id, &taken).await;
+            }
         }
         Ok(None) => {}
         Err(e) => tracing::warn!(
@@ -255,12 +303,35 @@ async fn maybe_expire(broker: &TaskBroker, clients: &DispatchClients, record: &T
 /// Claims `record`'s lease, performs the `InputRequired -> Working`
 /// transition this module owns (Task 15's Ruling A), and dispatches the
 /// finalized resume payload upstream.
+///
+/// **Critical 1 (fix round 1):** a lease is claimed only once a
+/// dispatchable approval ([`pending_approval`]) is confirmed present —
+/// never unconditionally for every `InputRequired` row with `parked ==
+/// None`. Before this fix, *any* such row got a lease stamped on it,
+/// including a task the upstream agent itself put into `input-required`
+/// awaiting the client (no approval was ever given, or ever will be for
+/// this episode) — and since nothing in this round releases a lease
+/// (Ruling E; that is Task 17's), a bogus claim on a never-approved task
+/// permanently blocks any *later*, genuine approval on that same task from
+/// ever being claimed. The pre-claim lookup is only an admission filter,
+/// though: the lease CAS below remains the sole arbiter of exactly-once,
+/// so the resume payload is **re-read after the claim wins** rather than
+/// trusted from the pre-check — see [`pending_approval`]'s own docs for why
+/// a second read (not a cached one) is required once Important 2's
+/// `task_dispatched` marker exists.
 async fn dispatch_approved(
     broker: &TaskBroker,
     clients: &DispatchClients,
     owner: &str,
     record: &TaskRecord,
 ) {
+    // Admission filter, not the arbiter (see doc comment above): skip
+    // entirely, claiming nothing, unless there is an approval newer than
+    // the last time this task was dispatched.
+    if pending_approval(broker, &record.task_id).await.is_none() {
+        return;
+    }
+
     let lease_ttl = broker.limits().lease_ttl;
     let claim = match broker
         .claim_lease(&record.task_id, owner, None, lease_ttl)
@@ -294,14 +365,45 @@ async fn dispatch_approved(
         return;
     }
 
-    let Some(resume) = latest_resume_payload(broker, &record.task_id).await else {
+    // Re-read, not reused from the admission filter above (Critical 1):
+    // the CAS just won is what makes this call the single arbiter, so the
+    // payload it is about to act on must reflect the task's state at that
+    // moment, not an earlier snapshot.
+    let Some(resume) = pending_approval(broker, &record.task_id).await else {
         tracing::warn!(
             target: "synapse::tasks",
             task_id = %record.task_id,
-            "dispatch: approved task has no task_approved event to resume from; leaving untouched"
+            "dispatch: approved task has no undispatched task_approved event to resume from; \
+             leaving untouched"
         );
         return;
     };
+
+    // Important 2 (Ruling D): durably mark this approval as dispatched
+    // *before* the live upstream call, strictly after winning the lease —
+    // the marker that lets a later sweep (once Task 17 makes leases
+    // reclaimable) tell "already acted on" apart from "a genuinely newer
+    // approval" by comparing event-log seqs, rather than re-performing an
+    // already-performed approved action.
+    if let Err(e) = broker
+        .append_event(
+            &record.task_id,
+            &NewTaskEvent {
+                timestamp: Utc::now(),
+                event_type: TASK_DISPATCHED_EVENT_TYPE.to_string(),
+                details: json!({}),
+            },
+        )
+        .await
+    {
+        tracing::warn!(
+            target: "synapse::tasks",
+            task_id = %record.task_id,
+            error = %e,
+            "dispatch: failed to record the task_dispatched marker; leaving untouched"
+        );
+        return;
+    }
 
     let Some(working) = apply_and_record(
         broker,
@@ -325,16 +427,32 @@ async fn dispatch_approved(
 
 /// Finds the most recently appended `task_approved` event's `details.resume`
 /// payload — the finalized (possibly operator-edited) body Task 15's
-/// `approve_task` recorded. Reads the full log up to
-/// `TaskLimits::max_events_per_task` (the log's own hard cap), so a single
-/// page always covers it.
-async fn latest_resume_payload(broker: &TaskBroker, task_id: &str) -> Option<Value> {
+/// `approve_task` recorded — but only when it has not already been acted on
+/// (fix round 1, Important 2 / Ruling D): eligible only when that event's
+/// own seq exceeds the latest [`TASK_DISPATCHED_EVENT_TYPE`] marker's seq,
+/// or no such marker exists yet. Without this, once Task 17 makes leases
+/// reclaimable, a task that returns to `InputRequired` after a dispatch
+/// would still carry its old `task_approved` event and this function would
+/// hand the same payload back, re-dispatching an already-performed action.
+///
+/// Reads the full log up to `TaskLimits::max_events_per_task` (the log's
+/// own hard cap), so a single page always covers it. [`dispatch_approved`]
+/// calls this twice — once as a pre-claim admission filter, once as a
+/// post-claim re-read — each call costing exactly this one read, never an
+/// extra query beyond it.
+async fn pending_approval(broker: &TaskBroker, task_id: &str) -> Option<Value> {
     let limit = broker.limits().max_events_per_task as usize;
     let events = broker.read_events(task_id, 0, limit).await.ok()?;
+    let latest_dispatched_seq = events
+        .iter()
+        .rev()
+        .find(|e| e.event_type == TASK_DISPATCHED_EVENT_TYPE)
+        .map(|e| e.seq);
     events
         .into_iter()
         .rev()
         .find(|e| e.event_type == "task_approved")
+        .filter(|e| latest_dispatched_seq.is_none_or(|dispatched| e.seq > dispatched))
         .and_then(|e| e.details.get("resume").cloned())
 }
 
@@ -577,7 +695,13 @@ fn build_request_ctx(resume: &Value, record: &TaskRecord) -> RequestCtx {
         tenant: Some(record.tenant.clone()),
         workspace: str_field("workspace").or_else(|| record.workspace.clone()),
         user: str_field("user").or_else(|| record.user.clone()),
-        agent_id: str_field("agent_id"),
+        // Fix round 1, Minor 9: falls back to `record.agent_id`, consistent
+        // with `workspace`/`user` immediately above — without it, a quota
+        // rule scoped on `QuotaScope::Agent` (which partitions on exactly
+        // this field) would see `None` and bucket this re-check under
+        // `"_anonymous"` whenever the original request named no
+        // `x-synapse-agent-id`, rather than under this task's own agent.
+        agent_id: str_field("agent_id").or_else(|| Some(record.agent_id.clone())),
         scopes: ctx
             .and_then(|c| c.get("scopes"))
             .and_then(Value::as_array)
@@ -604,18 +728,36 @@ fn build_request_ctx(resume: &Value, record: &TaskRecord) -> RequestCtx {
 /// `a2a_proxy.rs` — this is observational, never load-bearing for the
 /// task's own state, which `apply_and_record`'s separate call already
 /// durably recorded.
+///
+/// Capped at `MAX_PARKED_BODY_BYTES` (fix round 1, Important 6) — the same
+/// constant and convention `a2a_proxy.rs`'s own parked-body cap uses. The
+/// HTTP client this module dispatches through sets no response-size limit,
+/// so an oversized upstream reply is recorded as status plus a truncated,
+/// base64-encoded prefix rather than embedded whole: without this, one
+/// large reply would write an arbitrarily large row that
+/// `pending_approval`'s own log read then loads on every later sweep.
 async fn record_dispatch_result(
     broker: &TaskBroker,
     record: &TaskRecord,
     status: DispatchStatus,
     body: &bytes::Bytes,
 ) {
-    let parsed_body = serde_json::from_slice::<Value>(body)
-        .unwrap_or_else(|_| json!({ "raw_base64": B64.encode(body) }));
+    let details = if body.len() > MAX_PARKED_BODY_BYTES {
+        json!({
+            "status": status.code,
+            "truncated": true,
+            "original_len": body.len(),
+            "body_prefix_base64": B64.encode(&body[..MAX_PARKED_BODY_BYTES]),
+        })
+    } else {
+        let parsed_body = serde_json::from_slice::<Value>(body)
+            .unwrap_or_else(|_| json!({ "raw_base64": B64.encode(body) }));
+        json!({ "status": status.code, "body": parsed_body })
+    };
     let event = NewTaskEvent {
         timestamp: Utc::now(),
         event_type: DISPATCH_RESULT_EVENT_TYPE.to_string(),
-        details: json!({ "status": status.code, "body": parsed_body }),
+        details,
     };
     if let Err(e) = broker.append_event(&record.task_id, &event).await {
         tracing::warn!(
@@ -631,11 +773,19 @@ async fn record_dispatch_result(
 /// `synapse_a2a_task_*` metrics the live data-plane path records for an
 /// equivalent transition (`a2a_proxy.rs::apply_broker_event_and_record_metrics`):
 /// `task_transition`, and — on entering a terminal state —
-/// `task_active_dec`/`task_duration`. Compares state before and after
-/// `TaskBroker::apply` (never the late-frame counter alone — an
-/// `Unparseable` frame is absorbed by a different counter and would
-/// otherwise look like a genuine transition) so a late frame absorbed after
-/// the task already reached a terminal state double-counts nothing.
+/// `task_active_dec`/`task_duration`. Decides "was this a late frame?" from
+/// `apply`'s own per-call `ApplyOutcome::late_frame` (fix round 1,
+/// Important 5) — never from a diff of `TaskBroker::late_frame_count()`,
+/// which is one counter shared by every task this broker handles: a
+/// concurrent late frame on some *other* task landing in the same window
+/// would otherwise make this call wrongly report `None` for a transition
+/// that, per `apply`'s own returned record, fully succeeded — silently
+/// abandoning an approved dispatch at `Working` with no upstream call ever
+/// made and no sweep that will ever revisit it (the sweep only lists
+/// `InputRequired`). The before/after state comparison below still guards
+/// the separate, legitimate no-op case: an `Unparseable` frame is absorbed
+/// by a different counter and would otherwise look like a genuine
+/// transition.
 ///
 /// Returns `None` when `apply` itself failed, or when the transition was
 /// absorbed as a late frame (the task raced to terminal via some other

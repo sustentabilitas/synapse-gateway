@@ -21,7 +21,8 @@
 #![cfg(all(feature = "server", feature = "tasks-sqlite"))]
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -41,7 +42,7 @@ use synapse::routing::executor::StreamTimeouts;
 use synapse::routing::table::RouteTable;
 use synapse::server::apps_with_auth;
 use synapse::tasks::dispatch::{DispatchClients, DispatchWorker};
-use synapse::tasks::machine::TaskBroker;
+use synapse::tasks::machine::{NewTask, TaskBroker, UpstreamEvent};
 use synapse::tasks::push::{PushAllowlist, PushDispatcher};
 use synapse::tasks::sqlite::SqliteTaskStore;
 use synapse::tasks::{TaskLimits, TasksMode};
@@ -345,6 +346,56 @@ async fn build_gateway_with_store(
         .unwrap();
 
     Arc::new(gateway)
+}
+
+/// As `build_gateway_with_store`, but also accepts a caller-chosen
+/// `TaskLimits` and hands back the `Arc<TaskBroker>` built from the given
+/// `store` — so a fix round 1 test can combine a fault-injecting store
+/// double (`FailTransitionStore` below, or a purpose-built race double)
+/// with a shrunk `approval_ttl` and spawn a `DispatchWorker` against the
+/// exact same broker/store the test's own `app` uses, mirroring
+/// `build_gateway_for_dispatch`'s contract for a caller-supplied store.
+async fn build_gateway_for_dispatch_with_store(
+    store: Arc<dyn TaskStore>,
+    guardrails_toml: &str,
+    limits: TaskLimits,
+) -> (Arc<Gateway>, Arc<TaskBroker>) {
+    let routes = RouteTable::from_toml_str("[routes.\"dummy\"]\nlegs = []").unwrap();
+    let catalog = Catalog::build(
+        &HashMap::new(),
+        &routes.referenced_providers(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let ledger_store = Arc::new(InMemoryLedger::default());
+    let (metrics, _exporter) = test_metrics();
+    let ledger = LedgerHandle::spawn_with_metrics(
+        ledger_store as Arc<dyn LedgerStore>,
+        128,
+        metrics.clone(),
+    );
+
+    let broker = Arc::new(TaskBroker::new(store, TasksMode::Mirror, limits));
+
+    let gateway = Arc::new(
+        Gateway::builder()
+            .routes(routes)
+            .catalog(catalog)
+            .pricing(PricingTable::default())
+            .ledger(ledger)
+            .default_tenant("default-org")
+            .timeouts(StreamTimeouts {
+                first_chunk: Duration::from_secs(5),
+                idle: Duration::from_secs(5),
+            })
+            .metrics(metrics)
+            .task_broker(broker.clone())
+            .guardrails(GuardrailsConfig::from_toml_str(guardrails_toml).unwrap())
+            .build()
+            .unwrap(),
+    );
+
+    (gateway, broker)
 }
 
 /// Wraps a real `TaskStore` but fails every `append_event` call — for
@@ -2800,6 +2851,19 @@ async fn resumed_task_delivers_its_outcome_by_push() {
         TaskState::Completed,
         "the push must have been for the task's real terminal outcome: {after:?}"
     );
+
+    // Fix round 1, Minor 7: pin the *content* of the push, not merely that
+    // a push arrived — a delivery whose body doesn't actually carry this
+    // task's completed outcome would still satisfy `wait_for_requests`
+    // above.
+    let delivered = first_request_json(&receiver).await;
+    assert_eq!(delivered["taskId"], task_id, "{delivered:?}");
+    assert_eq!(delivered["event"], "terminal", "{delivered:?}");
+    assert_eq!(
+        delivered["state"], "completed",
+        "the delivered push must carry this task's own completed outcome, not just any push: \
+         {delivered:?}"
+    );
 }
 
 /// Self-review requirement (not one of the four named tests above, but
@@ -2854,4 +2918,677 @@ async fn dispatch_claims_exactly_once_under_concurrent_workers() {
         1,
         "exactly one of the two racing workers must have dispatched this task"
     );
+}
+
+// --- Task 16 fix round 1 -----------------------------------------------
+
+/// A minimal `task_approved`-shaped `resume` payload — valid enough for
+/// `tasks/dispatch.rs::perform_dispatch` to actually act on — for tests
+/// below that fabricate the event directly via `TaskBroker::append_event`
+/// rather than going through the admin `approve` route: Task 16's own
+/// dispatch logic is what's under test here, not Task 15's.
+fn sample_resume_payload(agent_id: &str) -> Value {
+    json!({
+        "body": {
+            "jsonrpc": "2.0",
+            "id": "resume-req",
+            "method": "message/send",
+            "params": {
+                "message": { "role": "user", "parts": [{ "kind": "text", "text": "resume" }] }
+            }
+        },
+        "ctx": {},
+        "identity": {},
+        "agent_id": agent_id,
+    })
+}
+
+/// Critical 1: a lease is claimed only once a dispatchable approval is
+/// confirmed present — never unconditionally for every `InputRequired` row
+/// with `parked == None`. Before the fix, `dispatch_approved` leased every
+/// such row regardless of whether anyone ever approved anything, including
+/// a task the upstream agent itself put into `input-required` awaiting the
+/// client (`Frame(InputRequired)` applied directly, no park at all — the
+/// module docs' first bullet). Since nothing in this round releases a
+/// lease (Ruling E), a bogus claim on a never-approved task permanently
+/// blocks any *later*, genuine approval on that same task from ever being
+/// dispatched. Proves both halves: the lease stays untouched while
+/// unapproved, and a subsequent genuine approval on the very same task
+/// still dispatches.
+#[tokio::test]
+async fn unapproved_input_required_task_is_never_leased_so_a_later_approval_still_dispatches() {
+    let upstream = MockServer::start().await;
+    mount_message_send_working(&upstream).await;
+
+    let (gw, store, broker) =
+        build_gateway_for_dispatch(APPROVE_GUARDRAILS, TaskLimits::default(), None).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+
+    // A task the upstream agent itself put into `input-required` awaiting
+    // the client — no park, no approval, ever, for this episode.
+    let record = broker
+        .create(NewTask {
+            agent_id: "worker".to_string(),
+            tenant: "tenant-a".to_string(),
+            workspace: None,
+            user: None,
+            context_id: None,
+        })
+        .await
+        .unwrap();
+    let task_id = record.task_id.clone();
+    broker
+        .apply(&task_id, UpstreamEvent::Frame(TaskState::InputRequired))
+        .await
+        .unwrap();
+
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
+
+    // Give the sweep several ticks to (wrongly, pre-fix) claim this row.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let still_unleased = store.get(&task_id).await.unwrap().unwrap();
+    assert_eq!(
+        still_unleased.lease_owner, None,
+        "a task with no task_approved event must never be leased: {still_unleased:?}"
+    );
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "nothing was ever approved; upstream must never be called"
+    );
+
+    // Now a genuine approval lands on this very same task.
+    broker
+        .append_event(
+            &task_id,
+            &NewTaskEvent {
+                timestamp: chrono::Utc::now(),
+                event_type: "task_approved".to_string(),
+                details: json!({ "resume": sample_resume_payload("worker") }),
+            },
+        )
+        .await
+        .unwrap();
+
+    let after = wait_for_task_state(&store, &task_id, |s| s == TaskState::Working).await;
+    assert_eq!(after.state, TaskState::Working, "{after:?}");
+    wait_for_requests(&upstream, 1).await;
+}
+
+/// Important 4: the approval-TTL clock must count down from the parked
+/// request's own `created_at`, not `TaskRecord::updated_at` — `append_event`
+/// bumps `updated_at` too, not only `park` — so a `push_delivery_exhausted`/
+/// `push_delivery_dropped` append (or any other event) landing on a parked
+/// task must never restart the clock. Proven by continuously appending
+/// events throughout the whole test, faster than `approval_ttl`, for
+/// *longer* than `wait_for_task_state`'s own 5s timeout below: the fix
+/// must still expire promptly (clock keyed on `created_at`, never touched
+/// by these appends), while the old, buggy clock (keyed on `updated_at`,
+/// restarted by every append) would never see its deadline inside that
+/// window at all.
+#[tokio::test]
+async fn events_appended_while_parked_do_not_extend_the_approval_ttl() {
+    let upstream = MockServer::start().await;
+    // Deliberately no mock mounted on `/a2a`: an expired approval must
+    // never reach upstream at all.
+
+    let limits = TaskLimits {
+        approval_ttl: Duration::from_millis(100),
+        ..TaskLimits::default()
+    };
+    let (gw, store, broker) = build_gateway_for_dispatch(APPROVE_GUARDRAILS, limits, None).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    let task_id = park_task(app.clone(), "worker", "tenant-a").await;
+
+    // Continuously bump `updated_at` throughout the whole test, faster
+    // than `approval_ttl`, for longer than `wait_for_task_state`'s own 5s
+    // timeout — simulating a repeatedly-firing push-delivery diagnostic
+    // event on a parked task.
+    let pinger_task_id = task_id.clone();
+    let pinger_broker = broker.clone();
+    let pinger = tokio::spawn(async move {
+        for _ in 0..300 {
+            let _ = pinger_broker
+                .append_event(
+                    &pinger_task_id,
+                    &NewTaskEvent {
+                        timestamp: chrono::Utc::now(),
+                        event_type: "push_delivery_dropped".to_string(),
+                        details: json!({}),
+                    },
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
+
+    let after = wait_for_task_state(&store, &task_id, TaskState::is_terminal).await;
+    pinger.abort();
+
+    assert_eq!(after.state, TaskState::Rejected, "{after:?}");
+    assert_eq!(after.failure_reason.as_deref(), Some("approval_expired"));
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "an expired approval must never reach upstream"
+    );
+}
+
+/// Important 2 (Ruling D): no durable "this approval was already
+/// dispatched" marker meant that once a task returns to `InputRequired`
+/// after a dispatch (Task 17 makes leases reclaimable), it would still
+/// carry its old `task_approved` event and be re-dispatched for an action
+/// already performed. Proves both halves named in the finding: a task
+/// carrying both events with `task_dispatched` *later* must not dispatch,
+/// and a *second*, genuinely newer `task_approved` after that marker must.
+#[tokio::test]
+async fn task_dispatched_marker_blocks_redispatch_until_a_newer_approval_arrives() {
+    let upstream = MockServer::start().await;
+    mount_message_send_working(&upstream).await;
+
+    let (gw, store, broker) =
+        build_gateway_for_dispatch(APPROVE_GUARDRAILS, TaskLimits::default(), None).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+
+    let record = broker
+        .create(NewTask {
+            agent_id: "worker".to_string(),
+            tenant: "tenant-a".to_string(),
+            workspace: None,
+            user: None,
+            context_id: None,
+        })
+        .await
+        .unwrap();
+    let task_id = record.task_id.clone();
+    broker
+        .apply(&task_id, UpstreamEvent::Frame(TaskState::InputRequired))
+        .await
+        .unwrap();
+
+    // An approval already acted on: `task_approved` followed by its own
+    // `task_dispatched` marker.
+    broker
+        .append_event(
+            &task_id,
+            &NewTaskEvent {
+                timestamp: chrono::Utc::now(),
+                event_type: "task_approved".to_string(),
+                details: json!({ "resume": sample_resume_payload("worker") }),
+            },
+        )
+        .await
+        .unwrap();
+    broker
+        .append_event(
+            &task_id,
+            &NewTaskEvent {
+                timestamp: chrono::Utc::now(),
+                event_type: "task_dispatched".to_string(),
+                details: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
+
+    // Several sweep ticks: the already-dispatched approval must not fire
+    // upstream again.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "an approval already marked task_dispatched must never be re-dispatched"
+    );
+    let still_pending = store.get(&task_id).await.unwrap().unwrap();
+    assert_eq!(
+        still_pending.state,
+        TaskState::InputRequired,
+        "{still_pending:?}"
+    );
+
+    // A genuinely newer approval (seq after the task_dispatched marker)
+    // must still dispatch.
+    broker
+        .append_event(
+            &task_id,
+            &NewTaskEvent {
+                timestamp: chrono::Utc::now(),
+                event_type: "task_approved".to_string(),
+                details: json!({ "resume": sample_resume_payload("worker") }),
+            },
+        )
+        .await
+        .unwrap();
+
+    let after = wait_for_task_state(&store, &task_id, |s| s == TaskState::Working).await;
+    assert_eq!(after.state, TaskState::Working, "{after:?}");
+    wait_for_requests(&upstream, 1).await;
+}
+
+/// Important 3: `maybe_expire` consumes the parked request via
+/// `take_parked` before applying `ApprovalExpired`; if that `apply` fails,
+/// the parked request must be restored (`re_park`) — the third sibling of
+/// `admin.rs`'s own pattern (`approve`'s durable-append failure, `reject`'s
+/// state-write failure). Before the fix, `maybe_expire` discarded `apply_
+/// and_record`'s result outright: a failed apply left the parked row
+/// consumed and gone, stranding the task `InputRequired` with no parked
+/// row (every later `approve`/`reject` would then see `take_parked` return
+/// `Ok(None)` and 409 forever). Uses `FailTransitionStore` (the same double
+/// `reject_state_write_failure_re_parks_rather_than_stranding_the_task`
+/// uses) to inject exactly the failure `TaskBroker::apply` surfaces for
+/// `ApprovalExpired`.
+#[tokio::test]
+async fn expiry_apply_failure_re_parks_rather_than_losing_the_request() {
+    let sqlite_store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let failing_store: Arc<dyn TaskStore> = Arc::new(FailTransitionStore {
+        inner: sqlite_store.clone(),
+    });
+    let limits = TaskLimits {
+        approval_ttl: Duration::from_millis(20),
+        ..TaskLimits::default()
+    };
+    let (gw, broker) =
+        build_gateway_for_dispatch_with_store(failing_store.clone(), APPROVE_GUARDRAILS, limits)
+            .await;
+    let registry = Arc::new(A2aRegistry::new());
+    // Never actually dialed: `maybe_expire` makes no upstream call.
+    register_test_agent(&registry, "worker", "http://127.0.0.1:1");
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    let task_id = park_task(app.clone(), "worker", "tenant-a").await;
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
+
+    // Several sweep ticks for the (failing) expiry attempt to run.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let record = failing_store.get(&task_id).await.unwrap().unwrap();
+    assert_eq!(
+        record.state,
+        TaskState::InputRequired,
+        "the task must remain InputRequired, not be left in limbo: {record:?}"
+    );
+    let reparked = failing_store.take_parked(&task_id).await.unwrap();
+    assert!(
+        reparked.is_some(),
+        "a failed expiry apply must re-park the original request, not lose it"
+    );
+}
+
+/// A `TaskStore` decorator that deterministically reproduces the exact race
+/// Important 5 describes — "another task absorbs a late frame between the
+/// two reads" inside `tasks/dispatch.rs::apply_and_record` — rather than
+/// relying on real thread timing. Just before delegating `target_task_id`'s
+/// own `transition` call (task A, about to be moved to `Working` by the
+/// dispatch worker under test) to `inner`, it drives a second, unrelated,
+/// already-terminal task (task B, `decoy_task_id`) through `broker_back_
+/// ref`'s own `TaskBroker::apply` — which bumps the *same* broker's shared
+/// `late_frame_count()` the old, buggy `apply_and_record` diffed.
+/// `broker_back_ref` is filled in once the broker exists (it is built from
+/// this very store), and `target_task_id`/`decoy_task_id` are filled in
+/// once those tasks are minted — all three via `OnceLock`, set once, read
+/// many times, mirroring `task_broker.rs`'s own `RaceInjectingStore`
+/// pattern for a deterministic, non-flaky race.
+struct DecoyLateFrameOnTransition {
+    inner: Arc<dyn TaskStore>,
+    target_task_id: OnceLock<String>,
+    decoy_task_id: OnceLock<String>,
+    broker_back_ref: OnceLock<Arc<TaskBroker>>,
+    fired: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl TaskStore for DecoyLateFrameOnTransition {
+    async fn create(&self, record: &TaskRecord) -> Result<(), TaskStoreError> {
+        self.inner.create(record).await
+    }
+    async fn get(&self, task_id: &str) -> Result<Option<TaskRecord>, TaskStoreError> {
+        self.inner.get(task_id).await
+    }
+    async fn transition(
+        &self,
+        task_id: &str,
+        to: TaskState,
+        reason: Option<&str>,
+    ) -> Result<TaskRecord, TaskStoreError> {
+        let is_target = self.target_task_id.get().is_some_and(|id| id == task_id);
+        if is_target && !self.fired.swap(true, Ordering::SeqCst) {
+            if let (Some(broker), Some(decoy)) =
+                (self.broker_back_ref.get(), self.decoy_task_id.get())
+            {
+                let _ = broker
+                    .apply(decoy, UpstreamEvent::Frame(TaskState::Working))
+                    .await;
+            }
+        }
+        self.inner.transition(task_id, to, reason).await
+    }
+    async fn mark_degraded(&self, task_id: &str) -> Result<TaskRecord, TaskStoreError> {
+        self.inner.mark_degraded(task_id).await
+    }
+    async fn append_event(
+        &self,
+        task_id: &str,
+        event: &NewTaskEvent,
+    ) -> Result<u64, TaskStoreError> {
+        self.inner.append_event(task_id, event).await
+    }
+    async fn read_events(
+        &self,
+        task_id: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<TaskEvent>, TaskStoreError> {
+        self.inner.read_events(task_id, after_seq, limit).await
+    }
+    async fn claim_lease(
+        &self,
+        task_id: &str,
+        owner: &str,
+        expected: Option<&str>,
+        ttl: Duration,
+    ) -> Result<LeaseClaim, TaskStoreError> {
+        self.inner.claim_lease(task_id, owner, expected, ttl).await
+    }
+    async fn heartbeat(
+        &self,
+        task_id: &str,
+        owner: &str,
+        ttl: Duration,
+    ) -> Result<(), TaskStoreError> {
+        self.inner.heartbeat(task_id, owner, ttl).await
+    }
+    async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
+        self.inner.expired_leases(limit).await
+    }
+    async fn park(&self, task_id: &str, request: &ParkedRequest) -> Result<(), TaskStoreError> {
+        self.inner.park(task_id, request).await
+    }
+    async fn take_parked(&self, task_id: &str) -> Result<Option<ParkedRequest>, TaskStoreError> {
+        self.inner.take_parked(task_id).await
+    }
+    async fn list(&self, filter: &TaskListFilter) -> Result<Vec<TaskListRow>, TaskStoreError> {
+        self.inner.list(filter).await
+    }
+    async fn set_push_config(&self, task_id: &str, cfg: &PushConfig) -> Result<(), TaskStoreError> {
+        self.inner.set_push_config(task_id, cfg).await
+    }
+    async fn push_configs(&self, task_id: &str) -> Result<Vec<PushConfig>, TaskStoreError> {
+        self.inner.push_configs(task_id).await
+    }
+    async fn delete_push_config(
+        &self,
+        task_id: &str,
+        config_id: &str,
+    ) -> Result<bool, TaskStoreError> {
+        self.inner.delete_push_config(task_id, config_id).await
+    }
+    async fn add_usage(
+        &self,
+        task_id: &str,
+        input: u64,
+        output: u64,
+        cost_usd: f64,
+    ) -> Result<(), TaskStoreError> {
+        self.inner.add_usage(task_id, input, output, cost_usd).await
+    }
+    async fn set_upstream_task_id(
+        &self,
+        task_id: &str,
+        upstream_task_id: &str,
+    ) -> Result<(), TaskStoreError> {
+        self.inner
+            .set_upstream_task_id(task_id, upstream_task_id)
+            .await
+    }
+    fn supports_broker_mode(&self) -> bool {
+        self.inner.supports_broker_mode()
+    }
+    fn backend_name(&self) -> &'static str {
+        "decoy-late-frame-test-double"
+    }
+}
+
+/// Important 5: `apply_and_record` decided "was this a late frame?" from a
+/// diff of `TaskBroker::late_frame_count()` — one counter shared by every
+/// task the broker handles. Reproduces the exact race the finding names,
+/// deterministically (`DecoyLateFrameOnTransition` above): an unrelated
+/// task (B) absorbs a late frame in the precise window between the
+/// dispatch worker's own `Working` transition for the real task (A) being
+/// decided and committed. Before the fix, this made `apply_and_record`
+/// wrongly report `None` for task A's own transition — which, per the
+/// store, fully succeeded — so `dispatch_approved` returned early and
+/// never called `perform_dispatch`: task A is silently abandoned at
+/// `Working` with no upstream call ever made, and no sweep ever revisits
+/// it (the sweep only lists `InputRequired`).
+#[tokio::test]
+async fn concurrent_late_frame_on_another_task_does_not_abort_a_successful_dispatch() {
+    let upstream = MockServer::start().await;
+    mount_message_send_working(&upstream).await;
+
+    let sqlite_store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let decorated: Arc<DecoyLateFrameOnTransition> = Arc::new(DecoyLateFrameOnTransition {
+        inner: sqlite_store.clone(),
+        target_task_id: OnceLock::new(),
+        decoy_task_id: OnceLock::new(),
+        broker_back_ref: OnceLock::new(),
+        fired: AtomicBool::new(false),
+    });
+    let store: Arc<dyn TaskStore> = decorated.clone();
+    let (gw, broker) = build_gateway_for_dispatch_with_store(
+        store.clone(),
+        APPROVE_GUARDRAILS,
+        TaskLimits::default(),
+    )
+    .await;
+    assert!(decorated.broker_back_ref.set(broker.clone()).is_ok());
+
+    // Task B: an unrelated, already-terminal decoy.
+    let decoy = broker
+        .create(NewTask {
+            agent_id: "decoy-agent".to_string(),
+            tenant: "tenant-a".to_string(),
+            workspace: None,
+            user: None,
+            context_id: None,
+        })
+        .await
+        .unwrap();
+    broker
+        .apply(&decoy.task_id, UpstreamEvent::Frame(TaskState::Completed))
+        .await
+        .unwrap();
+    assert!(decorated.decoy_task_id.set(decoy.task_id.clone()).is_ok());
+
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    // Task A: the real, genuinely approved task under test.
+    let task_id = park_task(app.clone(), "worker", "tenant-a").await;
+    assert!(decorated.target_task_id.set(task_id.clone()).is_ok());
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "tenant-a",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
+
+    // The decoy's injected late frame must not silently abort task A's
+    // dispatch: it must still actually reach upstream.
+    wait_for_requests(&upstream, 1).await;
+    let after = wait_for_task_state(&store, &task_id, |s| s == TaskState::Working).await;
+    assert_eq!(after.state, TaskState::Working, "{after:?}");
+}
+
+/// Important 6: `record_dispatch_result` embedded the whole parsed upstream
+/// body in `details`, with no response-size limit on the HTTP client that
+/// receives it. Mounts a reply over `MAX_PARKED_BODY_BYTES` (1 MiB) and
+/// asserts the recorded `dispatch_result` event itself stays bounded,
+/// never embedding the oversized body whole.
+#[tokio::test]
+async fn oversized_upstream_reply_is_capped_in_the_dispatch_result_event() {
+    let upstream = MockServer::start().await;
+    let huge = "x".repeat(2 * 1024 * 1024);
+    Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/a2a"))
+        .and(MethodIs("message/send"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "id": "upstream-1", "status": { "state": "completed" }, "junk": huge }
+        })))
+        .mount(&upstream)
+        .await;
+
+    let (gw, store, broker) =
+        build_gateway_for_dispatch(APPROVE_GUARDRAILS, TaskLimits::default(), None).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    let task_id = park_task(app.clone(), "worker", "tenant-a").await;
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "tenant-a",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
+
+    wait_for_task_state(&store, &task_id, TaskState::is_terminal).await;
+
+    let events = store.read_events(&task_id, 0, 100).await.unwrap();
+    let dispatch_result = events
+        .iter()
+        .find(|e| e.event_type == "dispatch_result")
+        .expect("dispatch must still record a dispatch_result event for an oversized reply");
+    let encoded_len = serde_json::to_vec(&dispatch_result.details).unwrap().len();
+    assert!(
+        encoded_len < 2 * 1024 * 1024,
+        "an oversized upstream reply must not be embedded whole in the event log: \
+         {encoded_len} bytes"
+    );
+}
+
+/// Minor 9: `build_request_ctx` set `agent_id` only from `resume.ctx.
+/// agent_id`, with no fallback to `record.agent_id`, unlike `workspace`/
+/// `user` immediately above it — a quota rule scoped on `QuotaScope::Agent`
+/// (which partitions on exactly this field) would see `None` and bucket
+/// the re-check under `"_anonymous"`, the same bucket the original,
+/// unrelated admission request also fell into (neither call in this test
+/// ever sends `x-synapse-agent-id`), rather than under this task's own
+/// agent. Proven by partition collision: a `requests_per_minute = 1` rule
+/// scoped by agent is exhausted by the original parking call's own
+/// admission; without the fallback, the dispatch's re-check collides with
+/// that same `"_anonymous"` bucket and is wrongly denied.
+#[tokio::test]
+async fn agent_id_falls_back_to_the_task_s_own_agent_for_quota_scoping() {
+    let upstream = MockServer::start().await;
+    mount_message_send_working(&upstream).await;
+
+    let quota_policy = QuotaPolicy::from_toml_str(
+        r#"
+        [[quotas]]
+        name = "agent-scoped"
+        scope_by = "agent"
+        surfaces = ["a2a"]
+        tenants = ["tenant-a"]
+        a2a_agents = ["worker"]
+        requests_per_minute = 1
+        burst_requests = 1
+        "#,
+    )
+    .unwrap();
+
+    let (gw, store, broker) = build_gateway_for_dispatch(
+        APPROVE_GUARDRAILS,
+        TaskLimits::default(),
+        Some(quota_policy),
+    )
+    .await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    // This call's own admission consumes the single allowed request for
+    // the "_anonymous" agent-scoped bucket (no `x-synapse-agent-id` header
+    // is ever sent in this test).
+    let task_id = park_task(app.clone(), "worker", "tenant-a").await;
+
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "tenant-a",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
+
+    let after = wait_for_task_state(&store, &task_id, |s| {
+        s == TaskState::Working || s.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        after.state,
+        TaskState::Working,
+        "the fresh quota re-check must scope to this task's own agent (\"worker\"), not fall \
+         back to the \"_anonymous\" bucket the original parking admission already exhausted: \
+         {after:?}"
+    );
+    wait_for_requests(&upstream, 1).await;
 }
