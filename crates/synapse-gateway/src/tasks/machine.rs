@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use chrono::Utc;
-use serde_json::Value;
+use serde_json::{json, Value};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -204,6 +204,12 @@ pub trait PushNotifier: Send + Sync {
     fn notify_terminal(&self, task_id: &str, state: TaskState);
     /// A task entered `TaskState::InputRequired`.
     fn notify_input_required(&self, task_id: &str);
+    /// An `Action::Notify` guard match fired on `task_id` (Task 13, spec's
+    /// HITL milestone). Unlike the two methods above, this is never driven
+    /// by a state transition through `apply` — a notify is deliberately not
+    /// a lifecycle move, so `TaskBroker::notify` (the one caller of this
+    /// method) calls it directly rather than from `notify_push`.
+    fn notify_ambient(&self, task_id: &str);
 }
 
 pub struct TaskBroker {
@@ -375,6 +381,39 @@ impl TaskBroker {
         self.store.read_events(task_id, after_seq, limit).await
     }
 
+    /// Fires an `Action::Notify` guard match (Task 13, spec's HITL
+    /// milestone) for `task_id`: appends a `"notify"` event to the task's
+    /// own log (`event_type: "notify"`, `details: {"policy", "scanners"}`,
+    /// the one audit trail Notify leaves behind — the request itself is
+    /// forwarded unchanged, nothing else is persisted) and, when a push
+    /// notifier is attached, enqueues delivery to every subscribed push
+    /// target. Delivery is filtered by `EventFilter::NOTIFY` entirely inside
+    /// the dispatcher this hands off to (`PushDispatcher`'s background
+    /// loop) — a config whose `events` filter excludes `notify` (the
+    /// default) never receives this.
+    ///
+    /// Deliberately **not** part of `apply` and never touches `next_state`:
+    /// a notify is not a lifecycle move, so the task's `state` is left
+    /// exactly as it was — the caller never sees a transitioned record back
+    /// from this call, only the event's own seq.
+    pub async fn notify(
+        &self,
+        task_id: &str,
+        policy: &str,
+        scanners: &[String],
+    ) -> Result<u64, TaskStoreError> {
+        let event = NewTaskEvent {
+            timestamp: Utc::now(),
+            event_type: "notify".to_string(),
+            details: json!({ "policy": policy, "scanners": scanners }),
+        };
+        let seq = self.store.append_event(task_id, &event).await?;
+        if let Some(notifier) = self.push_notifier.as_ref() {
+            notifier.notify_ambient(task_id);
+        }
+        Ok(seq)
+    }
+
     pub async fn create(&self, spec: NewTask) -> Result<TaskRecord, TaskStoreError> {
         let now = Utc::now();
         let record = TaskRecord {
@@ -525,6 +564,7 @@ mod tests {
     struct SpyNotifier {
         terminal: Mutex<Vec<(String, TaskState)>>,
         input_required: Mutex<Vec<String>>,
+        ambient: Mutex<Vec<String>>,
     }
 
     impl PushNotifier for SpyNotifier {
@@ -534,6 +574,10 @@ mod tests {
 
         fn notify_input_required(&self, task_id: &str) {
             self.input_required.lock().push(task_id.to_string());
+        }
+
+        fn notify_ambient(&self, task_id: &str) {
+            self.ambient.lock().push(task_id.to_string());
         }
     }
 
@@ -630,6 +674,91 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(updated.state, TaskState::Completed);
+    }
+
+    /// `TaskBroker::notify` (Task 13) appends a `"notify"` event carrying
+    /// the firing policy and scanner names, fires the attached
+    /// `PushNotifier`'s `notify_ambient` (never `notify_terminal`/
+    /// `notify_input_required` — this is not a state-driven push event),
+    /// and leaves the task's `state` exactly where it was: no call in this
+    /// test ever goes through `apply`/`next_state`, by construction, so a
+    /// mutation that routed `notify` through the lifecycle machinery would
+    /// surface here as a state no longer equal to `Working`.
+    #[tokio::test]
+    async fn notify_appends_an_event_fires_the_notifier_and_leaves_state_unchanged() {
+        let (broker, spy) = test_broker_with_notifier();
+        let record = broker
+            .create(NewTask {
+                agent_id: "agent".into(),
+                tenant: "tenant".into(),
+                workspace: None,
+                user: None,
+                context_id: None,
+            })
+            .await
+            .unwrap();
+        let task_id = record.task_id;
+        broker
+            .apply(&task_id, UpstreamEvent::Frame(TaskState::Working))
+            .await
+            .unwrap();
+
+        let seq = broker
+            .notify(&task_id, "default", &["secrets".to_string()])
+            .await
+            .unwrap();
+
+        let events = broker.read_events(&task_id, 0, 10).await.unwrap();
+        let notify_event = events
+            .iter()
+            .find(|e| e.seq == seq)
+            .expect("notify must append an event at the seq it returns");
+        assert_eq!(notify_event.event_type, "notify");
+        assert_eq!(notify_event.details["policy"], "default");
+        assert_eq!(notify_event.details["scanners"], json!(["secrets"]));
+
+        assert_eq!(
+            *spy.ambient.lock(),
+            vec![task_id.clone()],
+            "notify must fire notify_ambient, not notify_terminal/notify_input_required"
+        );
+        assert!(spy.terminal.lock().is_empty());
+        assert!(spy.input_required.lock().is_empty());
+
+        let current = broker.get(&task_id).await.unwrap().unwrap();
+        assert_eq!(
+            current.state,
+            TaskState::Working,
+            "notify must never change task state"
+        );
+    }
+
+    /// With no notifier attached, `notify` must still append the event
+    /// (the "log" half of Notify is unconditional); it simply has nothing
+    /// to fire delivery through.
+    #[tokio::test]
+    async fn notify_without_a_push_notifier_still_appends_the_event() {
+        let store: Arc<dyn TaskStore> = Arc::new(MemoryTaskStore::new());
+        let broker = TaskBroker::new(store, TasksMode::Mirror, TaskLimits::default());
+        let record = broker
+            .create(NewTask {
+                agent_id: "agent".into(),
+                tenant: "tenant".into(),
+                workspace: None,
+                user: None,
+                context_id: None,
+            })
+            .await
+            .unwrap();
+
+        broker
+            .notify(&record.task_id, "default", &["pii".to_string()])
+            .await
+            .unwrap();
+
+        let events = broker.read_events(&record.task_id, 0, 10).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "notify");
     }
 
     #[test]

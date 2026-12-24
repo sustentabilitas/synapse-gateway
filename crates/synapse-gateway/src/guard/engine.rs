@@ -104,6 +104,12 @@ struct CompiledPolicy {
 pub struct GuardDecision {
     /// At least one span was rewritten to `[REDACTED:<scanner>]`.
     pub masked: bool,
+    /// Names of scanners whose match wanted `Action::Notify` (Task 13),
+    /// sorted and deduplicated. Always empty unless at least one configured
+    /// scanner's action is `notify` and it matched this request — the
+    /// signal `a2a_proxy.rs` uses to fire a push notification and append a
+    /// `"notify"` task event, never a reason to block or mask on its own.
+    pub notify_scanners: Vec<String>,
 }
 
 /// A screen's outcome, with the classifier's answer whether or not it blocked.
@@ -137,6 +143,10 @@ struct SegmentVerdict {
     /// Byte offset up to which matches were judged, in the segment text as
     /// it stands after any masks were applied.
     cut: usize,
+    /// Scanner names whose match wanted `Action::Notify` (Task 13) — kept
+    /// separate from `matched` (every match, regardless of action) because
+    /// only this subset flows into `GuardDecision::notify_scanners`.
+    notified: Vec<String>,
 }
 
 /// Holds compiled pipelines keyed by policy name. Construct once at startup
@@ -940,6 +950,9 @@ impl GuardEngine {
                     order: scanners.order.get(m.scanner).copied().unwrap_or(usize::MAX),
                 });
             }
+            if wanted == Action::Notify {
+                verdict.notified.push(m.scanner.to_string());
+            }
             verdict.wanted.push(wanted);
             verdict.effects.push(eff);
         }
@@ -1239,6 +1252,7 @@ impl SegmentVerdict {
         self.matched.extend(other.matched);
         self.masked |= other.masked;
         self.classified.extend(other.classified);
+        self.notified.extend(other.notified);
         self
     }
 
@@ -1246,6 +1260,7 @@ impl SegmentVerdict {
         if self.blockers.is_empty() {
             return Ok(GuardDecision {
                 masked: self.masked,
+                notify_scanners: sorted_dedup(self.notified),
             });
         }
         self.blockers.sort();
@@ -1445,7 +1460,10 @@ mod tests {
         let mut req = chat("this is forbidden");
         assert_eq!(
             screen_chat(&e, "canary", &mut req).await.unwrap(),
-            GuardDecision { masked: false }
+            GuardDecision {
+                masked: false,
+                ..Default::default()
+            }
         );
         assert_eq!(req.messages[0].content, "this is forbidden");
     }
@@ -1459,7 +1477,10 @@ mod tests {
         let mut req = chat("this is forbidden text");
         assert_eq!(
             screen_chat(&e, "p", &mut req).await.unwrap(),
-            GuardDecision { masked: true }
+            GuardDecision {
+                masked: true,
+                ..Default::default()
+            }
         );
         assert_eq!(
             req.messages[0].content,
@@ -1779,7 +1800,13 @@ mod tests {
         let screened = e
             .screen("mcp_pol", GuardLane::Mcp, mcp_argument_leaves(&mut args))
             .await;
-        assert_eq!(screened.outcome.unwrap(), GuardDecision { masked: true });
+        assert_eq!(
+            screened.outcome.unwrap(),
+            GuardDecision {
+                masked: true,
+                ..Default::default()
+            }
+        );
         let args_map = args.unwrap();
         assert_eq!(
             args_map["query"],
@@ -2190,7 +2217,13 @@ mod tests {
 
         let mut sdp_single = chat("my ssn is 123-45-6789");
         let dec = screen_chat(&e, "strict_ma", &mut sdp_single).await.unwrap();
-        assert_eq!(dec, GuardDecision { masked: true });
+        assert_eq!(
+            dec,
+            GuardDecision {
+                masked: true,
+                ..Default::default()
+            }
+        );
         assert_eq!(sdp_single.messages[0].content, "my ssn is [SSN]");
 
         // 4. Multi-leaf (2 leaves) SDP mask re-sanitizes each non-empty leaf individually.
@@ -2273,7 +2306,13 @@ mod tests {
         }))
         .unwrap();
         let dec_multi = screen_chat(&e, "strict_ma", &mut sdp_multi).await.unwrap();
-        assert_eq!(dec_multi, GuardDecision { masked: true });
+        assert_eq!(
+            dec_multi,
+            GuardDecision {
+                masked: true,
+                ..Default::default()
+            }
+        );
         assert_eq!(sdp_multi.messages[0].content, "ssn [SSN]");
         assert_eq!(sdp_multi.messages[1].content, "clean second turn");
 
@@ -2304,7 +2343,13 @@ mod tests {
 
         let mut obs_req = chat("raw ssn 123-45-6789");
         let obs_dec = screen_chat(&e, "observe_ma", &mut obs_req).await.unwrap();
-        assert_eq!(obs_dec, GuardDecision { masked: false });
+        assert_eq!(
+            obs_dec,
+            GuardDecision {
+                masked: false,
+                ..Default::default()
+            }
+        );
         assert_eq!(obs_req.messages[0].content, "raw ssn 123-45-6789");
     }
 
@@ -2540,7 +2585,10 @@ mod tests {
             screen_chat(&e, "metrics_ma", &mut chat("123-45-6789"))
                 .await
                 .unwrap(),
-            GuardDecision { masked: true }
+            GuardDecision {
+                masked: true,
+                ..Default::default()
+            }
         );
         let mut out = "clean reply".to_string();
         let out_scan = e
@@ -2742,7 +2790,13 @@ mod tests {
         }))
         .unwrap();
         let partial_dec = screen_chat(&e, "sdp_cap", &mut partial_req).await.unwrap();
-        assert_eq!(partial_dec, GuardDecision { masked: true });
+        assert_eq!(
+            partial_dec,
+            GuardDecision {
+                masked: true,
+                ..Default::default()
+            }
+        );
         assert_eq!(
             partial_req.messages[0].content, "ssn 123-45-6789",
             "leaf 1 SDP rewrite must be rolled back when leaf 2 fails"
@@ -2847,7 +2901,13 @@ mod tests {
             .await
             .outcome
             .unwrap();
-        assert_eq!(dec, GuardDecision { masked: true });
+        assert_eq!(
+            dec,
+            GuardDecision {
+                masked: true,
+                ..Default::default()
+            }
+        );
         assert_eq!(empty, "");
         assert_eq!(ssn, "[SSN]");
 

@@ -1140,6 +1140,10 @@ mod delivery {
         fn notify_input_required(&self, task_id: &str) {
             self.notify(task_id, PushEvent::InputRequired);
         }
+
+        fn notify_ambient(&self, task_id: &str) {
+            self.notify(task_id, PushEvent::Notify);
+        }
     }
 
     /// Spawns the background dispatcher and returns the handle that feeds

@@ -786,7 +786,38 @@ async fn proxy_a2a_agent(
     };
 
     let input_masked = match guard_decision {
-        Ok(d) => d.masked,
+        Ok(d) => {
+            // `Action::Notify` (Task 13): forward unchanged (this arm never
+            // masks or blocks the request on its own — only `d.masked`,
+            // driven solely by `Action::Mask` matches, does that), and fire
+            // the firing policy's notify event onto the task's own log plus
+            // any opted-in push target. Only possible when a task already
+            // exists at screening time (a continuation carrying a known
+            // task id) — a brand-new `message/send` with no id is not
+            // brokered until *after* guard admission succeeds (see the
+            // Mirror-mode task creation block below), so there is nothing
+            // to key this event against yet; that request's notify match is
+            // still screened and still forwarded, it simply has no task to
+            // record or deliver against.
+            if !d.notify_scanners.is_empty() {
+                if let (Some(task), Some(broker)) =
+                    (telemetry.task(), state.gateway.task_broker.as_ref())
+                {
+                    if let Err(e) = broker
+                        .notify(&task.synapse_id, policy, &d.notify_scanners)
+                        .await
+                    {
+                        tracing::warn!(
+                            task_id = %task.synapse_id,
+                            policy,
+                            error = %e,
+                            "failed to record notify event"
+                        );
+                    }
+                }
+            }
+            d.masked
+        }
         Err(GatewayError::ContentBlocked {
             policy,
             scanners,

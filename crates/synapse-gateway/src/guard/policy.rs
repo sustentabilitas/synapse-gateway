@@ -21,6 +21,14 @@ pub enum Action {
     Block,
     Mask,
     Log,
+    /// Non-blocking human-in-the-loop (Task 13, spec's HITL milestone): a
+    /// match never blocks or masks the request, identically to `Log`, but
+    /// additionally fires a push notification (`EventFilter::NOTIFY`) and
+    /// appends a `"notify"` event to the task's log. Carries none of the
+    /// `§5.5` scanner restrictions `Action::Approve` (Task 14) will, because
+    /// nothing sensitive is ever parked or persisted beyond the event's own
+    /// policy/scanner names — valid for `secrets` and `pii` scanners too.
+    Notify,
 }
 
 /// What a classifier or Model Armor failure does to the request.

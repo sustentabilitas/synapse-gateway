@@ -16,25 +16,34 @@ pub enum Effect {
 }
 
 /// The wanted action (explicit, else from severity) and what it does under `mode`.
+///
+/// `Action::Notify` always records, in both policy modes, the same as
+/// `Action::Log` — Task 13's own requirement that a notify never block or
+/// mask the request it fires on, so there is no `(Action::Notify,
+/// PolicyMode::Block)` arm that could ever produce `Effect::Block`/`Mask`.
 pub fn effect(action: Option<Action>, severity: Severity, mode: PolicyMode) -> (Action, Effect) {
     let wanted = action.unwrap_or(match severity {
         Severity::Block => Action::Block,
         _ => Action::Log,
     });
     let effect = match (wanted, mode) {
-        (Action::Log, _) | (_, PolicyMode::Observe) => Effect::Record,
+        (Action::Log, _) | (Action::Notify, _) | (_, PolicyMode::Observe) => Effect::Record,
         (Action::Block, PolicyMode::Block) => Effect::Block,
         (Action::Mask, PolicyMode::Block) => Effect::Mask,
     };
     (wanted, effect)
 }
 
-/// The `outcome` metric label for one scan.
+/// The `outcome` metric label for one scan. `"notify"` is reported before
+/// the catch-all `"observe"` bucket so a `notify`-actioned match is never
+/// misreported as an observe-mode would-have-blocked — it never would have.
 pub fn outcome_label(wanted: &[Action], effects: &[Effect]) -> &'static str {
     if effects.contains(&Effect::Block) {
         "block"
     } else if effects.contains(&Effect::Mask) {
         "masked"
+    } else if wanted.contains(&Action::Notify) {
+        "notify"
     } else if wanted.iter().any(|a| *a != Action::Log) {
         "observe"
     } else if !wanted.is_empty() {
@@ -159,6 +168,18 @@ mod tests {
     }
 
     #[test]
+    fn notify_action_always_records_never_blocks_or_masks() {
+        assert_eq!(
+            effect(Some(Action::Notify), Severity::Block, PolicyMode::Block),
+            (Action::Notify, Effect::Record)
+        );
+        assert_eq!(
+            effect(Some(Action::Notify), Severity::Block, PolicyMode::Observe),
+            (Action::Notify, Effect::Record)
+        );
+    }
+
+    #[test]
     fn outcome_labels() {
         assert_eq!(outcome_label(&[], &[]), "pass");
         assert_eq!(outcome_label(&[Action::Log], &[Effect::Record]), "flag");
@@ -173,6 +194,10 @@ mod tests {
                 &[Effect::Mask, Effect::Block]
             ),
             "block"
+        );
+        assert_eq!(
+            outcome_label(&[Action::Notify], &[Effect::Record]),
+            "notify"
         );
     }
 
