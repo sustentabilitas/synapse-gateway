@@ -31,6 +31,22 @@ pub struct A2aPublicOptions {
     /// Default scheme (`https` vs `http`) when `public_base_url` is `None`
     /// and `A2aHttpsExtension` is absent.
     pub default_https: bool,
+    /// When `true`, the served card's `capabilities.pushNotifications` and
+    /// `capabilities.stateTransitionHistory` are forced to `true`,
+    /// regardless of what the upstream agent's own card declares.
+    ///
+    /// This is for `synapse-gateway`'s `Broker` mode only (spec §5.2/§5.14):
+    /// there, the card describes *the endpoint the client will actually
+    /// call* — the gateway itself, which genuinely provides push
+    /// notifications (Milestone 2) and resumable streaming via
+    /// `tasks/resubscribe` (Milestone 3) regardless of whether the
+    /// upstream agent does. A conformant A2A SDK will not call
+    /// `tasks/pushNotificationConfig/set` or `tasks/resubscribe` against
+    /// an agent whose card says `false`, so leaving these untouched would
+    /// make those features unreachable by standard clients. Defaults to
+    /// `false` so the standalone `synapse-a2a` crate (which brokers
+    /// neither) and its own test suite are unchanged.
+    pub declare_task_capabilities: bool,
 }
 
 #[derive(Clone)]
@@ -142,6 +158,9 @@ async fn get_agent_card(
         let proxied_endpoint = proxied_endpoint_url(&base, &agent.id);
         rewrite_card_url(&mut agent.card, proxied_endpoint);
     }
+    if state.options.declare_task_capabilities {
+        rewrite_card_capabilities(&mut agent.card);
+    }
     Ok(Json(agent.card))
 }
 
@@ -154,7 +173,11 @@ async fn resolve_agent(
 ) -> Result<Json<A2aResolveResponse>, StatusCode> {
     let base = resolve_base_url(&state.options, &headers, &uri, &extensions)?;
     let agent = state.registry.resolve(&id).ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(to_resolve_response(agent, base.as_deref())))
+    Ok(Json(to_resolve_response(
+        agent,
+        base.as_deref(),
+        state.options.declare_task_capabilities,
+    )))
 }
 
 fn resolve_base_url(
@@ -261,6 +284,34 @@ fn rewrite_card_url(card: &mut Value, proxied_endpoint: String) {
     }
 }
 
+/// Forces `capabilities.pushNotifications` and
+/// `capabilities.stateTransitionHistory` to `true` on `card`, regardless of
+/// what the upstream agent declared — see
+/// [`A2aPublicOptions::declare_task_capabilities`]. Preserves every other
+/// field already under `capabilities` (and the rest of the card) when
+/// `capabilities` is already an object; creates it when absent or not an
+/// object, carrying only these two keys.
+fn rewrite_card_capabilities(card: &mut Value) {
+    let Value::Object(map) = card else {
+        return;
+    };
+    match map.get_mut("capabilities") {
+        Some(Value::Object(capabilities)) => {
+            capabilities.insert("pushNotifications".to_owned(), Value::Bool(true));
+            capabilities.insert("stateTransitionHistory".to_owned(), Value::Bool(true));
+        }
+        _ => {
+            map.insert(
+                "capabilities".to_owned(),
+                serde_json::json!({
+                    "pushNotifications": true,
+                    "stateTransitionHistory": true,
+                }),
+            );
+        }
+    }
+}
+
 fn to_catalog_entry(agent: RegisteredA2aAgent, base: Option<&str>) -> A2aCatalogEntry {
     let (endpoint_url, card_url) = match base {
         Some(base) => (
@@ -279,7 +330,11 @@ fn to_catalog_entry(agent: RegisteredA2aAgent, base: Option<&str>) -> A2aCatalog
     }
 }
 
-fn to_resolve_response(mut agent: RegisteredA2aAgent, base: Option<&str>) -> A2aResolveResponse {
+fn to_resolve_response(
+    mut agent: RegisteredA2aAgent,
+    base: Option<&str>,
+    declare_task_capabilities: bool,
+) -> A2aResolveResponse {
     let (endpoint_url, card_url) = match base {
         Some(base) => {
             let proxied_endpoint = proxied_endpoint_url(base, &agent.id);
@@ -289,6 +344,9 @@ fn to_resolve_response(mut agent: RegisteredA2aAgent, base: Option<&str>) -> A2a
         }
         None => (agent.endpoint_url, agent.card_url),
     };
+    if declare_task_capabilities {
+        rewrite_card_capabilities(&mut agent.card);
+    }
     A2aResolveResponse {
         id: agent.id,
         endpoint_url,
@@ -309,7 +367,16 @@ mod tests {
             "description": "d",
             "url": "http://ploutonion/a2a/agents/ghg-emissions",
             "version": "1.0",
-            "skills": []
+            "skills": [],
+            // Deliberately `false` for both: the upstream agent declares
+            // neither capability itself, so a test asserting `true` here
+            // under `declare_task_capabilities` actually proves the
+            // gateway's own override fired, rather than merely echoing an
+            // upstream card that already said `true`.
+            "capabilities": {
+                "pushNotifications": false,
+                "stateTransitionHistory": false
+            }
         })
     }
 
@@ -429,6 +496,7 @@ mod tests {
                 rewrite_urls: true,
                 public_base_url: Some("https://gw.acme.internal/".into()),
                 default_https: false,
+                declare_task_capabilities: false,
             },
         );
 
@@ -518,6 +586,7 @@ mod tests {
                 rewrite_urls: true,
                 public_base_url: None,
                 default_https: false,
+                declare_task_capabilities: false,
             },
         );
 
@@ -695,6 +764,7 @@ mod tests {
                 rewrite_urls: true,
                 public_base_url: None,
                 default_https: true,
+                declare_task_capabilities: false,
             },
         );
 
@@ -746,6 +816,7 @@ mod tests {
                 rewrite_urls: true,
                 public_base_url: Some("ftp://bad-scheme.local".into()),
                 default_https: false,
+                declare_task_capabilities: false,
             },
         );
 
@@ -759,5 +830,156 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// Task 12: a card served with `declare_task_capabilities: true` must
+    /// declare both `capabilities.pushNotifications` and
+    /// `capabilities.stateTransitionHistory` as `true` on the
+    /// `.well-known/agent-card.json` and `resolve` surfaces, even though
+    /// [`sample_card`]'s own upstream fixture says `false` for both — a
+    /// client must be able to call `tasks/pushNotificationConfig/set` and
+    /// `tasks/resubscribe` against this served card.
+    #[tokio::test]
+    async fn broker_mode_card_declares_push_notifications_and_history() {
+        let registry = Arc::new(A2aRegistry::new());
+        register_sample(&registry);
+        let app = a2a_public_router_with_options(
+            registry,
+            A2aPublicOptions {
+                rewrite_urls: true,
+                public_base_url: Some("https://gw.acme.internal/".into()),
+                default_https: false,
+                declare_task_capabilities: true,
+            },
+        );
+
+        let card_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/a2a/agents/ghg-emissions/.well-known/agent-card.json")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(card_resp.status(), StatusCode::OK);
+        let card_bytes = card_resp.into_body().collect().await.unwrap().to_bytes();
+        let card: Value = serde_json::from_slice(&card_bytes).unwrap();
+        assert_eq!(card["capabilities"]["pushNotifications"], true);
+        assert_eq!(card["capabilities"]["stateTransitionHistory"], true);
+
+        let resolve_resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/a2a/agents/ghg-emissions/resolve")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolve_resp.status(), StatusCode::OK);
+        let resolve_bytes = resolve_resp.into_body().collect().await.unwrap().to_bytes();
+        let resolved: A2aResolveResponse = serde_json::from_slice(&resolve_bytes).unwrap();
+        assert_eq!(resolved.card["capabilities"]["pushNotifications"], true);
+        assert_eq!(
+            resolved.card["capabilities"]["stateTransitionHistory"],
+            true
+        );
+    }
+
+    /// Task 12: with `declare_task_capabilities: false` (the default — what
+    /// `synapse-gateway` sets for `TasksMode::Mirror` and `Disabled`), the
+    /// upstream card's own `false` declaration passes through untouched on
+    /// both surfaces, since Synapse provides neither capability in those
+    /// modes.
+    #[tokio::test]
+    async fn mirror_and_disabled_modes_leave_card_capabilities_untouched() {
+        let registry = Arc::new(A2aRegistry::new());
+        register_sample(&registry);
+        let app = a2a_public_router_with_options(
+            registry,
+            A2aPublicOptions {
+                rewrite_urls: true,
+                public_base_url: Some("https://gw.acme.internal/".into()),
+                default_https: false,
+                declare_task_capabilities: false,
+            },
+        );
+
+        let card_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/a2a/agents/ghg-emissions/.well-known/agent-card.json")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let card_bytes = card_resp.into_body().collect().await.unwrap().to_bytes();
+        let card: Value = serde_json::from_slice(&card_bytes).unwrap();
+        assert_eq!(card["capabilities"]["pushNotifications"], false);
+        assert_eq!(card["capabilities"]["stateTransitionHistory"], false);
+
+        let resolve_resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/a2a/agents/ghg-emissions/resolve")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let resolve_bytes = resolve_resp.into_body().collect().await.unwrap().to_bytes();
+        let resolved: A2aResolveResponse = serde_json::from_slice(&resolve_bytes).unwrap();
+        assert_eq!(resolved.card["capabilities"]["pushNotifications"], false);
+        assert_eq!(
+            resolved.card["capabilities"]["stateTransitionHistory"],
+            false
+        );
+    }
+
+    /// Task 12: capability rewriting must only ever touch
+    /// `capabilities.pushNotifications`/`stateTransitionHistory` — every
+    /// other field (`name`, `skills`, the rewritten `url`) is unaffected,
+    /// and URL rewriting itself still runs exactly as it does without
+    /// `declare_task_capabilities`.
+    #[tokio::test]
+    async fn capability_rewriting_does_not_disturb_other_card_fields() {
+        let registry = Arc::new(A2aRegistry::new());
+        register_sample(&registry);
+        let app = a2a_public_router_with_options(
+            registry,
+            A2aPublicOptions {
+                rewrite_urls: true,
+                public_base_url: Some("https://gw.acme.internal/".into()),
+                default_https: false,
+                declare_task_capabilities: true,
+            },
+        );
+
+        let card_resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/a2a/agents/ghg-emissions/.well-known/agent-card.json")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(card_resp.status(), StatusCode::OK);
+        let card_bytes = card_resp.into_body().collect().await.unwrap().to_bytes();
+        let card: Value = serde_json::from_slice(&card_bytes).unwrap();
+        assert_eq!(card["name"], "GHG");
+        assert_eq!(card["description"], "d");
+        assert_eq!(card["version"], "1.0");
+        assert_eq!(card["skills"], serde_json::json!([]));
+        assert_eq!(
+            card["url"],
+            "https://gw.acme.internal/a2a/agents/ghg-emissions"
+        );
+        assert_eq!(card["capabilities"]["pushNotifications"], true);
+        assert_eq!(card["capabilities"]["stateTransitionHistory"], true);
     }
 }

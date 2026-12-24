@@ -230,11 +230,101 @@ fn register_test_agent(registry: &A2aRegistry, id: &str, endpoint_url: &str) {
             "description": "Test A2A agent",
             "url": endpoint_url,
             "version": "1.0.0",
-            "skills": []
+            "skills": [],
+            // Deliberately `false` for both: Task 12's card tests below
+            // assert the served card says `true` under `TasksMode::Broker`
+            // specifically *because* the upstream agent itself declares
+            // neither — proving the gateway's own override fired, not
+            // merely echoing an upstream card that already said `true`.
+            "capabilities": {
+                "pushNotifications": false,
+                "stateTransitionHistory": false
+            }
         }),
         ttl: None,
         policy: None,
     }));
+}
+
+/// Fetches `agent`'s served agent card through the public discovery router
+/// (not the upstream's own card — `register_test_agent`'s fixture, with
+/// `capabilities.pushNotifications`/`stateTransitionHistory` both `false`)
+/// and returns it as parsed JSON.
+async fn fetch_served_card(app: axum::Router, agent: &str) -> Value {
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/a2a/agents/{agent}/.well-known/agent-card.json"))
+                .header(header::HOST, "gateway.acme.internal:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// Task 12 (spec §5.2/§5.14): under `TasksMode::Broker`, the served card
+/// must declare both `capabilities.pushNotifications` and
+/// `capabilities.stateTransitionHistory` as `true` — even though
+/// `register_test_agent`'s own upstream fixture says `false` for both —
+/// because a conformant A2A SDK will not call
+/// `tasks/pushNotificationConfig/set` or `tasks/resubscribe` against a
+/// card that says `false`, and the gateway itself (not the upstream agent)
+/// is what actually serves both under `Broker`.
+#[tokio::test]
+async fn broker_mode_card_declares_push_notifications_and_history() {
+    let up_addr = spawn_upstream(1).await;
+    let store: Arc<dyn TaskStore> =
+        Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+    let (gw, _ledger, _exporter) =
+        build_gateway(store, TasksMode::Broker, TaskLimits::default()).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(
+        &registry,
+        "capability-agent",
+        &format!("http://{up_addr}/a2a"),
+    );
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let card = fetch_served_card(app, "capability-agent").await;
+    assert_eq!(card["capabilities"]["pushNotifications"], true);
+    assert_eq!(card["capabilities"]["stateTransitionHistory"], true);
+}
+
+/// Task 12: under `TasksMode::Mirror` and `TasksMode::Disabled`, Synapse
+/// provides neither push notifications nor `tasks/resubscribe`, so the
+/// served card must leave the upstream's own (here, `false`) declaration
+/// untouched — the override from `broker_mode_card_declares_push_
+/// notifications_and_history` above is specific to `Broker`.
+#[tokio::test]
+async fn mirror_and_disabled_modes_leave_card_capabilities_untouched() {
+    for mode in [TasksMode::Mirror, TasksMode::Disabled] {
+        let up_addr = spawn_upstream(1).await;
+        let store: Arc<dyn TaskStore> =
+            Arc::new(SqliteTaskStore::connect("sqlite::memory:").await.unwrap());
+        let (gw, _ledger, _exporter) = build_gateway(store, mode, TaskLimits::default()).await;
+        let registry = Arc::new(A2aRegistry::new());
+        register_test_agent(
+            &registry,
+            "capability-agent",
+            &format!("http://{up_addr}/a2a"),
+        );
+        let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+        let card = fetch_served_card(app, "capability-agent").await;
+        assert_eq!(
+            card["capabilities"]["pushNotifications"], false,
+            "mode {mode:?} must leave pushNotifications untouched"
+        );
+        assert_eq!(
+            card["capabilities"]["stateTransitionHistory"], false,
+            "mode {mode:?} must leave stateTransitionHistory untouched"
+        );
+    }
 }
 
 /// Spawns a tiny upstream A2A agent (a real axum server, not a wiremock
