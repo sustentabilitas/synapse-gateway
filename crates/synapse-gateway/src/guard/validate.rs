@@ -1036,6 +1036,25 @@ mod tests {
         );
     }
 
+    /// Fix round 4: with the default PassthroughModels::Routed and no
+    /// TYPESAFE_API_KEY, an approve scanner on `"default"` boots
+    /// successfully — both passthrough entries are unreachable, so no
+    /// over-refusal occurs. This proves the round-4 gating actually removed
+    /// the false rejection, not merely narrowed it.
+    #[test]
+    fn approve_on_default_policy_boots_with_default_config_no_key() {
+        let cfg = cfg(APPROVE_POLICY);
+        // test_config() has PassthroughModels::Routed (default) and no TYPESAFE_API_KEY.
+        assert!(validate_approve_only_on_a2a(
+            &test_config(),
+            Some(&cfg),
+            std::iter::empty(),
+            std::iter::empty(),
+            std::iter::empty(),
+        )
+        .is_ok());
+    }
+
     #[test]
     fn approve_alongside_a_bare_secrets_scanner_passes_validation() {
         // Fix round 3, Critical 1: every `secrets` pattern hardcodes
