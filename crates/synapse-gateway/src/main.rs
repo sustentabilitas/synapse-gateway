@@ -239,9 +239,13 @@ async fn main() -> Result<()> {
     });
 
     // Task 18: recovers tasks whose owning replica died before releasing
-    // its lease (spec §5.7) — the thing that actually terminates the rows
-    // `_dispatch_handle`'s own widened `Working` sweep above would
-    // otherwise keep re-examining every sweep interval forever. Same
+    // its lease (spec §5.7) — the leased-and-expired subset only (fix
+    // round 1, Important 4 — this comment previously overclaimed the
+    // reaper as "the thing that actually terminates" every stale row
+    // `_dispatch_handle`'s own widened `Working` sweep re-examines; that is
+    // not true, since `expired_leases` can never see a row that was never
+    // leased, or whose lease was already released cleanly — see
+    // `tasks::reaper`'s own module docs for the full scope). Same
     // zero-change-when-disabled and lifetime shape as the dispatcher: only
     // spawned when a task broker exists, kept alive for the life of this
     // function, nothing to gracefully drain on shutdown.

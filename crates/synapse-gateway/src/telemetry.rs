@@ -142,6 +142,13 @@ pub struct GatewayMetrics {
     /// for a lease the reaper reclaimed and *successfully* resumed to a
     /// terminal state — that is `task_transition`'s own ordinary terminal
     /// count, not an expiration.
+    ///
+    /// Minor (Task 18 fix round 1): this name drops the `task_` infix its
+    /// closest sibling above (`synapse_a2a_task_lease_contention_total`)
+    /// carries — `synapse_a2a_lease_expirations_total`, not `synapse_a2a_
+    /// task_lease_expirations_total`. That inconsistency is deliberate, not
+    /// a typo: the name is brief-mandated (spec §5.7) as written, so it is
+    /// kept exactly as specified rather than "fixed" to match its sibling.
     a2a_lease_expirations: Counter<u64>,
     /// One push-notification delivery's terminal outcome (`success`,
     /// `blocked`, `exhausted`, `dropped`), for
