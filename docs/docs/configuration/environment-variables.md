@@ -122,6 +122,38 @@ delivery is.
 
 See [Tenant attribution](../guides/tenant-attribution.md) for the attribution headers.
 
+## A2A durable tasks {#a2a-durable-tasks}
+
+See [Ambient agents](../overview/ambient-agents.md) for the lifecycle, the lease model, and the
+human-in-the-loop interactions these variables configure.
+
+| Variable | Default | Description |
+|---|---|---|
+| `SYNAPSE_TASKS_MODE` | `disabled` | Startup mode for the durable A2A task store: `disabled` (today's behavior — no store, no id rewriting, no record), `mirror` (records state transitions and fires push notifications; no event log, no resumability, no approval gate), or `broker` (adds the event log, resumable streams, and approval gating). Unknown values stop the gateway at startup. |
+| `SYNAPSE_TASKS_BACKEND` | — | Task store backend: `sqlite` or `postgres`. Required unless `SYNAPSE_TASKS_MODE=disabled`. A value naming a backend this binary was not compiled with, or that does not support `broker` mode when `SYNAPSE_TASKS_MODE=broker` is set, stops the gateway at startup. |
+| `SYNAPSE_TASKS_DSN` | — | Connection string for the task store — its own pool, independent of `SYNAPSE_LEDGER_*`'s. |
+| `SYNAPSE_TASKS_LEASE_TTL_SECS` | `30` | How long, in seconds, a replica's claim on a task's lease stays valid before another replica may reclaim it. |
+| `SYNAPSE_TASKS_HEARTBEAT_SECS` | `10` | How often, in seconds, a held lease is renewed. Clamped to at most a third of `SYNAPSE_TASKS_LEASE_TTL_SECS`; a value above that ceiling (or `0`) has no additional effect beyond the ceiling itself. |
+| `SYNAPSE_TASKS_TAIL_POLL_MS` | `250` | Polling interval, in milliseconds, used to tail another replica's live stream from the store when the serving replica does not hold the upstream connection itself. |
+| `SYNAPSE_TASKS_MAX_EVENTS_PER_TASK` | `10000` | Per-task cap on the event log. On breach, the log stops appending and records one `truncated` marker event; the stream already reaching the client continues uninterrupted. |
+| `SYNAPSE_TASKS_EVENT_RETENTION_SECS` | `604800` | Configured retention window, in seconds, for a terminal task's events. No background sweep in this codebase currently reads this setting to delete anything — it is accepted at startup but not yet enforced. |
+| `SYNAPSE_TASKS_APPROVAL_TTL_SECS` | `86400` | Deadline, in seconds, for a parked approval. Past it, the task moves to `Rejected` with `failure_reason = "approval_expired"`. |
+| `SYNAPSE_TASKS_PUSH_ALLOWLIST` | — | Comma-separated hostnames exempt from the push-notification SSRF guard, which otherwise refuses private, loopback, link-local, and shared-address-space/CGNAT (`100.64.0.0/10`) targets. An empty entry (a stray or trailing comma) or an entry containing whitespace stops the gateway at startup. |
+
+The task admin routes (`GET /internal/tasks`, `GET /internal/tasks/{id}`,
+`POST /internal/tasks/{id}/{cancel,approve,reject}`) are mounted on whichever admin router this
+process runs, exactly like every other admin route: on the default dedicated listener
+(`SYNAPSE_ADMIN_ADDR` unset) they carry no cryptographic authentication, only the same legacy
+`x-synapse-*` header fallback every other dedicated-listener admin route already has. Configuring
+a guardrail scanner with `action = "approve"`, or an A2A agent with `requiresApproval: true`,
+while the admin router stays on its dedicated listener is a **boot failure** — an unauthenticated
+approval gate is refused outright rather than served; `SYNAPSE_ADMIN_ADDR=shared` is what lets it
+inherit `GatewayAuth`. Without such a scanner or agent configured, nothing forces
+`SYNAPSE_ADMIN_ADDR=shared`, and the (read-only, for that case) admin routes keep the same
+dedicated-listener trust model as `/internal/reload`. The dispatcher and reaper background
+workers poll every 5 seconds and bound their own outbound calls at 30 and 120 seconds
+respectively — both hardcoded in `main.rs`, not environment variables, unlike every variable above.
+
 ## Telemetry
 
 See [Metrics](../operating/metrics.md), [Logging](../operating/logging.md), and

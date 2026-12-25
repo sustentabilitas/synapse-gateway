@@ -125,6 +125,41 @@ cómo de fiable es la entrega.
 Consulta [Atribución por tenant](../guides/tenant-attribution.md) para ver los encabezados de
 atribución.
 
+## Tareas A2A duraderas {#a2a-durable-tasks}
+
+Consulta [Agentes ambientales](../overview/ambient-agents.md) para ver el ciclo de vida, el
+modelo de arrendamiento (lease) y las interacciones humano-en-el-bucle que configuran estas
+variables.
+
+| Variable | Valor por defecto | Descripción |
+|---|---|---|
+| `SYNAPSE_TASKS_MODE` | `disabled` | Modo de arranque del almacén duradero de tareas A2A: `disabled` (el comportamiento actual — sin almacén, sin reescritura de ids, sin registro), `mirror` (registra las transiciones de estado y dispara notificaciones push; sin registro de eventos, sin reanudación, sin puerta de aprobación) o `broker` (añade el registro de eventos, los streams reanudables y la puerta de aprobación). Los valores desconocidos detienen el gateway al arrancar. |
+| `SYNAPSE_TASKS_BACKEND` | — | Backend del almacén de tareas: `sqlite` o `postgres`. Obligatorio salvo que `SYNAPSE_TASKS_MODE=disabled`. Un valor que nombra un backend con el que no se compiló este binario, o que no admite el modo `broker` cuando `SYNAPSE_TASKS_MODE=broker` está definido, detiene el gateway al arrancar. |
+| `SYNAPSE_TASKS_DSN` | — | Cadena de conexión del almacén de tareas: su propio pool, independiente del de `SYNAPSE_LEDGER_*`. |
+| `SYNAPSE_TASKS_LEASE_TTL_SECS` | `30` | Cuánto tiempo, en segundos, sigue siendo válida la reclamación de un replica sobre el lease de una tarea antes de que otro replica pueda reclamarlo. |
+| `SYNAPSE_TASKS_HEARTBEAT_SECS` | `10` | Cada cuántos segundos se renueva un lease activo. Se limita a, como máximo, un tercio de `SYNAPSE_TASKS_LEASE_TTL_SECS`; un valor por encima de ese techo (o `0`) no tiene efecto adicional más allá del propio techo. |
+| `SYNAPSE_TASKS_TAIL_POLL_MS` | `250` | Intervalo de sondeo, en milisegundos, usado para seguir el stream en vivo de otro replica desde el almacén cuando el replica que atiende la petición no posee la conexión upstream. |
+| `SYNAPSE_TASKS_MAX_EVENTS_PER_TASK` | `10000` | Límite por tarea del registro de eventos. Al superarlo, el registro deja de añadir eventos y registra un único evento marcador `truncated`; el stream que ya llega al cliente continúa sin interrupción. |
+| `SYNAPSE_TASKS_EVENT_RETENTION_SECS` | `604800` | Ventana de retención configurada, en segundos, para los eventos de una tarea terminal. Ningún barrido en segundo plano de este código lee hoy este valor para borrar nada: se acepta al arrancar pero todavía no se aplica. |
+| `SYNAPSE_TASKS_APPROVAL_TTL_SECS` | `86400` | Plazo, en segundos, para una aprobación pendiente. Pasado ese plazo, la tarea pasa a `Rejected` con `failure_reason = "approval_expired"`. |
+| `SYNAPSE_TASKS_PUSH_ALLOWLIST` | — | Lista de nombres de host separados por comas exentos de la protección SSRF de las notificaciones push, que de lo contrario rechaza destinos privados, loopback, link-local y de espacio de direcciones compartido/CGNAT (`100.64.0.0/10`). Una entrada vacía (una coma suelta o final) o una entrada con espacios en blanco detiene el gateway al arrancar. |
+
+Las rutas de administración de tareas (`GET /internal/tasks`, `GET /internal/tasks/{id}`,
+`POST /internal/tasks/{id}/{cancel,approve,reject}`) se montan en el router de administración
+que esté activo, igual que cualquier otra ruta de administración: en el listener dedicado por
+defecto (`SYNAPSE_ADMIN_ADDR` sin definir) no llevan autenticación criptográfica, solo el mismo
+mecanismo heredado de cabeceras `x-synapse-*` que ya tiene cualquier otra ruta de administración
+en listener dedicado. Configurar un escáner de guardrail con `action = "approve"`, o un agente
+A2A con `requiresApproval: true`, mientras el router de administración sigue en su listener
+dedicado, es un **fallo de arranque** — una puerta de aprobación sin autenticar se rechaza por
+completo en lugar de servirse; `SYNAPSE_ADMIN_ADDR=shared` es lo que le permite heredar
+`GatewayAuth`. Sin un escáner o agente de ese tipo configurado, nada obliga a
+`SYNAPSE_ADMIN_ADDR=shared`, y esas rutas de administración (de solo lectura, en ese caso)
+mantienen el mismo modelo de confianza de listener dedicado que `/internal/reload`. Los workers
+de fondo del dispatcher y del reaper sondean cada 5 segundos y limitan sus propias llamadas
+salientes a 30 y 120 segundos respectivamente — ambos valores fijos en `main.rs`, no variables
+de entorno, a diferencia de todas las variables anteriores.
+
 ## Telemetría {#telemetry}
 
 Consulta [Métricas](../operating/metrics.md), [Logs](../operating/logging.md) y
