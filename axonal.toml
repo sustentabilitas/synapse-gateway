@@ -46,6 +46,20 @@ command = "cargo build -p synapse-gateway --features tasks-postgres"
 [projects."crates/synapse-gateway".targets.lint-tasks-postgres]
 command = "cargo clippy -p synapse-gateway --features 'server tasks-postgres' --tests -- -D warnings"
 
+# synapse-task-store (new crate, this branch) was in neither $CRATES (.github/workflows/ci.yml)
+# nor any target here, so inference never ran it at all — the first and most foundational
+# instance of Critical 2's gap (whole-branch review), since this crate holds the `TaskStore`
+# trait every backend is proven against. `-p synapse-task-store` is now in $CRATES (covering
+# fmt/lint/build), but that alone is not enough: its own `conformance` feature (gating
+# `MemoryTaskStore` and `run_conformance_suite`) is off by default, so the default `test`
+# target only runs `tests/memory_conformance.rs` as an empty, 0-test stub (confirmed locally).
+# This target is what actually exercises it.
+[projects."crates/synapse-task-store".targets.lint-conformance]
+command = "cargo clippy -p synapse-task-store --features conformance --tests -- -D warnings"
+
+[projects."crates/synapse-task-store".targets.test-conformance]
+command = "cargo test -p synapse-task-store --features conformance"
+
 # The docs site uses npm, not pnpm, so it's declared here. Run `npm ci` in docs/ first.
 [projects.docs.targets.test]
 command = "npm test"
