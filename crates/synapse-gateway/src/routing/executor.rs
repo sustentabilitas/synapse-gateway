@@ -432,6 +432,521 @@ pub async fn stream_one_leg_standard(
     Ok(normalized_stream(state))
 }
 
+async fn run_one_leg(
+    provider: &Arc<Provider>,
+    leg: &ChainLeg,
+    req: &ChatRequest,
+) -> Result<Completion, ResilienceError<genai::Error>> {
+    let client = provider.client.clone();
+    let model = leg.model.clone();
+    let chat_req = to_genai_request(req);
+    let opts = to_genai_options(req, leg.effort);
+
+    let resp = run_with_classifier(
+        move || {
+            let (client, model, chat_req, opts) = (
+                client.clone(),
+                model.clone(),
+                chat_req.clone(),
+                opts.clone(),
+            );
+            async move { client.exec_chat(model, chat_req, Some(&opts)).await }
+        },
+        provider.profile,
+        &provider.breaker,
+        provider.label,
+        is_genai_retryable,
+    )
+    .await?;
+
+    let content = resp.first_text().unwrap_or_default().to_string();
+    let usage = &resp.usage;
+    Ok(Completion {
+        provider: leg.provider.clone(),
+        model: leg.model.clone(),
+        content,
+        reasoning: None,
+        tool_calls: Vec::new(),
+        finish_reason: FinishReason::Stop,
+        input_tokens: usage.prompt_tokens.unwrap_or(0).max(0) as u64,
+        output_tokens: usage.completion_tokens.unwrap_or(0).max(0) as u64,
+    })
+}
+
+fn log_leg_fallback(
+    route: &str,
+    leg: &ChainLeg,
+    next: &ChainLeg,
+    kind: &'static str,
+    status: Option<u16>,
+) {
+    tracing::warn!(
+        target: "synapse::routing",
+        route,
+        provider = %leg.provider,
+        model = %leg.model,
+        next_provider = %next.provider,
+        next_model = %next.model,
+        error.kind = kind,
+        http.status = ?status,
+        "leg failed; falling back to next leg"
+    );
+}
+
+/// Walk legs in order. Retryable failure (or open breaker) advances; the first
+/// non-retryable failure aborts. Returns `AllLegsFailed` if every leg fails.
+pub async fn execute_chain(
+    catalog: &Catalog,
+    route_name: &str,
+    legs: &[ChainLeg],
+    req: &ChatRequest,
+) -> Result<Completion, GatewayError> {
+    let mut failures: Vec<LegFailure> = Vec::new();
+    let mut all_circuit_open = true;
+    for (i, leg) in legs.iter().enumerate() {
+        let provider = catalog.get(&leg.provider).ok_or_else(|| {
+            GatewayError::BadRequest(format!(
+                "route '{route_name}' references unbuilt provider '{}'",
+                leg.provider
+            ))
+        })?;
+        match run_one_leg(provider, leg, req).await {
+            Ok(c) => return Ok(c),
+            Err(ResilienceError::CircuitOpen { name }) => {
+                if let Some(next) = legs.get(i + 1) {
+                    log_leg_fallback(route_name, leg, next, "circuit_open", None);
+                }
+                failures.push(LegFailure {
+                    provider: leg.provider.clone(),
+                    model: leg.model.clone(),
+                    message: format!("circuit open: {name}"),
+                });
+            }
+            Err(ResilienceError::Exhausted(e)) => {
+                all_circuit_open = false;
+                let retryable = is_genai_retryable(&e);
+                let kind = genai_error_kind(&e);
+                let status = genai_error_status(&e);
+                failures.push(LegFailure {
+                    provider: leg.provider.clone(),
+                    model: leg.model.clone(),
+                    message: e.to_string(),
+                });
+                if !retryable {
+                    break; // non-retryable: abort the chain
+                }
+                if let Some(next) = legs.get(i + 1) {
+                    log_leg_fallback(route_name, leg, next, kind, status);
+                }
+            }
+        }
+    }
+    if all_circuit_open && !failures.is_empty() {
+        return Err(GatewayError::AllCircuitsOpen(route_name.to_string()));
+    }
+    Err(GatewayError::AllLegsFailed {
+        route: route_name.to_string(),
+        failures,
+    })
+}
+
+/// Time bounds for a streaming leg.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamTimeouts {
+    /// Max time to the first item (time-to-first-token).
+    pub first_chunk: std::time::Duration,
+    /// Max gap between successive items.
+    pub idle: std::time::Duration,
+}
+
+impl Default for StreamTimeouts {
+    fn default() -> Self {
+        Self {
+            first_chunk: std::time::Duration::from_secs(120),
+            idle: std::time::Duration::from_secs(60),
+        }
+    }
+}
+
+enum StartError {
+    Genai(genai::Error),
+    FirstChunkTimeout,
+    EmptyStream,
+}
+
+impl std::fmt::Debug for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StartError::Genai(e) => match genai_error_status(e) {
+                Some(status) => write!(f, "{}({status})", genai_error_kind(e)),
+                None => write!(f, "{}", genai_error_kind(e)),
+            },
+            StartError::FirstChunkTimeout => write!(f, "first_chunk_timeout"),
+            StartError::EmptyStream => write!(f, "empty_stream"),
+        }
+    }
+}
+
+impl StartError {
+    fn is_retryable(&self) -> bool {
+        match self {
+            StartError::Genai(e) => is_genai_retryable(e),
+            StartError::FirstChunkTimeout | StartError::EmptyStream => false,
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            StartError::Genai(e) => genai_error_kind(e),
+            StartError::FirstChunkTimeout => "first_chunk_timeout",
+            StartError::EmptyStream => "empty_stream",
+        }
+    }
+
+    fn status(&self) -> Option<u16> {
+        match self {
+            StartError::Genai(e) => genai_error_status(e),
+            StartError::FirstChunkTimeout | StartError::EmptyStream => None,
+        }
+    }
+
+    fn into_leg_error(self) -> LegError {
+        match self {
+            StartError::Genai(e) => LegError::Start(e.to_string()),
+            StartError::FirstChunkTimeout => LegError::Start("first-chunk timeout".into()),
+            StartError::EmptyStream => LegError::Start("empty stream".into()),
+        }
+    }
+}
+
+/// Open a genai stream for `leg` and await its first `StreamItem` within
+/// `first_chunk`, wrapped in `provider.breaker` and retry policy.
+async fn commit_one_leg(
+    provider: &Arc<Provider>,
+    leg: &ChainLeg,
+    req: &ChatRequest,
+    first_chunk: std::time::Duration,
+) -> Result<CommittedStream, ResilienceError<StartError>> {
+    let client = provider.client.clone();
+    let provider_id = leg.provider.clone();
+    let model = leg.model.clone();
+    let chat_req = to_genai_request(req);
+    let opts = to_genai_options(req, leg.effort)
+        .with_capture_usage(true)
+        .with_capture_tool_calls(true);
+
+    run_with_classifier(
+        move || {
+            let (client, provider_id, model, chat_req, opts) = (
+                client.clone(),
+                provider_id.clone(),
+                model.clone(),
+                chat_req.clone(),
+                opts.clone(),
+            );
+            async move {
+                let resp = client
+                    .exec_chat_stream(model.clone(), chat_req, Some(&opts))
+                    .await
+                    .map_err(StartError::Genai)?;
+                let mut state = St {
+                    inner: Box::pin(resp.stream),
+                    indexer: ToolIndexer::default(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                };
+                match tokio::time::timeout(first_chunk, next_genai_item(&mut state)).await {
+                    Err(_) => Err(StartError::FirstChunkTimeout),
+                    Ok(None) => Err(StartError::EmptyStream),
+                    Ok(Some(Err(e))) => Err(StartError::Genai(e)),
+                    Ok(Some(Ok(first))) => {
+                        let rest = futures::stream::once(async move { Ok(first) })
+                            .chain(normalized_stream(state));
+                        Ok(CommittedStream {
+                            provider: provider_id,
+                            model,
+                            stream: rest.boxed(),
+                        })
+                    }
+                }
+            }
+        },
+        provider.profile,
+        &provider.breaker,
+        provider.label,
+        StartError::is_retryable,
+    )
+    .await
+}
+
+enum BufferedLegError {
+    CircuitOpen {
+        name: String,
+    },
+    GuardUnavailable {
+        policy: String,
+    },
+    Failed {
+        error: LegError,
+        kind: &'static str,
+        status: Option<u16>,
+    },
+}
+
+/// Like `buffer_one_leg` but bounded by first-chunk and inter-chunk idle timeouts,
+/// with per-leg circuit-breaker and retry on stream start.
+async fn buffer_one_leg_timed(
+    catalog: &Catalog,
+    leg: &ChainLeg,
+    req: &ChatRequest,
+    t: StreamTimeouts,
+) -> Result<Completion, BufferedLegError> {
+    let provider = catalog
+        .get(&leg.provider)
+        .ok_or_else(|| BufferedLegError::Failed {
+            error: LegError::Start(format!("unbuilt provider '{}'", leg.provider)),
+            kind: "unbuilt_provider",
+            status: None,
+        })?;
+    let committed = match commit_one_leg(provider, leg, req, t.first_chunk).await {
+        Ok(c) => c,
+        Err(ResilienceError::CircuitOpen { name }) => {
+            return Err(BufferedLegError::CircuitOpen { name });
+        }
+        Err(ResilienceError::Exhausted(se)) => {
+            let kind = se.kind();
+            let status = se.status();
+            return Err(BufferedLegError::Failed {
+                error: se.into_leg_error(),
+                kind,
+                status,
+            });
+        }
+    };
+    let mut stream = committed.stream;
+    let mut acc = Accumulator::default();
+    loop {
+        match tokio::time::timeout(t.idle, stream.next()).await {
+            Err(_) => {
+                let error = LegError::MidStream("idle timeout".into());
+                provider.breaker.record::<(), &LegError>(&Err(&error));
+                return Err(BufferedLegError::Failed {
+                    error,
+                    kind: "idle_timeout",
+                    status: None,
+                });
+            }
+            Ok(None) => break,
+            Ok(Some(Ok(item))) => acc.push(item),
+            Ok(Some(Err(LegError::GuardUnavailable { policy }))) => {
+                return Err(BufferedLegError::GuardUnavailable { policy });
+            }
+            Ok(Some(Err(error))) => {
+                provider.breaker.record::<(), &LegError>(&Err(&error));
+                return Err(BufferedLegError::Failed {
+                    error,
+                    kind: "mid_stream",
+                    status: None,
+                });
+            }
+        }
+    }
+    if !acc.got_done {
+        let error = LegError::MidStream("stream ended before completion".into());
+        provider.breaker.record::<(), &LegError>(&Err(&error));
+        return Err(BufferedLegError::Failed {
+            error,
+            kind: "incomplete_stream",
+            status: None,
+        });
+    }
+    Ok(Completion {
+        provider: leg.provider.clone(),
+        model: leg.model.clone(),
+        content: acc.content,
+        // Not a dropped `acc.reasoning`: `next_genai_item` discards
+        // `ReasoningChunk` on this lane, so `acc.reasoning` is always empty here.
+        reasoning: None,
+        tool_calls: acc.tool_calls,
+        finish_reason: acc.finish_reason,
+        input_tokens: acc.input_tokens,
+        output_tokens: acc.output_tokens,
+    })
+}
+
+/// Buffered executor with explicit first-chunk and idle timeouts. Walk legs,
+/// fully buffering each. Any failure (start, timeout, or mid-stream) advances
+/// to the next leg. Nothing is ever flushed to the client, so full-chain
+/// fallback is preserved.
+pub async fn execute_buffered_with_timeouts(
+    catalog: &Catalog,
+    route_name: &str,
+    legs: &[ChainLeg],
+    req: &ChatRequest,
+    t: StreamTimeouts,
+) -> Result<Completion, GatewayError> {
+    let mut failures: Vec<LegFailure> = Vec::new();
+    let mut all_circuit_open = true;
+    for (i, leg) in legs.iter().enumerate() {
+        match buffer_one_leg_timed(catalog, leg, req, t).await {
+            Ok(c) => return Ok(c),
+            Err(BufferedLegError::GuardUnavailable { policy }) => {
+                return Err(GatewayError::GuardUnavailable { policy });
+            }
+            Err(BufferedLegError::CircuitOpen { name }) => {
+                if let Some(next) = legs.get(i + 1) {
+                    log_leg_fallback(route_name, leg, next, "circuit_open", None);
+                }
+                failures.push(LegFailure {
+                    provider: leg.provider.clone(),
+                    model: leg.model.clone(),
+                    message: format!("circuit open: {name}"),
+                });
+            }
+            Err(BufferedLegError::Failed {
+                error,
+                kind,
+                status,
+            }) => {
+                all_circuit_open = false;
+                if let Some(next) = legs.get(i + 1) {
+                    log_leg_fallback(route_name, leg, next, kind, status);
+                }
+                failures.push(LegFailure {
+                    provider: leg.provider.clone(),
+                    model: leg.model.clone(),
+                    message: error.to_string(),
+                });
+            }
+        }
+    }
+    if all_circuit_open && !failures.is_empty() {
+        return Err(GatewayError::AllCircuitsOpen(route_name.to_string()));
+    }
+    Err(GatewayError::AllLegsFailed {
+        route: route_name.to_string(),
+        failures,
+    })
+}
+
+/// Buffered (non-streaming) executor: walk legs, fully buffering each. Any
+/// failure (start or mid-stream) advances to the next leg. Nothing is ever
+/// flushed to the client, so full-chain fallback is preserved.
+///
+/// Delegates to [`execute_buffered_with_timeouts`] with [`StreamTimeouts::default`].
+pub async fn execute_buffered(
+    catalog: &Catalog,
+    route_name: &str,
+    legs: &[ChainLeg],
+    req: &ChatRequest,
+) -> Result<Completion, GatewayError> {
+    execute_buffered_with_timeouts(catalog, route_name, legs, req, StreamTimeouts::default()).await
+}
+
+/// A committed streaming leg: the winning provider/model plus the remaining
+/// item stream (first item already re-prepended).
+pub struct CommittedStream {
+    pub provider: String,
+    pub model: String,
+    pub stream: BoxStream<'static, Result<StreamItem, LegError>>,
+}
+
+impl CommittedStream {
+    /// Wrap an already-obtained stream as a single committed leg (used by the
+    /// native Vertex lane, which has no standard-lane fallback).
+    pub fn single(
+        provider: String,
+        model: String,
+        stream: impl Stream<Item = Result<StreamItem, LegError>> + Send + 'static,
+    ) -> Self {
+        Self {
+            provider,
+            model,
+            stream: stream.boxed(),
+        }
+    }
+}
+
+/// Streaming executor with explicit first-chunk timeout. For each leg, start
+/// the stream and peek the first item within `t.first_chunk`. First leg to
+/// yield an item is committed; failures (including timeout) before the first
+/// item fall back. After commitment there is no fallback.
+pub async fn execute_streaming_with_timeouts(
+    catalog: &Catalog,
+    route_name: &str,
+    legs: &[ChainLeg],
+    req: &ChatRequest,
+    t: StreamTimeouts,
+) -> Result<CommittedStream, GatewayError> {
+    let mut failures: Vec<LegFailure> = Vec::new();
+    let mut all_circuit_open = true;
+
+    for (i, leg) in legs.iter().enumerate() {
+        let provider = match catalog.get(&leg.provider) {
+            Some(p) => p,
+            None => {
+                all_circuit_open = false;
+                if let Some(next) = legs.get(i + 1) {
+                    log_leg_fallback(route_name, leg, next, "unbuilt_provider", None);
+                }
+                failures.push(LegFailure {
+                    provider: leg.provider.clone(),
+                    model: leg.model.clone(),
+                    message: format!("unbuilt provider '{}'", leg.provider),
+                });
+                continue;
+            }
+        };
+        match commit_one_leg(provider, leg, req, t.first_chunk).await {
+            Ok(committed) => return Ok(committed),
+            Err(ResilienceError::CircuitOpen { name }) => {
+                if let Some(next) = legs.get(i + 1) {
+                    log_leg_fallback(route_name, leg, next, "circuit_open", None);
+                }
+                failures.push(LegFailure {
+                    provider: leg.provider.clone(),
+                    model: leg.model.clone(),
+                    message: format!("circuit open: {name}"),
+                });
+            }
+            Err(ResilienceError::Exhausted(se)) => {
+                all_circuit_open = false;
+                let kind = se.kind();
+                let status = se.status();
+                if let Some(next) = legs.get(i + 1) {
+                    log_leg_fallback(route_name, leg, next, kind, status);
+                }
+                failures.push(LegFailure {
+                    provider: leg.provider.clone(),
+                    model: leg.model.clone(),
+                    message: se.into_leg_error().to_string(),
+                });
+            }
+        }
+    }
+    if all_circuit_open && !failures.is_empty() {
+        return Err(GatewayError::AllCircuitsOpen(route_name.to_string()));
+    }
+    Err(GatewayError::AllLegsFailed {
+        route: route_name.to_string(),
+        failures,
+    })
+}
+
+/// Streaming executor: for each leg, start the stream and peek the first item.
+/// First leg to yield an item is committed; failures before the first item fall
+/// back. After commitment there is no fallback (caller surfaces mid-stream
+/// errors as SSE error events).
+///
+/// Delegates to [`execute_streaming_with_timeouts`] with [`StreamTimeouts::default`].
+pub async fn execute_streaming(
+    catalog: &Catalog,
+    route_name: &str,
+    legs: &[ChainLeg],
+    req: &ChatRequest,
+) -> Result<CommittedStream, GatewayError> {
+    execute_streaming_with_timeouts(catalog, route_name, legs, req, StreamTimeouts::default()).await
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -963,520 +1478,4 @@ mod tests {
             );
         }
     }
-}
-
-async fn run_one_leg(
-    provider: &Arc<Provider>,
-    leg: &ChainLeg,
-    req: &ChatRequest,
-) -> Result<Completion, ResilienceError<genai::Error>> {
-    let client = provider.client.clone();
-    let model = leg.model.clone();
-    let chat_req = to_genai_request(req);
-    let opts = to_genai_options(req, leg.effort);
-
-    let resp = run_with_classifier(
-        move || {
-            let (client, model, chat_req, opts) = (
-                client.clone(),
-                model.clone(),
-                chat_req.clone(),
-                opts.clone(),
-            );
-            async move { client.exec_chat(model, chat_req, Some(&opts)).await }
-        },
-        provider.profile,
-        &provider.breaker,
-        provider.label,
-        is_genai_retryable,
-    )
-    .await?;
-
-    let content = resp.first_text().unwrap_or_default().to_string();
-    let usage = &resp.usage;
-    Ok(Completion {
-        provider: leg.provider.clone(),
-        model: leg.model.clone(),
-        content,
-        reasoning: None,
-        tool_calls: Vec::new(),
-        finish_reason: FinishReason::Stop,
-        input_tokens: usage.prompt_tokens.unwrap_or(0).max(0) as u64,
-        output_tokens: usage.completion_tokens.unwrap_or(0).max(0) as u64,
-    })
-}
-
-fn log_leg_fallback(
-    route: &str,
-    leg: &ChainLeg,
-    next: &ChainLeg,
-    kind: &'static str,
-    status: Option<u16>,
-) {
-    tracing::warn!(
-        target: "synapse::routing",
-        route,
-        provider = %leg.provider,
-        model = %leg.model,
-        next_provider = %next.provider,
-        next_model = %next.model,
-        error.kind = kind,
-        http.status = ?status,
-        "leg failed; falling back to next leg"
-    );
-}
-
-/// Walk legs in order. Retryable failure (or open breaker) advances; the first
-/// non-retryable failure aborts. Returns `AllLegsFailed` if every leg fails.
-pub async fn execute_chain(
-    catalog: &Catalog,
-    route_name: &str,
-    legs: &[ChainLeg],
-    req: &ChatRequest,
-) -> Result<Completion, GatewayError> {
-    let mut failures: Vec<LegFailure> = Vec::new();
-    let mut all_circuit_open = true;
-    for (i, leg) in legs.iter().enumerate() {
-        let provider = catalog.get(&leg.provider).ok_or_else(|| {
-            GatewayError::BadRequest(format!(
-                "route '{route_name}' references unbuilt provider '{}'",
-                leg.provider
-            ))
-        })?;
-        match run_one_leg(provider, leg, req).await {
-            Ok(c) => return Ok(c),
-            Err(ResilienceError::CircuitOpen { name }) => {
-                if let Some(next) = legs.get(i + 1) {
-                    log_leg_fallback(route_name, leg, next, "circuit_open", None);
-                }
-                failures.push(LegFailure {
-                    provider: leg.provider.clone(),
-                    model: leg.model.clone(),
-                    message: format!("circuit open: {name}"),
-                });
-            }
-            Err(ResilienceError::Exhausted(e)) => {
-                all_circuit_open = false;
-                let retryable = is_genai_retryable(&e);
-                let kind = genai_error_kind(&e);
-                let status = genai_error_status(&e);
-                failures.push(LegFailure {
-                    provider: leg.provider.clone(),
-                    model: leg.model.clone(),
-                    message: e.to_string(),
-                });
-                if !retryable {
-                    break; // non-retryable: abort the chain
-                }
-                if let Some(next) = legs.get(i + 1) {
-                    log_leg_fallback(route_name, leg, next, kind, status);
-                }
-            }
-        }
-    }
-    if all_circuit_open && !failures.is_empty() {
-        return Err(GatewayError::AllCircuitsOpen(route_name.to_string()));
-    }
-    Err(GatewayError::AllLegsFailed {
-        route: route_name.to_string(),
-        failures,
-    })
-}
-
-/// Time bounds for a streaming leg.
-#[derive(Debug, Clone, Copy)]
-pub struct StreamTimeouts {
-    /// Max time to the first item (time-to-first-token).
-    pub first_chunk: std::time::Duration,
-    /// Max gap between successive items.
-    pub idle: std::time::Duration,
-}
-
-impl Default for StreamTimeouts {
-    fn default() -> Self {
-        Self {
-            first_chunk: std::time::Duration::from_secs(120),
-            idle: std::time::Duration::from_secs(60),
-        }
-    }
-}
-
-enum StartError {
-    Genai(genai::Error),
-    FirstChunkTimeout,
-    EmptyStream,
-}
-
-impl std::fmt::Debug for StartError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            StartError::Genai(e) => match genai_error_status(e) {
-                Some(status) => write!(f, "{}({status})", genai_error_kind(e)),
-                None => write!(f, "{}", genai_error_kind(e)),
-            },
-            StartError::FirstChunkTimeout => write!(f, "first_chunk_timeout"),
-            StartError::EmptyStream => write!(f, "empty_stream"),
-        }
-    }
-}
-
-impl StartError {
-    fn is_retryable(&self) -> bool {
-        match self {
-            StartError::Genai(e) => is_genai_retryable(e),
-            StartError::FirstChunkTimeout | StartError::EmptyStream => false,
-        }
-    }
-
-    fn kind(&self) -> &'static str {
-        match self {
-            StartError::Genai(e) => genai_error_kind(e),
-            StartError::FirstChunkTimeout => "first_chunk_timeout",
-            StartError::EmptyStream => "empty_stream",
-        }
-    }
-
-    fn status(&self) -> Option<u16> {
-        match self {
-            StartError::Genai(e) => genai_error_status(e),
-            StartError::FirstChunkTimeout | StartError::EmptyStream => None,
-        }
-    }
-
-    fn into_leg_error(self) -> LegError {
-        match self {
-            StartError::Genai(e) => LegError::Start(e.to_string()),
-            StartError::FirstChunkTimeout => LegError::Start("first-chunk timeout".into()),
-            StartError::EmptyStream => LegError::Start("empty stream".into()),
-        }
-    }
-}
-
-/// Open a genai stream for `leg` and await its first `StreamItem` within
-/// `first_chunk`, wrapped in `provider.breaker` and retry policy.
-async fn commit_one_leg(
-    provider: &Arc<Provider>,
-    leg: &ChainLeg,
-    req: &ChatRequest,
-    first_chunk: std::time::Duration,
-) -> Result<CommittedStream, ResilienceError<StartError>> {
-    let client = provider.client.clone();
-    let provider_id = leg.provider.clone();
-    let model = leg.model.clone();
-    let chat_req = to_genai_request(req);
-    let opts = to_genai_options(req, leg.effort)
-        .with_capture_usage(true)
-        .with_capture_tool_calls(true);
-
-    run_with_classifier(
-        move || {
-            let (client, provider_id, model, chat_req, opts) = (
-                client.clone(),
-                provider_id.clone(),
-                model.clone(),
-                chat_req.clone(),
-                opts.clone(),
-            );
-            async move {
-                let resp = client
-                    .exec_chat_stream(model.clone(), chat_req, Some(&opts))
-                    .await
-                    .map_err(StartError::Genai)?;
-                let mut state = St {
-                    inner: Box::pin(resp.stream),
-                    indexer: ToolIndexer::default(),
-                    input_tokens: 0,
-                    output_tokens: 0,
-                };
-                match tokio::time::timeout(first_chunk, next_genai_item(&mut state)).await {
-                    Err(_) => Err(StartError::FirstChunkTimeout),
-                    Ok(None) => Err(StartError::EmptyStream),
-                    Ok(Some(Err(e))) => Err(StartError::Genai(e)),
-                    Ok(Some(Ok(first))) => {
-                        let rest = futures::stream::once(async move { Ok(first) })
-                            .chain(normalized_stream(state));
-                        Ok(CommittedStream {
-                            provider: provider_id,
-                            model,
-                            stream: rest.boxed(),
-                        })
-                    }
-                }
-            }
-        },
-        provider.profile,
-        &provider.breaker,
-        provider.label,
-        StartError::is_retryable,
-    )
-    .await
-}
-
-enum BufferedLegError {
-    CircuitOpen {
-        name: String,
-    },
-    GuardUnavailable {
-        policy: String,
-    },
-    Failed {
-        error: LegError,
-        kind: &'static str,
-        status: Option<u16>,
-    },
-}
-
-/// Like `buffer_one_leg` but bounded by first-chunk and inter-chunk idle timeouts,
-/// with per-leg circuit-breaker and retry on stream start.
-async fn buffer_one_leg_timed(
-    catalog: &Catalog,
-    leg: &ChainLeg,
-    req: &ChatRequest,
-    t: StreamTimeouts,
-) -> Result<Completion, BufferedLegError> {
-    let provider = catalog
-        .get(&leg.provider)
-        .ok_or_else(|| BufferedLegError::Failed {
-            error: LegError::Start(format!("unbuilt provider '{}'", leg.provider)),
-            kind: "unbuilt_provider",
-            status: None,
-        })?;
-    let committed = match commit_one_leg(provider, leg, req, t.first_chunk).await {
-        Ok(c) => c,
-        Err(ResilienceError::CircuitOpen { name }) => {
-            return Err(BufferedLegError::CircuitOpen { name });
-        }
-        Err(ResilienceError::Exhausted(se)) => {
-            let kind = se.kind();
-            let status = se.status();
-            return Err(BufferedLegError::Failed {
-                error: se.into_leg_error(),
-                kind,
-                status,
-            });
-        }
-    };
-    let mut stream = committed.stream;
-    let mut acc = Accumulator::default();
-    loop {
-        match tokio::time::timeout(t.idle, stream.next()).await {
-            Err(_) => {
-                let error = LegError::MidStream("idle timeout".into());
-                provider.breaker.record::<(), &LegError>(&Err(&error));
-                return Err(BufferedLegError::Failed {
-                    error,
-                    kind: "idle_timeout",
-                    status: None,
-                });
-            }
-            Ok(None) => break,
-            Ok(Some(Ok(item))) => acc.push(item),
-            Ok(Some(Err(LegError::GuardUnavailable { policy }))) => {
-                return Err(BufferedLegError::GuardUnavailable { policy });
-            }
-            Ok(Some(Err(error))) => {
-                provider.breaker.record::<(), &LegError>(&Err(&error));
-                return Err(BufferedLegError::Failed {
-                    error,
-                    kind: "mid_stream",
-                    status: None,
-                });
-            }
-        }
-    }
-    if !acc.got_done {
-        let error = LegError::MidStream("stream ended before completion".into());
-        provider.breaker.record::<(), &LegError>(&Err(&error));
-        return Err(BufferedLegError::Failed {
-            error,
-            kind: "incomplete_stream",
-            status: None,
-        });
-    }
-    Ok(Completion {
-        provider: leg.provider.clone(),
-        model: leg.model.clone(),
-        content: acc.content,
-        // Not a dropped `acc.reasoning`: `next_genai_item` discards
-        // `ReasoningChunk` on this lane, so `acc.reasoning` is always empty here.
-        reasoning: None,
-        tool_calls: acc.tool_calls,
-        finish_reason: acc.finish_reason,
-        input_tokens: acc.input_tokens,
-        output_tokens: acc.output_tokens,
-    })
-}
-
-/// Buffered executor with explicit first-chunk and idle timeouts. Walk legs,
-/// fully buffering each. Any failure (start, timeout, or mid-stream) advances
-/// to the next leg. Nothing is ever flushed to the client, so full-chain
-/// fallback is preserved.
-pub async fn execute_buffered_with_timeouts(
-    catalog: &Catalog,
-    route_name: &str,
-    legs: &[ChainLeg],
-    req: &ChatRequest,
-    t: StreamTimeouts,
-) -> Result<Completion, GatewayError> {
-    let mut failures: Vec<LegFailure> = Vec::new();
-    let mut all_circuit_open = true;
-    for (i, leg) in legs.iter().enumerate() {
-        match buffer_one_leg_timed(catalog, leg, req, t).await {
-            Ok(c) => return Ok(c),
-            Err(BufferedLegError::GuardUnavailable { policy }) => {
-                return Err(GatewayError::GuardUnavailable { policy });
-            }
-            Err(BufferedLegError::CircuitOpen { name }) => {
-                if let Some(next) = legs.get(i + 1) {
-                    log_leg_fallback(route_name, leg, next, "circuit_open", None);
-                }
-                failures.push(LegFailure {
-                    provider: leg.provider.clone(),
-                    model: leg.model.clone(),
-                    message: format!("circuit open: {name}"),
-                });
-            }
-            Err(BufferedLegError::Failed {
-                error,
-                kind,
-                status,
-            }) => {
-                all_circuit_open = false;
-                if let Some(next) = legs.get(i + 1) {
-                    log_leg_fallback(route_name, leg, next, kind, status);
-                }
-                failures.push(LegFailure {
-                    provider: leg.provider.clone(),
-                    model: leg.model.clone(),
-                    message: error.to_string(),
-                });
-            }
-        }
-    }
-    if all_circuit_open && !failures.is_empty() {
-        return Err(GatewayError::AllCircuitsOpen(route_name.to_string()));
-    }
-    Err(GatewayError::AllLegsFailed {
-        route: route_name.to_string(),
-        failures,
-    })
-}
-
-/// Buffered (non-streaming) executor: walk legs, fully buffering each. Any
-/// failure (start or mid-stream) advances to the next leg. Nothing is ever
-/// flushed to the client, so full-chain fallback is preserved.
-///
-/// Delegates to [`execute_buffered_with_timeouts`] with [`StreamTimeouts::default`].
-pub async fn execute_buffered(
-    catalog: &Catalog,
-    route_name: &str,
-    legs: &[ChainLeg],
-    req: &ChatRequest,
-) -> Result<Completion, GatewayError> {
-    execute_buffered_with_timeouts(catalog, route_name, legs, req, StreamTimeouts::default()).await
-}
-
-/// A committed streaming leg: the winning provider/model plus the remaining
-/// item stream (first item already re-prepended).
-pub struct CommittedStream {
-    pub provider: String,
-    pub model: String,
-    pub stream: BoxStream<'static, Result<StreamItem, LegError>>,
-}
-
-impl CommittedStream {
-    /// Wrap an already-obtained stream as a single committed leg (used by the
-    /// native Vertex lane, which has no standard-lane fallback).
-    pub fn single(
-        provider: String,
-        model: String,
-        stream: impl Stream<Item = Result<StreamItem, LegError>> + Send + 'static,
-    ) -> Self {
-        Self {
-            provider,
-            model,
-            stream: stream.boxed(),
-        }
-    }
-}
-
-/// Streaming executor with explicit first-chunk timeout. For each leg, start
-/// the stream and peek the first item within `t.first_chunk`. First leg to
-/// yield an item is committed; failures (including timeout) before the first
-/// item fall back. After commitment there is no fallback.
-pub async fn execute_streaming_with_timeouts(
-    catalog: &Catalog,
-    route_name: &str,
-    legs: &[ChainLeg],
-    req: &ChatRequest,
-    t: StreamTimeouts,
-) -> Result<CommittedStream, GatewayError> {
-    let mut failures: Vec<LegFailure> = Vec::new();
-    let mut all_circuit_open = true;
-
-    for (i, leg) in legs.iter().enumerate() {
-        let provider = match catalog.get(&leg.provider) {
-            Some(p) => p,
-            None => {
-                all_circuit_open = false;
-                if let Some(next) = legs.get(i + 1) {
-                    log_leg_fallback(route_name, leg, next, "unbuilt_provider", None);
-                }
-                failures.push(LegFailure {
-                    provider: leg.provider.clone(),
-                    model: leg.model.clone(),
-                    message: format!("unbuilt provider '{}'", leg.provider),
-                });
-                continue;
-            }
-        };
-        match commit_one_leg(provider, leg, req, t.first_chunk).await {
-            Ok(committed) => return Ok(committed),
-            Err(ResilienceError::CircuitOpen { name }) => {
-                if let Some(next) = legs.get(i + 1) {
-                    log_leg_fallback(route_name, leg, next, "circuit_open", None);
-                }
-                failures.push(LegFailure {
-                    provider: leg.provider.clone(),
-                    model: leg.model.clone(),
-                    message: format!("circuit open: {name}"),
-                });
-            }
-            Err(ResilienceError::Exhausted(se)) => {
-                all_circuit_open = false;
-                let kind = se.kind();
-                let status = se.status();
-                if let Some(next) = legs.get(i + 1) {
-                    log_leg_fallback(route_name, leg, next, kind, status);
-                }
-                failures.push(LegFailure {
-                    provider: leg.provider.clone(),
-                    model: leg.model.clone(),
-                    message: se.into_leg_error().to_string(),
-                });
-            }
-        }
-    }
-    if all_circuit_open && !failures.is_empty() {
-        return Err(GatewayError::AllCircuitsOpen(route_name.to_string()));
-    }
-    Err(GatewayError::AllLegsFailed {
-        route: route_name.to_string(),
-        failures,
-    })
-}
-
-/// Streaming executor: for each leg, start the stream and peek the first item.
-/// First leg to yield an item is committed; failures before the first item fall
-/// back. After commitment there is no fallback (caller surfaces mid-stream
-/// errors as SSE error events).
-///
-/// Delegates to [`execute_streaming_with_timeouts`] with [`StreamTimeouts::default`].
-pub async fn execute_streaming(
-    catalog: &Catalog,
-    route_name: &str,
-    legs: &[ChainLeg],
-    req: &ChatRequest,
-) -> Result<CommittedStream, GatewayError> {
-    execute_streaming_with_timeouts(catalog, route_name, legs, req, StreamTimeouts::default()).await
 }
