@@ -39,7 +39,7 @@
 //!   retries the CAS against that exact holder (`expected: Some(held_by)`)
 //!   — still a compare-and-swap, never an unconditional overwrite.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -72,6 +72,29 @@ pub fn replica_id_from(env: &std::collections::HashMap<String, String>) -> Strin
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+}
+
+/// The live data-plane path's own lease-owner identity (Important 6, Task
+/// 17 fix round 1): `format!("live-{}", replica_id())`, computed exactly
+/// once per process and reused for every live request this process ever
+/// brokers.
+///
+/// `replica_id()` falls back to a fresh `Uuid::new_v4()` on *every* call
+/// whenever `HOSTNAME` is unset (a bare, non-k8s process — local dev, or
+/// any deployment that does not set it). Calling it per-request, as
+/// `a2a_proxy.rs` used to, would therefore stamp a **different** owner on
+/// every concurrent live request from the very same process: two
+/// concurrent calls from one process would look like two distinct replicas
+/// to an operator (or to any future reaper policy reading `lease_owner`),
+/// which is the opposite of what a replica identity is for (spec §5.7).
+/// `tasks::dispatch`'s `DispatchWorker` already avoids this by minting its
+/// own owner once at `DispatchWorker::spawn`; this is the live path's
+/// counterpart. A `std::sync::OnceLock`, not a per-call allocation, also
+/// avoids repeating `replica_id`'s own `std::env::vars().collect()` — a
+/// full environment-map allocation — on every leased live request.
+pub fn live_owner_id() -> &'static str {
+    static OWNER: OnceLock<String> = OnceLock::new();
+    OWNER.get_or_init(|| format!("live-{}", replica_id()))
 }
 
 /// Attempts the ordinary CAS (`claim_lease(task_id, owner, None, ttl)`);
@@ -337,6 +360,45 @@ mod tests {
         assert!(
             uuid::Uuid::parse_str(&replica_id()).is_ok(),
             "with HOSTNAME unset, replica_id() must fall back to a UUID"
+        );
+    }
+
+    /// Important 6 (Task 17 fix round 1): `live_owner_id()` must mint its
+    /// owner exactly once per process and hand back that same value on
+    /// every call — never recompute `replica_id()` (and therefore, with
+    /// `HOSTNAME` unset, a fresh `Uuid::new_v4()`) per call. `HOSTNAME` is
+    /// pinned to unset for the duration: with it set, `replica_id()` would
+    /// coincidentally return the same value on every call regardless of
+    /// caching, hiding the exact regression this test exists to catch.
+    ///
+    /// Must run before anything else in this binary ever calls
+    /// `live_owner_id()` — its `OnceLock` is process-wide and latches
+    /// forever on whichever `HOSTNAME` was live at the *first* call, from
+    /// any test. Nothing else in this crate's lib tests calls it (grepped),
+    /// so this is safe without a dedicated binary the way
+    /// `replica_id`/`replica_id_from`'s own split already needed one
+    /// (`tests/a2a_tasks_multireplica.rs`).
+    ///
+    /// RED evidence: reverting `live_owner_id` to `format!("live-{}",
+    /// replica_id())` computed fresh on every call makes the `HashSet`
+    /// below collect more than one distinct value (astronomically likely
+    /// across ten freshly-minted UUIDv4s), failing the `== 1` assertion.
+    #[test]
+    fn live_owner_id_is_cached_once_per_process_not_minted_per_call() {
+        let _guard = HostnameGuard(std::env::var("HOSTNAME").ok());
+        unsafe {
+            std::env::remove_var("HOSTNAME");
+        }
+        let owners: std::collections::HashSet<&'static str> =
+            (0..10).map(|_| live_owner_id()).collect();
+        assert_eq!(
+            owners.len(),
+            1,
+            "live_owner_id() must return the same owner on every call: {owners:?}"
+        );
+        assert!(
+            owners.iter().next().unwrap().starts_with("live-"),
+            "{owners:?}"
         );
     }
 }

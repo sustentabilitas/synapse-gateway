@@ -36,7 +36,7 @@ use crate::ledger::UsageEntry;
 use crate::quotas::{QuotaCheck, QuotaLease, QuotaSurface, QuotaTarget};
 use crate::server::{stamped_ctx_from_extensions, SharedRequestTraceMeta};
 use crate::tasks::events::{EventLog, FRAME_EVENT_TYPE};
-use crate::tasks::lease::{replica_id, LeaseGuard};
+use crate::tasks::lease::{live_owner_id, LeaseGuard};
 use crate::tasks::machine::{derive_event_from_envelope, NewTask, TaskBroker, UpstreamEvent};
 use crate::tasks::rewrite::{extract_upstream_task_id, rewrite_inbound, rewrite_outbound};
 
@@ -742,23 +742,43 @@ async fn proxy_a2a_agent(
     // the regression this distinction fixes.
     let mut no_id_present = false;
     // Task 17 (spec §5.7): whether this call, once admission below actually
-    // lets it reach upstream, must claim `telemetry.task()`'s lease —
-    // `ExistingTaskLookup::Found` alone is not enough, since `tasks/get`/
-    // `tasks/resubscribe` resolve a `Found` task too without ever driving
-    // its state machine (`apply_on_response: false`). Deliberately *not*
-    // set for the creation fallback further down (`create_task_after_
-    // admission`): a task this very call is about to mint cannot be raced
-    // by anything else — no other caller can yet know an id that does not
-    // exist until this request creates it, and the dispatcher only ever
-    // claims a lease on an `InputRequired` row, which a just-created
-    // (`Submitted`) task never is.
+    // lets it reach upstream, must claim `telemetry.task()`'s lease.
+    // `ExistingTaskLookup::Found` alone is not enough — `apply_on_response`
+    // governs only the *unary* apply (`handle_unary_response`'s call
+    // site); it is not, as a prior round's report claimed, "the exact
+    // 'does this call drive the state machine' predicate". On the SSE
+    // path, state is driven by `LifecycleWork::apply` unconditionally
+    // whenever a task is resolved for the stream (gated solely on
+    // `task_id_for_stream.is_some()`, independent of `apply_on_response`)
+    // — so `tasks/resubscribe` under `TasksMode::Mirror` (`apply_on_
+    // response: false`, since it never answers locally) still opens a
+    // live upstream stream and mutates the task's state once it falls
+    // through to ordinary forwarding, which is precisely the "replica
+    // brokering a live upstream stream" spec §5.7 names first.
+    //
+    // Important 1 (Task 17 fix round 1): widen, not narrow the prose —
+    // the predicate is `apply_on_response || (task resolved and the call
+    // may open a stream)`, computed here as `task.apply_on_response ||
+    // wants_stream` (`wants_stream` is this same request's own "accept:
+    // text/event-stream, or a `STREAMING_METHODS` method" signal,
+    // computed above, and `STREAMING_METHODS` already includes `tasks/
+    // resubscribe`). A rule that excludes the clearest instance of
+    // §5.7's live-stream broker is not a rule worth documenting.
+    //
+    // Deliberately *not* set here for the creation fallback further down
+    // (`create_task_after_admission`): a task this very call is about to
+    // mint cannot be raced by anything else at `resolve_existing_task_
+    // context` time — no other caller can yet know an id that does not
+    // exist until this request creates it. Important 2 sets it
+    // separately, right where that task is actually minted, for the
+    // stream-opening creation case specifically (see that block below).
     let mut wants_live_lease = false;
     if let Some(broker) = state.gateway.task_broker.as_ref() {
         let mut null_params = Value::Null;
         let params_mut = obj.get_mut("params").unwrap_or(&mut null_params);
         match resolve_existing_task_context(broker, &method, &tenant, &id, params_mut).await {
             ExistingTaskLookup::Found(task) => {
-                wants_live_lease = task.apply_on_response;
+                wants_live_lease = task.apply_on_response || wants_stream;
                 telemetry.set_task(task);
             }
             ExistingTaskLookup::NoIdPresent => no_id_present = true,
@@ -961,6 +981,24 @@ async fn proxy_a2a_agent(
                         .metrics
                         .task_transition(&agent.id, "submitted");
                     state.gateway.metrics.task_active_inc(&agent.id);
+                    // Important 2 (Task 17 fix round 1): a stream-opening
+                    // creation call publishes this brand-new Synapse id to
+                    // the client in its very first frame and then keeps
+                    // driving the task's state for as long as the stream
+                    // stays open — minutes, not the instant a unary
+                    // `message/send` creation call takes. "No other caller
+                    // can yet know an id that does not exist until this
+                    // request creates it" (the reasoning that keeps
+                    // `wants_live_lease` false for an *ordinary* creation,
+                    // above) stops being true the moment the first SSE
+                    // frame reaches the client: a continuation on this id
+                    // can now acquire the lease cleanly (`lease_owner` is
+                    // still `NULL`) and broker concurrently with this
+                    // still-open creating stream. So only the
+                    // stream-opening case claims here — a plain
+                    // `message/send` creation still claims nothing, exactly
+                    // as before, since nothing else can race it.
+                    wants_live_lease = STREAM_OPENING_METHODS.contains(&method.as_str());
                     telemetry.set_task(task);
                 }
             }
@@ -1084,11 +1122,14 @@ async fn proxy_a2a_agent(
     if wants_live_lease {
         if let (Some(task), Some(broker)) = (telemetry.task(), state.gateway.task_broker.as_ref()) {
             let limits = broker.limits();
-            let owner = format!("live-{}", replica_id());
+            // Important 6 (Task 17 fix round 1): a process-wide owner id,
+            // not minted per request — see `live_owner_id`'s own docs for
+            // why.
+            let owner = live_owner_id();
             match LeaseGuard::acquire(
                 broker.store_handle(),
                 &task.synapse_id,
-                &owner,
+                owner,
                 limits.lease_ttl,
                 limits.heartbeat_interval,
             )
