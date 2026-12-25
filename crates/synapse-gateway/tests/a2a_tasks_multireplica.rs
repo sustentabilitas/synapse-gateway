@@ -686,6 +686,32 @@ mod reaper_tests {
         .expect("timed out waiting for task state")
     }
 
+    /// Waits for a terminal push to land in the spy.
+    ///
+    /// `TaskBroker::apply` calls `notify_push` synchronously, but only
+    /// *after* `store.transition` has committed (`machine.rs:681`), so a
+    /// `wait_for_task_state` that polls the store can observe the terminal
+    /// state inside the window before the notifier is invoked. Asserting on
+    /// the spy immediately therefore races the actor that applied the frame
+    /// — rarely on an idle machine, reproducibly on a loaded CI runner,
+    /// which is where this first surfaced.
+    async fn wait_for_terminal_push(
+        spy: &Arc<SpyNotifier>,
+        task_id: &str,
+        state: TaskState,
+    ) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if spy.terminal.lock().contains(&(task_id.to_string(), state)) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// Card declares streaming: the reaper makes one `tasks/resubscribe`
     /// call upstream and, on receiving a completed frame, resumes
     /// brokering it to a genuine terminal state rather than failing it —
@@ -793,9 +819,7 @@ mod reaper_tests {
              task, not fail it: {after:?}"
         );
         assert!(
-            spy.terminal
-                .lock()
-                .contains(&(task_id.clone(), TaskState::Completed)),
+            wait_for_terminal_push(&spy, &task_id, TaskState::Completed).await,
             "the resumed transition must fire push through the broker's ordinary wiring"
         );
 
@@ -869,9 +893,7 @@ mod reaper_tests {
         assert_eq!(after.state, TaskState::Failed, "{after:?}");
         assert_eq!(after.failure_reason.as_deref(), Some("lease_expired"));
         assert!(
-            spy.terminal
-                .lock()
-                .contains(&(task_id.clone(), TaskState::Failed)),
+            wait_for_terminal_push(&spy, &task_id, TaskState::Failed).await,
             "lease_expired must fire push through the broker's ordinary wiring"
         );
         assert!(
