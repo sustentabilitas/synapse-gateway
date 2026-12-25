@@ -634,30 +634,35 @@ async fn park_task(app: axum::Router, agent: &str) -> String {
 }
 
 /// RED evidence: this is a non-regression guard for the cross-task
-/// interaction a naive implementation could get wrong — e.g. sharing one
-/// lease-owner identity (or any other bit of state) between the live path
-/// and the dispatcher such that a live claim on one task's row could be
-/// mistaken, by the dispatcher's own exactly-once CAS, for a claim on a
-/// *different* task's row. Both `LeaseGuard`s here are acquired against
-/// different `task_id`s on the same broker/store at the same time; if a
-/// future change ever keyed a lease by owner instead of by task id, this
-/// test would start failing (the dispatcher's CAS on the parked task would
-/// observe the live path's claim as a conflict, and `dispatched` would stay
-/// empty) even though today, with per-task-id CAS, it reliably passes.
+/// interaction a naive implementation could get wrong — e.g. sharing any
+/// bit of state (not necessarily the owner string itself) between the
+/// live path and the dispatcher such that a live claim on one task's row
+/// is somehow able to interfere with the dispatcher's own exactly-once
+/// CAS on a *different* task's row. Both `LeaseGuard`s here are acquired
+/// against different `task_id`s on the same broker/store at the same
+/// time, and genuinely overlap — not merely close in time.
 ///
-/// Important 5 (Task 17 fix round 1): the two assertions this test used to
-/// end on both pass by construction and are anti-correlated with the
-/// mechanism — `upstream_x` getting exactly 1 request holds even with the
-/// live-path change entirely absent (nothing but the dispatcher ever
-/// touches task X), and the contention counter never appearing is
-/// *guaranteed* once the mechanism is removed (a counter never incremented
-/// is never emitted in a scrape). Neither assertion below is new — they
-/// are kept as the dispatch-still-works half of this test — but
-/// `wait_for_lease_owner`'s two calls above them are what actually makes
-/// the two-distinct-rows premise observable: task Y's row genuinely
-/// `live-`-owned and task X's genuinely `dispatch-`-owned, both read while
-/// in flight, gives the by-owner-keying regression this doc already
-/// claimed to guard against something to actually fail on.
+/// Important 5 (Task 17 fix round 1) / Minor 5 (fix round 2): the two
+/// assertions this test used to end on both pass by construction and are
+/// anti-correlated with the mechanism — `upstream_x` getting exactly 1
+/// request holds even with the live-path change entirely absent (nothing
+/// but the dispatcher ever touches task X), and the contention counter
+/// never appearing is *guaranteed* once the mechanism is removed (a
+/// counter never incremented is never emitted in a scrape). Neither
+/// assertion below is new — they are kept as the dispatch-still-works
+/// half of this test — but `wait_for_lease_owner`'s two calls above them
+/// (one per task) are what actually make the two-distinct-rows premise
+/// observable: task Y's row genuinely `live-`-owned and task X's
+/// genuinely `dispatch-`-owned, both read while in flight.
+///
+/// Minor 5 (fix round 2) also corrects this doc's own prior claim: an
+/// earlier version asserted that an owner-*keyed* store (rather than
+/// today's per-task-id one) would make this test fail. It would not —
+/// `live-{replica_id}` and `dispatch-{replica_id}` are two distinct
+/// owner strings regardless of what a lease is keyed on, so no scheme
+/// could make this specific pair of claims collide with each other. What
+/// this test actually pins is narrower than that: two distinct rows, two
+/// distinct owner prefixes, both genuinely held at the same instant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_claim_on_one_task_does_not_block_the_dispatchers_exactly_once_on_another() {
     let upstream_x = MockServer::start().await;
@@ -778,25 +783,26 @@ async fn a_live_claim_on_one_task_does_not_block_the_dispatchers_exactly_once_on
     wait_for_requests(&upstream_x, 1).await;
     wait_for_task_state(&store, &task_x, |s| s == TaskState::Working).await;
 
-    // Both claims genuinely overlap at this instant: Y's continuation is
-    // still in flight (the mock's 300ms delay has not elapsed) and the
-    // dispatcher's own `LeaseGuard` on X is held for the whole of
-    // `dispatch_approved`, including the upstream call `wait_for_requests`
-    // above just observed — so X's row must read `dispatch-`-owned right
-    // now, not merely at some earlier instant.
+    // Both claims genuinely overlap: Y's continuation is still in flight
+    // (the mock's 300ms delay has not elapsed) while the dispatcher's own
+    // `LeaseGuard` on X is held for the whole of `dispatch_approved`,
+    // including the upstream call `wait_for_requests` above just
+    // observed.
     assert!(
         !y_call.is_finished(),
         "Y's continuation must still be in flight here"
     );
-    let x_lease = store.get(&task_x).await.unwrap().unwrap();
-    assert!(
-        x_lease
-            .lease_owner
-            .as_deref()
-            .is_some_and(|o| o.starts_with("dispatch-")),
-        "task X's lease must be dispatch-owned while its own dispatch is \
-         in flight, overlapping Y's live-owned claim: {x_lease:?}"
-    );
+    // Minor 6 (fix round 2): polls with the same 5s budget
+    // `wait_for_lease_owner` gives the Y side above, rather than
+    // asserting on an immediate `store.get` that was only valid inside
+    // the mock's 150ms response delay (measured from `wait_for_requests`
+    // returning) — a stall between the two reads would otherwise flake
+    // this on a loaded runner, with nothing non-vacuous gained over the
+    // wait.
+    wait_for_lease_owner(&store, &task_x, |o| {
+        o.is_some_and(|o| o.starts_with("dispatch-"))
+    })
+    .await;
 
     let (y_status, y_body) = y_call.await.unwrap();
     assert_eq!(y_status, StatusCode::OK, "{y_body:?}");
@@ -1098,4 +1104,265 @@ async fn a_stream_opening_creation_call_claims_the_live_lease_for_its_own_stream
     );
 
     let _ = resp.into_body().collect().await.unwrap().to_bytes();
+}
+
+/// Spawns an upstream that answers *any* method with an SSE body — unlike
+/// [`spawn_streaming_upstream`], which only treats `message/stream`/
+/// `tasks/resubscribe` as stream-opening. Important 3's own test below
+/// needs a plain `message/send` to come back as `text/event-stream`,
+/// which no other helper in this file produces.
+async fn spawn_sse_for_any_method_upstream() -> std::net::SocketAddr {
+    use axum::body::Bytes;
+    use axum::routing::post;
+
+    let router = Router::new().route(
+        "/a2a",
+        post(|body: Bytes| async move {
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let rpc_id = parsed["id"].clone();
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": { "id": "upstream-sse-any-1", "status": { "state": "working" } },
+            });
+            let frames: Vec<Result<Bytes, std::convert::Infallible>> =
+                vec![Ok(Bytes::from(format!("data: {payload}\n\n")))];
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(futures::stream::iter(frames)))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    addr
+}
+
+/// Important 3 (fix round 2): the creation path's predicate used to be
+/// `STREAM_OPENING_METHODS.contains(&method)`, narrower than the
+/// resolved path's own `task.apply_on_response || wants_stream`. A
+/// `message/send` carrying `Accept: text/event-stream` is admitted by the
+/// creation block (`method == "message/send"` alone qualifies there),
+/// forwarded on the stream client (`wants_stream` is true from the
+/// `Accept` header, independent of the method name), and — if the
+/// upstream answers `text/event-stream`, as this test's own mock does —
+/// takes the SSE response branch, which applies no method check at all
+/// before driving state via `LifecycleWork::apply` for the whole life of
+/// the stream. The old predicate never claimed a lease for exactly this
+/// call.
+///
+/// RED evidence: reverting `wants_live_lease = wants_stream;` in the
+/// creation block of `a2a_proxy.rs` back to `STREAM_OPENING_METHODS.
+/// contains(&method.as_str())` makes the assertion below fail with
+/// `lease_owner: None` — confirmed by actually making that revert and
+/// observing the failure before restoring the fix (see the report).
+#[tokio::test]
+async fn message_send_creation_with_accept_sse_claims_the_live_lease_too() {
+    let up_addr = spawn_sse_for_any_method_upstream().await;
+    let (gw, store, _broker, _ledger, _exporter) =
+        build_gateway(TasksMode::Mirror, TaskLimits::default(), None).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("http://{up_addr}/a2a"));
+    let (app, _) = apps_with_auth(gw, registry, false, GatewayAuth::disabled());
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/a2a/agents/worker")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "text/event-stream")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "req-create-send-sse",
+                        "method": "message/send",
+                        "params": {
+                            "message": {
+                                "role": "user",
+                                "parts": [{ "kind": "text", "text": "hi" }]
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream"),
+        "the mocked upstream's SSE body must have taken the streaming \
+         response branch for this to be a meaningful test"
+    );
+
+    // There is exactly one task in the store at this point — this call
+    // minted it.
+    let rows = store
+        .list(&synapse_task_store::TaskListFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let task_id = rows[0].record.task_id.clone();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mid = store.get(&task_id).await.unwrap().unwrap();
+    assert!(
+        mid.lease_owner
+            .as_deref()
+            .is_some_and(|o| o.starts_with("live-")),
+        "a `message/send` creation call carrying `Accept: text/event-\
+         stream` must claim the live lease exactly like a `STREAM_\
+         OPENING_METHODS` creation does, once it actually opens a \
+         stream: {mid:?}"
+    );
+
+    let _ = resp.into_body().collect().await.unwrap().to_bytes();
+}
+
+/// Important 1 (fix round 2): `TaskListRow::parked` is cleared only by
+/// `take_parked`, and no state transition clears it as a side effect — so
+/// `parked == Some` can coexist with `TaskState::Working` whenever some
+/// other actor drives state while a request still sits parked (approval
+/// parks are content-triggered per request, not per-task, so a
+/// continuation whose own text does not match the scanner is never
+/// parked at all). Before this fix, `sweep_state` routed purely on
+/// `row.parked`, so such a row reached `maybe_expire` — the one call in
+/// `dispatch.rs` that claims **no lease at all** — the moment it was
+/// listed under the widened `TaskState::Working` sweep, rejecting a task
+/// a live request had just finished driving.
+///
+/// Builds exactly that state: park a task (the guard match on
+/// `"wire-all-funds"`), then continue it with unrelated text that does
+/// *not* match the scanner — forwarded normally, driving `InputRequired
+/// -> Working` via the live path's own `apply_on_response`. The original
+/// parked request is never consumed (no `/approve` or `/reject` call is
+/// ever made), so the row now sits at `Working` with `parked == Some` —
+/// a combination that could not previously reach the dispatcher's sweep
+/// at all, before Task 17 widened it to include `Working`.
+///
+/// RED evidence: reverting `sweep_state`'s routing back to a bare `match
+/// row.parked { Some(parked) => maybe_expire(...), None => ... }`
+/// (dropping the `state == TaskState::InputRequired` gate on the first
+/// arm) makes this task reach `maybe_expire` once `approval_ttl` elapses
+/// while swept under `TaskState::Working`: `take_parked` succeeds (the
+/// row is still parked), `apply_and_record(ApprovalExpired)` fires, and
+/// `next_state(Working, ApprovalExpired) = Rejected` drives the task to
+/// `Rejected` out from under the live request that had just finished
+/// driving it to `Working` — confirmed by actually reverting that gate
+/// and observing `after.state == Rejected` with the parked request
+/// consumed (see the report) before restoring the fix.
+#[tokio::test]
+async fn a_working_task_with_a_stale_parked_request_is_never_expired_by_the_dispatcher() {
+    let upstream = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/a2a"))
+        .and(MessageTextContains("continuing-unrelated"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "id": "upstream-continue", "status": { "state": "working" } }
+        })))
+        .mount(&upstream)
+        .await;
+
+    let limits = TaskLimits {
+        approval_ttl: Duration::from_millis(20),
+        ..TaskLimits::default()
+    };
+    let (gw, store, broker, _ledger, _exporter) =
+        build_gateway(TasksMode::Mirror, limits, Some(APPROVE_GUARDRAILS)).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    // Parks the task (state InputRequired, parked == Some) and leaves it
+    // there: no `/approve` or `/reject` is ever called in this test.
+    let task_id = park_task(app.clone(), "worker").await;
+
+    // A different request on the same task id, whose text does not match
+    // the scanner: forwarded normally, driving InputRequired -> Working
+    // via the live path's own `apply_on_response` — only `take_parked`
+    // (approve/reject) ever consumes the parked request, and neither
+    // runs here.
+    let (status, body) = post_a2a(
+        app.clone(),
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-continue",
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "role": "user",
+                    "taskId": task_id,
+                    "parts": [{ "kind": "text", "text": "continuing-unrelated" }]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body["result"]["status"]["state"], "working", "{body:?}");
+
+    let mid = store.get(&task_id).await.unwrap().unwrap();
+    assert_eq!(mid.state, TaskState::Working, "{mid:?}");
+    let rows = store
+        .list(&synapse_task_store::TaskListFilter {
+            task_id: Some(task_id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0].parked.is_some(),
+        "the original parked request must still be present before the \
+         dispatcher ever sweeps — nothing has consumed it: {rows:?}"
+    );
+
+    // The live continuation's own lease is released shortly after the
+    // handler returns, not synchronously with it.
+    wait_for_lease_owner(&store, &task_id, |o| o.is_none()).await;
+
+    // `approval_ttl` (20ms) has already elapsed by the time this spawns;
+    // a 10ms sweep interval run for 300ms comfortably exercises the
+    // hazard many times over if the gate on `maybe_expire` is missing.
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let after = store.get(&task_id).await.unwrap().unwrap();
+    assert_eq!(
+        after.state,
+        TaskState::Working,
+        "a live-driven Working task with a stale parked request must \
+         never be expired by the dispatcher's own approval-TTL sweep: \
+         {after:?}"
+    );
+    let rows_after = store
+        .list(&synapse_task_store::TaskListFilter {
+            task_id: Some(task_id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        rows_after[0].parked.is_some(),
+        "the stale parked request must still be present, not consumed by \
+         `maybe_expire`: {rows_after:?}"
+    );
 }

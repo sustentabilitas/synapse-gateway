@@ -244,12 +244,28 @@ async fn sweep_once(broker: &TaskBroker, clients: &DispatchClients, owner: &str)
 
 /// One state's worth of [`sweep_once`]: keyset-paginated exactly like the
 /// single sweep this replaced, so the scan grows with the number of states
-/// swept but never becomes unbounded within a state. Routes each row to
-/// [`maybe_expire`] (still parked — only ever true for an `InputRequired`
-/// row; a `Working` row's parked request, if it ever had one, was already
-/// consumed by the approval that moved it along) or [`dispatch_approved`]
-/// (parked request already consumed, or never existed) per the module docs'
-/// distinguishing rule.
+/// swept but never becomes unbounded within a state.
+///
+/// **Important 1 (fix round 2):** routes each row by `(state, row.parked)`,
+/// not by `row.parked` alone. `parked` is cleared only by `take_parked`, and
+/// no transition clears it as a side effect — so `parked == Some` can
+/// coexist with `Working` whenever some other actor drives state while a
+/// request still sits parked (a continuation the guard does not park,
+/// since approval parks are content-triggered per request rather than
+/// per-task; or a still-open SSE stream from a prior turn). Before this
+/// fix, such a row reached [`maybe_expire`] regardless of `state` — the
+/// one call in this file that claims **no lease at all** before acting —
+/// so a genuinely in-flight, live-leased `Working` task could be driven to
+/// `Rejected` out from under its own live request the moment
+/// `approval_ttl` elapsed, with nothing here ever having asked whether a
+/// live stream was still using it. Gating the first arm on `state ==
+/// TaskState::InputRequired` restores the pre-widening behaviour exactly:
+/// [`maybe_expire`] only ever fires for the state it was written for, and
+/// a `Working` row with a stale `parked` is left alone — not dispatched
+/// (no `task_approved` event exists for it; [`dispatch_approved`]'s own
+/// [`pending_approval`] filter would skip it even if reached) and not
+/// expired, deferring entirely to whatever live actor is already driving
+/// it.
 async fn sweep_state(
     broker: &TaskBroker,
     clients: &DispatchClients,
@@ -280,9 +296,29 @@ async fn sweep_state(
         let next_cursor = rows.last().map(|r| r.record.task_id.clone());
 
         for row in rows {
-            match row.parked {
-                Some(parked) => maybe_expire(broker, clients, &row.record, &parked).await,
-                None => dispatch_approved(broker, clients, owner, &row.record).await,
+            match (state, row.parked) {
+                (TaskState::InputRequired, Some(parked)) => {
+                    maybe_expire(broker, clients, &row.record, &parked).await;
+                }
+                // Scaling (Ruling K, fix round 2): a pre-filter ahead of
+                // `dispatch_approved`, never ahead of `maybe_expire` above
+                // (a leased *parked* row must keep expiring on schedule).
+                // `is_lease_free` costs zero extra reads — a leased row
+                // would only hit `LeaseConflict` inside `dispatch_approved`'s
+                // own `LeaseGuard::acquire` and return immediately — so
+                // skipping straight past it also skips `pending_approval`'s
+                // two-round-trip admission read for every `Working` row a
+                // live stream is still actively forwarding frames for.
+                // Semantics-preserving: a stranded, unleased task still
+                // qualifies; a mid-stream, leased one is merely deferred to
+                // a later sweep, exactly as the CAS already deferred it.
+                (_, None) if is_lease_free(&row.record) => {
+                    dispatch_approved(broker, clients, owner, &row.record).await;
+                }
+                // Either a leased `None`-parked row (deferred to a later
+                // sweep) or a `Working` row whose stale `parked` the first
+                // arm above deliberately does not touch (Important 1).
+                _ => {}
             }
         }
 
@@ -294,6 +330,16 @@ async fn sweep_state(
             None => return,
         }
     }
+}
+
+/// True when `record` currently holds no live lease — see the pre-filter's
+/// own doc comment at its call site in [`sweep_state`] for why this is
+/// semantics-preserving rather than a narrowing of what may dispatch.
+fn is_lease_free(record: &TaskRecord) -> bool {
+    record.lease_owner.is_none()
+        || record
+            .lease_expires_at
+            .is_some_and(|expires_at| expires_at <= Utc::now())
 }
 
 /// The instant `TaskLimits::approval_ttl` counts down from — see the module
@@ -557,8 +603,9 @@ async fn dispatch_approved(
             task_id = %record.task_id,
             error = %e,
             "dispatch: failed to record the task_dispatched marker after transitioning to \
-             Working; the task will not be re-swept (no longer InputRequired) and may require \
-             manual intervention to dispatch"
+             Working; the upstream call was never made, the approval is still undispatched, \
+             and a later sweep will retry it automatically — no manual intervention needed \
+             unless this keeps recurring"
         );
         return;
     }
@@ -1002,4 +1049,103 @@ async fn apply_and_record(
             .task_duration(&record.agent_id, state_label, secs);
     }
     Some(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+
+    /// A minimal, otherwise-irrelevant `TaskRecord` for exercising
+    /// [`is_lease_free`] in isolation — every field but `lease_owner`/
+    /// `lease_expires_at` is a placeholder [`is_lease_free`] never reads.
+    fn record_with_lease(
+        lease_owner: Option<&str>,
+        lease_expires_at: Option<chrono::DateTime<Utc>>,
+    ) -> TaskRecord {
+        let now = Utc::now();
+        TaskRecord {
+            task_id: "t".into(),
+            agent_id: "a".into(),
+            tenant: "default".into(),
+            workspace: None,
+            user: None,
+            context_id: None,
+            state: TaskState::Working,
+            upstream_task_id: None,
+            created_at: now,
+            updated_at: now,
+            traceparent: None,
+            lease_owner: lease_owner.map(str::to_string),
+            lease_expires_at,
+            last_seq: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: 0.0,
+            degraded: false,
+            failure_reason: None,
+        }
+    }
+
+    /// Scaling (Ruling K, fix round 2): `is_lease_free` is the pre-filter
+    /// `sweep_state` applies ahead of [`dispatch_approved`]. No lease at
+    /// all — the stranded-task case the Critical this whole task exists to
+    /// close produces — must be free.
+    ///
+    /// RED evidence: a predicate that required `lease_owner.is_some()`
+    /// instead (inverted sense) fails this immediately.
+    #[test]
+    fn is_lease_free_with_no_owner_at_all() {
+        assert!(is_lease_free(&record_with_lease(None, None)));
+    }
+
+    /// A lease whose `lease_expires_at` is already in the past is free —
+    /// the exact condition a row would hit `LeaseConflict` *and then
+    /// immediately become claimable on the very next attempt* for, so
+    /// treating it as held here would not change what eventually
+    /// dispatches, only add a pointless extra sweep's delay.
+    ///
+    /// RED evidence: a predicate using `expires_at < Utc::now()` (strict)
+    /// instead of `<=`, or comparing against a frozen "now" computed
+    /// before this call rather than at it, could in principle leave an
+    /// exactly-expired lease classified as held; using a timestamp
+    /// comfortably in the past (not merely equal to `now()`) avoids ever
+    /// depending on that distinction while still proving the general
+    /// "expired lease is free" case a predicate with the comparison
+    /// direction reversed (`>=`) fails outright.
+    #[test]
+    fn is_lease_free_with_an_expired_lease() {
+        let expired = Utc::now() - ChronoDuration::seconds(60);
+        assert!(is_lease_free(&record_with_lease(
+            Some("dispatch-other"),
+            Some(expired)
+        )));
+    }
+
+    /// A lease still live (expiry in the future) is held — this is the
+    /// entire point of the pre-filter: skip `dispatch_approved`'s
+    /// `pending_approval` read for exactly this row, deferring to a later
+    /// sweep, never claiming anything out from under a still-working
+    /// holder.
+    ///
+    /// RED evidence: a predicate that ignored `lease_expires_at` and
+    /// returned `lease_owner.is_none()` alone would wrongly call this
+    /// row free.
+    #[test]
+    fn is_lease_free_with_a_live_lease_is_false() {
+        let future = Utc::now() + ChronoDuration::seconds(60);
+        assert!(!is_lease_free(&record_with_lease(
+            Some("live-replica-a"),
+            Some(future)
+        )));
+    }
+
+    /// An owned lease with no recorded expiry at all (a malformed or
+    /// pre-Task-17 row) is treated as held, not free — the conservative
+    /// default: with no TTL to judge against, there is no safe basis for
+    /// concluding it has lapsed.
+    #[test]
+    fn is_lease_free_with_an_owner_and_no_expiry_is_false() {
+        assert!(!is_lease_free(&record_with_lease(Some("dispatch-x"), None)));
+    }
 }

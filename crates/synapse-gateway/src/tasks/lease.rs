@@ -292,11 +292,34 @@ impl Drop for LeaseGuard {
 mod tests {
     use super::*;
 
+    /// Serializes every test in this module that reads or writes the real
+    /// process `HOSTNAME` environment variable (fix round 2, Important 4).
+    /// `std::env` is one piece of global, process-wide state; `cargo test`
+    /// runs this binary's tests on separate OS threads within that one
+    /// process, so two tests that both mutate `HOSTNAME` without a shared
+    /// lock can interleave — `replica_id_feeds_the_real_process_
+    /// environment_into_replica_id_from`'s own `remove_var` could flip
+    /// `live_owner_id_is_cached_once_per_process_not_minted_per_call`'s
+    /// "HOSTNAME unset" precondition mid-run (making its `owners.len() ==
+    /// 1` assertion pass *vacuously* — `replica_id()` returns the same
+    /// string on every call regardless of caching whenever `HOSTNAME` is
+    /// set, which is exactly the hole pinning `HOSTNAME` exists to close),
+    /// and the reverse direction can just as well flip the other test's
+    /// pinned value out from under it. Every test below that touches
+    /// `HOSTNAME` takes this lock for the entire duration of its critical
+    /// section (acquired before the first mutation, held until
+    /// `HostnameGuard`'s own `Drop` restores the prior value), so at most
+    /// one such test's critical section ever runs at a time in this
+    /// binary.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Restores `HOSTNAME` to whatever it was before the guard was built,
     /// on every exit path (including a panicking assertion) — so a failed
     /// run of [`replica_id_feeds_the_real_process_environment_into_
     /// replica_id_from`] never leaks a fake `HOSTNAME` into whichever
-    /// test this crate's lib binary happens to run next.
+    /// test this crate's lib binary happens to run next. Must be
+    /// constructed only while holding [`ENV_LOCK`] — see that static's own
+    /// docs.
     struct HostnameGuard(Option<String>);
 
     impl Drop for HostnameGuard {
@@ -338,11 +361,17 @@ mod tests {
     #[test]
     fn replica_id_feeds_the_real_process_environment_into_replica_id_from() {
         const TEST_HOSTNAME: &str = "replica-id-unit-test-hostname-4f1c";
-        // SAFETY: grepped — no other code in this crate reads or writes
-        // `HOSTNAME`, so a concurrently-running unrelated test cannot
-        // observe, or cause, a different outcome because of this
-        // mutation, even though `cargo test` runs this binary's tests on
-        // separate threads within the one process `std::env` belongs to.
+        // SAFETY (fix round 2, Important 4): this comment previously
+        // claimed "grepped — no other code in this crate reads or writes
+        // HOSTNAME", which was false the moment
+        // `live_owner_id_is_cached_once_per_process_not_minted_per_call`
+        // was added below — that test also sets/removes `HOSTNAME`, and
+        // `cargo test` runs both on separate threads within the one
+        // process `std::env` belongs to. What actually makes this
+        // mutation safe is `ENV_LOCK`, held for this test's entire
+        // critical section (see its own docs): at most one `HOSTNAME`-
+        // mutating test in this module ever runs at a time.
+        let _env_lock = ENV_LOCK.lock().unwrap();
         let _guard = HostnameGuard(std::env::var("HOSTNAME").ok());
         unsafe {
             std::env::set_var("HOSTNAME", TEST_HOSTNAME);
@@ -366,10 +395,7 @@ mod tests {
     /// Important 6 (Task 17 fix round 1): `live_owner_id()` must mint its
     /// owner exactly once per process and hand back that same value on
     /// every call — never recompute `replica_id()` (and therefore, with
-    /// `HOSTNAME` unset, a fresh `Uuid::new_v4()`) per call. `HOSTNAME` is
-    /// pinned to unset for the duration: with it set, `replica_id()` would
-    /// coincidentally return the same value on every call regardless of
-    /// caching, hiding the exact regression this test exists to catch.
+    /// `HOSTNAME` unset, a fresh `Uuid::new_v4()`) per call.
     ///
     /// Must run before anything else in this binary ever calls
     /// `live_owner_id()` — its `OnceLock` is process-wide and latches
@@ -377,15 +403,53 @@ mod tests {
     /// any test. Nothing else in this crate's lib tests calls it (grepped),
     /// so this is safe without a dedicated binary the way
     /// `replica_id`/`replica_id_from`'s own split already needed one
-    /// (`tests/a2a_tasks_multireplica.rs`).
+    /// (`tests/a2a_tasks_multireplica.rs`) — as long as this test's own
+    /// first call is genuinely the first in the process, which `ENV_LOCK`
+    /// alone does not guarantee (it only serializes *this module's*
+    /// `HOSTNAME`-mutating tests against each other, not every other test
+    /// in the binary against this one's `OnceLock`). That residual
+    /// assumption is unchanged from fix round 1 and is not what this
+    /// round's fix addresses.
+    ///
+    /// Minor 7 (fix round 2): the first call below pins `HOSTNAME` to a
+    /// known value *before* latching `live_owner_id()`'s `OnceLock`, and
+    /// asserts the cached value is exactly `format!("live-{}",
+    /// replica_id())` — not merely `starts_with("live-")`, which a
+    /// `live_owner_id` that ignored `HOSTNAME` entirely (e.g. always
+    /// appending a fresh UUID of its own) would also satisfy. `HOSTNAME`
+    /// is then unset for the ten-call loop that follows, pinned to unset
+    /// for *that* check's own reason: with it set, `replica_id()` would
+    /// coincidentally return the same value on every call regardless of
+    /// caching, hiding the exact regression that loop exists to catch. The
+    /// `OnceLock` having already latched by the first assertion makes this
+    /// safe — every call in the loop returns the same cached value
+    /// regardless of what `HOSTNAME` is now, which is exactly the property
+    /// under test.
     ///
     /// RED evidence: reverting `live_owner_id` to `format!("live-{}",
     /// replica_id())` computed fresh on every call makes the `HashSet`
     /// below collect more than one distinct value (astronomically likely
     /// across ten freshly-minted UUIDv4s), failing the `== 1` assertion.
+    /// Separately, a `live_owner_id` that derived its suffix from anything
+    /// other than `replica_id()` (e.g. its own independent `HOSTNAME` read,
+    /// or a fixed string) would fail the first `assert_eq!` while still
+    /// passing a bare `starts_with("live-")` check.
     #[test]
     fn live_owner_id_is_cached_once_per_process_not_minted_per_call() {
+        const TEST_HOSTNAME: &str = "live-owner-id-unit-test-hostname-9a2e";
+        let _env_lock = ENV_LOCK.lock().unwrap();
         let _guard = HostnameGuard(std::env::var("HOSTNAME").ok());
+        unsafe {
+            std::env::set_var("HOSTNAME", TEST_HOSTNAME);
+        }
+        assert_eq!(
+            live_owner_id(),
+            format!("live-{}", replica_id()),
+            "live_owner_id() must be derived from replica_id() with the \
+             `live-` prefix, not merely start with it"
+        );
+        assert_eq!(live_owner_id(), format!("live-{TEST_HOSTNAME}"));
+
         unsafe {
             std::env::remove_var("HOSTNAME");
         }

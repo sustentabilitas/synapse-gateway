@@ -994,11 +994,31 @@ async fn proxy_a2a_agent(
                     // frame reaches the client: a continuation on this id
                     // can now acquire the lease cleanly (`lease_owner` is
                     // still `NULL`) and broker concurrently with this
-                    // still-open creating stream. So only the
-                    // stream-opening case claims here — a plain
-                    // `message/send` creation still claims nothing, exactly
-                    // as before, since nothing else can race it.
-                    wants_live_lease = STREAM_OPENING_METHODS.contains(&method.as_str());
+                    // still-open creating stream.
+                    //
+                    // Important 3 (fix round 2): `STREAM_OPENING_METHODS.
+                    // contains(&method)` is narrower than the resolved
+                    // path's own predicate at `wants_live_lease = task.
+                    // apply_on_response || wants_stream` above — it misses
+                    // a `message/send` carrying `Accept: text/event-
+                    // stream`, which `wants_stream` already accounts for
+                    // (`accept_sse || STREAMING_METHODS.contains(...)`) and
+                    // which the SSE response branch further down admits
+                    // with no method check at all once the upstream answers
+                    // `text/event-stream`. That left exactly such a call
+                    // driving state via `LifecycleWork::apply` with no
+                    // lease for up to `STREAM_TOTAL_TIMEOUT` on an id
+                    // already published to the client — Important 2 from
+                    // the last round, arriving by a sibling method. Using
+                    // `wants_stream` here instead is strictly wider than
+                    // `STREAM_OPENING_METHODS` (a subset of
+                    // `STREAMING_METHODS`, which `wants_stream` already
+                    // includes) and matches the resolved path's predicate
+                    // exactly, while a plain unary `message/send` creation
+                    // (no `Accept: text/event-stream`, not a `STREAMING_
+                    // METHODS` alias) still claims nothing, exactly as
+                    // before.
+                    wants_live_lease = wants_stream;
                     telemetry.set_task(task);
                 }
             }
