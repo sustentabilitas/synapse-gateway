@@ -1130,7 +1130,7 @@ mod reaper_tests {
 
     /// Important 3 (Task 18 fix round 1): pins the accepted-duplication
     /// decision documented at `reaper.rs`'s module docs and at
-    /// `attempt_reattach_within_budget`'s `append_then_forward` call site.
+    /// `apply_one_frame`'s `append_then_forward` call site.
     /// A frame identical to one already in the log before the re-attach is
     /// persisted a second time rather than suppressed — proving the
     /// documented behaviour is the actual behaviour, not merely asserted.
@@ -1337,5 +1337,127 @@ mod reaper_tests {
              awaited indefinitely: {after:?}"
         );
         assert_eq!(after.failure_reason.as_deref(), Some("lease_expired"));
+    }
+
+    /// Important 1 (Task 18 fix round 2) — the brief's own correction to
+    /// fix round 1's per-attempt budget: "a re-attach attempt that is
+    /// making progress must not terminate the task." This upstream is
+    /// healthy, not stuck — it keeps sending frames throughout — but it is
+    /// slower than one `reattach_budget` window: four gaps of 120ms each
+    /// between frames, 480ms of total elapsed time against a 300ms budget
+    /// (`sweep_interval` here is 600ms, so `reattach_budget` grants 300ms).
+    /// No individual gap exceeds the budget, so this reaper must not
+    /// conclude the upstream is dead.
+    ///
+    /// A real TCP + axum upstream is used here, not `wiremock`: the mocked
+    /// response needs to deliver distinct chunks spaced out over real
+    /// time (each chunk's own send gated behind its own `sleep` inside the
+    /// response body's stream), which `wiremock`'s `set_delay` cannot do —
+    /// it only delays the response as a whole, not individual chunks
+    /// within it.
+    ///
+    /// RED evidence (demonstrated live): temporarily wrapped
+    /// `drain_and_apply`'s whole call in `attempt_reattach` with
+    /// `tokio::time::timeout(ctx.budget, drain_and_apply(ctx,
+    /// resp)).await.unwrap_or(false)` — reproducing fix round 1's
+    /// whole-attempt-budget shape exactly. This test then failed:
+    /// `left: Failed, right: Completed` (the task was reaped as
+    /// `lease_expired` partway through the frame sequence, well before the
+    /// terminal frame at ~480ms ever arrived, because the 300ms budget
+    /// covered the whole attempt rather than resetting on each chunk).
+    /// Reverted immediately after confirming; the test passes again with
+    /// the per-chunk-reset budget restored.
+    #[tokio::test]
+    async fn reaper_slow_but_progressing_reattach_is_not_reaped() {
+        use axum::body::Body;
+        use axum::http::{header, HeaderValue, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::Router;
+
+        let upstream_task_id = "upstream-slow-progress-1";
+        let frame = |seq: u64, state: &str| -> Vec<u8> {
+            let envelope = json!({
+                "jsonrpc": "2.0",
+                "id": seq,
+                "result": { "id": upstream_task_id, "status": { "state": state } },
+            });
+            format!("data: {envelope}\n\n").into_bytes()
+        };
+        let gap = Duration::from_millis(120);
+        let steps: Vec<(Duration, Vec<u8>)> = vec![
+            (Duration::ZERO, frame(1, "working")),
+            (gap, frame(2, "working")),
+            (gap, frame(3, "working")),
+            (gap, frame(4, "working")),
+            (gap, frame(5, "completed")),
+        ];
+
+        let router = Router::new().route(
+            "/a2a",
+            post(move || {
+                let steps = steps.clone();
+                async move {
+                    let body_stream = futures::stream::unfold(0usize, move |i| {
+                        let steps = steps.clone();
+                        async move {
+                            if i >= steps.len() {
+                                return None;
+                            }
+                            let (delay, bytes) = steps[i].clone();
+                            tokio::time::sleep(delay).await;
+                            Some((Ok::<_, std::io::Error>(Bytes::from(bytes)), i + 1))
+                        }
+                    });
+                    let mut resp = (StatusCode::OK, Body::from_stream(body_stream)).into_response();
+                    resp.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    );
+                    resp
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let store: Arc<dyn TaskStore> = Arc::new(
+            SqliteTaskStore::connect("sqlite::memory:")
+                .await
+                .expect("connect"),
+        );
+        let broker = Arc::new(TaskBroker::new(
+            store.clone(),
+            TasksMode::Broker,
+            TaskLimits::default(),
+        ));
+        let registry = Arc::new(A2aRegistry::new());
+        register_test_agent(&registry, "worker", &format!("http://{addr}/a2a"), true);
+
+        let task_id = seed_abandoned_task(&broker, &store, "worker", Some(upstream_task_id)).await;
+
+        let clients = ReaperClients {
+            registry: registry.clone(),
+            // No client-level timeout: only `reattach_budget` (300ms,
+            // derived from the 600ms sweep interval below) can cut this
+            // attempt short, and it must not, since no single gap between
+            // frames exceeds it.
+            http: reqwest::Client::new(),
+            metrics: Arc::new(GatewayMetrics::default()),
+        };
+        let _handle = Reaper::spawn(broker.clone(), clients, Duration::from_millis(600));
+
+        let after = wait_for_task_state(&store, &task_id, TaskState::is_terminal).await;
+        assert_eq!(
+            after.state,
+            TaskState::Completed,
+            "a re-attach that keeps making progress — no single gap between frames exceeds the \
+             per-attempt budget — must reach the upstream's real terminal state, not be reaped \
+             as lease_expired merely for running longer than one budget window: {after:?}"
+        );
+        assert!(after.failure_reason.is_none(), "{after:?}");
     }
 }
