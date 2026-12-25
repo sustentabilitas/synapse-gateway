@@ -23,8 +23,9 @@ use crate::embeddings::EmbeddingProvider;
 use crate::extensions::ExtensionChain;
 use crate::gateway::{Gateway, GatewaySnapshot, GatewaySnapshotParts};
 use crate::guard::{
-    validate_a2a_policy_refs, validate_guardrails, validate_mcp_policy_refs, GuardrailsConfig,
-    Policy,
+    validate_a2a_policy_refs, validate_approval_gate_requires_shared_admin,
+    validate_approve_only_on_a2a, validate_approve_requires_tasks_enabled, validate_guardrails,
+    validate_mcp_policy_refs, GuardrailsConfig, Policy,
 };
 use crate::jev_native::JevNativeProvider;
 use crate::ledger::LedgerHandle;
@@ -124,6 +125,14 @@ impl DeclarativeA2aEntry {
         match self {
             Self::Seed(seed) => seed.policy.as_deref(),
             Self::Inline(reg) => reg.policy.as_deref(),
+        }
+    }
+
+    /// See [`synapse_a2a::registry::RegisteredA2aAgent::requires_approval`].
+    pub fn requires_approval(&self) -> bool {
+        match self {
+            Self::Seed(seed) => seed.requires_approval,
+            Self::Inline(reg) => reg.requires_approval,
         }
     }
 }
@@ -229,11 +238,18 @@ impl ReloadCoordinator {
             crate::trace_ctx::GatewayTracer::noop(),
             overlay,
             uhp_runner,
+            None,
         )
         .await
     }
 
-    /// Like [`Self::bootstrap_with_uhp_runner`], attaching an OpenTelemetry [`crate::trace_ctx::GatewayTracer`].
+    /// Like [`Self::bootstrap_with_uhp_runner`], attaching an OpenTelemetry
+    /// [`crate::trace_ctx::GatewayTracer`] and an optional A2A durable task
+    /// broker (spec §5.2). `task_broker` is connected once, at boot, and
+    /// lives on the one persistent [`Gateway`] this constructs — `reload()`
+    /// only ever swaps that `Gateway`'s [`GatewaySnapshot`], never rebuilds
+    /// the `Gateway` itself, so the broker (and the store connection behind
+    /// it) survives every config reload untouched.
     pub async fn bootstrap_with_tracer(
         config: Config,
         ledger: LedgerHandle,
@@ -241,6 +257,7 @@ impl ReloadCoordinator {
         tracer: crate::trace_ctx::GatewayTracer,
         overlay: Option<Arc<dyn OverlaySource>>,
         uhp_runner: Option<Arc<dyn crate::harness_planner::UhpRunner>>,
+        task_broker: Option<Arc<crate::tasks::machine::TaskBroker>>,
     ) -> anyhow::Result<Arc<Self>> {
         let seed_http_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -318,6 +335,9 @@ impl ReloadCoordinator {
                 }
                 if let Some(cfg) = parsed.guardrails {
                     builder = builder.guardrails(cfg);
+                }
+                if let Some(broker) = task_broker {
+                    builder = builder.task_broker(broker);
                 }
 
                 let gateway = Arc::new(
@@ -799,6 +819,76 @@ fn build_candidate_inputs(
         &config.guardrails_path,
         guardrails.as_ref(),
         mcp_policy_refs,
+    )?;
+
+    // Task 14 fix round: an `action = "approve"` scanner or an agent's own
+    // `requiresApproval` with `SYNAPSE_TASKS_MODE` disabled is a guardrail
+    // that silently does nothing at request time — fail this candidate
+    // (boot, or any later hot-reload through this same path) outright
+    // rather than let it through on a `warn!`.
+    let a2a_requires_approval = a2a_entries
+        .values()
+        .map(|entry| (entry.id(), entry.requires_approval()));
+    validate_approve_requires_tasks_enabled(
+        config.tasks_mode,
+        guardrails.as_ref(),
+        a2a_requires_approval,
+    )?;
+
+    // Task 14 fix round, Critical 1: `Action::Approve` is consumed in
+    // exactly one place (`a2a_proxy.rs`'s park decision) — the chat,
+    // passthrough, embedding, and MCP lanes only ever read `masked` or an
+    // `Err` verdict, never `approve_scanners`. `Policy` has no per-lane
+    // scanner sets, so a policy shared across surfaces (commonly
+    // `"default"`, the same name the A2A fallback uses) would otherwise
+    // let `approve`-actioned content straight through on any non-A2A
+    // surface naming it, with no gate and no error — only an `outcome=
+    // "approve"` metric label. Fail this candidate, the same boot-vs-
+    // request-time reasoning as the check just above.
+    //
+    // Fix round 2: uses `effective_policies()`, not `route_policies()` —
+    // every one of `Gateway::guard_lane`'s callers (chat, embeddings,
+    // MCP alike) resolves an *absent* `policy` field to `"default"` at
+    // request time (`guard_lane` itself does `policy.unwrap_or("default")`
+    // for chat/embeddings; `mcp_gateway.rs` resolves the same literal
+    // fallback before ever calling it). `route_policies()`/the MCP
+    // explicit-only filter_map below reported only routes/servers that
+    // *name* a policy, so a policy named `"default"` with an approve
+    // scanner — reachable from every policy-less route/server, the exact
+    // common case the Critical was raised against — passed this check
+    // undetected. `effective_policies()` resolves every alias the same
+    // way the request path does, so an implicit `"default"` pairing is
+    // checked identically to an explicit one.
+    validate_approve_only_on_a2a(
+        config,
+        guardrails.as_ref(),
+        routes.effective_policies(),
+        embed_routes.effective_policies(),
+        mcp_map.values().map(|reg| {
+            (
+                reg.name.as_str(),
+                reg.policy.as_deref().unwrap_or("default"),
+            )
+        }),
+    )?;
+
+    // Task 15 (the user's own binding ruling, spec §5.5): the admin
+    // router's `POST /internal/tasks/{id}/approve` route inherits
+    // authentication only when `SYNAPSE_ADMIN_ADDR=shared` — a dedicated
+    // admin listener serves it with no auth layer at all (see
+    // `validate_approval_gate_requires_shared_admin`'s own docs). Same
+    // boot-vs-request-time reasoning as the two checks above; ordered
+    // after both so a *more specific* approve misconfiguration (wrong
+    // tasks mode, or an approve-actioned policy reachable from a non-A2A
+    // surface) is still the error an operator sees first, rather than
+    // this comparatively generic one masking it.
+    validate_approval_gate_requires_shared_admin(
+        config.tasks_mode,
+        guardrails.as_ref(),
+        a2a_entries
+            .values()
+            .map(|entry| (entry.id(), entry.requires_approval())),
+        &config.admin_addr,
     )?;
 
     let catalog = Catalog::rebuild_preserving(
@@ -1433,6 +1523,7 @@ card_url = "{}/stale/card.json"
                 card: agent_card("Runtime A2A", "http://runtime-a2a/a2a"),
                 ttl: None,
                 policy: None,
+                requires_approval: false,
             }));
 
         let (api_app, admin_opt) = apps_with_reload(
@@ -2016,6 +2107,7 @@ policy = "strict"
                 card: agent_card("Inline Agent", "https://inline-agent.internal/a2a"),
                 ttl: None,
                 policy: Some("crd-strict".into()),
+                requires_approval: false,
             }),
         );
 
@@ -2065,6 +2157,262 @@ policy = "strict"
         let summary2 = coordinator.reload(ReloadTrigger::K8s).await.unwrap();
         assert_eq!(summary2.revision, 2);
         assert_eq!(summary2.routes, 2);
+    }
+
+    /// Task 14 fix round: proves the real `ReloadCoordinator::bootstrap`
+    /// wiring — not just the unit-level `validate_approve_requires_tasks_
+    /// enabled` function — fails when a declarative `SynapseA2aAgent`
+    /// (via the k8s overlay, same `DeclarativeA2aEntry` the seed-file path
+    /// also funnels through) sets `requiresApproval: true` while
+    /// `SYNAPSE_TASKS_MODE` is left at its default (`disabled`). A
+    /// guardrail that silently does nothing at request time must fail
+    /// loudly at boot instead.
+    #[tokio::test]
+    async fn boot_fails_when_requires_approval_is_set_but_tasks_mode_is_disabled() {
+        let empty_dir = TempDir::new().unwrap();
+        let mut overlay = ConfigOverlay::default();
+        overlay.a2a_agents.insert(
+            "approval-agent".into(),
+            DeclarativeA2aEntry::Inline(synapse_a2a::A2aRegistration {
+                id: "approval-agent".into(),
+                name: "Approval Agent".into(),
+                description: "d".into(),
+                endpoint_url: "https://approval-agent.internal/a2a".into(),
+                card_url: "https://approval-agent.internal/.well-known/agent.json".into(),
+                tags: vec![],
+                card: agent_card("Approval Agent", "https://approval-agent.internal/a2a"),
+                ttl: None,
+                policy: None,
+                requires_approval: true,
+            }),
+        );
+        let overlay_source = Arc::new(MockOverlaySource {
+            state: Mutex::new(overlay),
+        });
+
+        let err = ReloadCoordinator::bootstrap(
+            base_config(empty_dir.path(), &[("SYNAPSE_GUARDRAILS", "optional")]),
+            test_ledger(),
+            GatewayMetrics::noop(),
+            Some(overlay_source),
+        )
+        .await
+        .err()
+        .expect(
+            "requiresApproval=true with SYNAPSE_TASKS_MODE disabled (the \
+             default) must fail boot, not silently succeed",
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("approval-agent") && msg.to_ascii_lowercase().contains("disabled"),
+            "error must name both the offending agent and the mode: {msg}"
+        );
+    }
+
+    /// Fix round 2, Critical 1: proves the real `ReloadCoordinator::
+    /// bootstrap` wiring — not just the unit-level `validate_approve_only_
+    /// on_a2a` function — fails when a chat route shares a policy with an
+    /// `approve`-actioned scanner. `SYNAPSE_TASKS_MODE` is deliberately set
+    /// to `mirror` here (with no A2A agent at all): under the default
+    /// `disabled`, `validate_approve_requires_tasks_enabled` would already
+    /// fail boot for an unrelated reason (any approve-scanner policy at
+    /// all, regardless of who names it) before this check is ever reached,
+    /// which would be exactly the "test passes by construction" trap —
+    /// this test must fail *because a chat route named the policy*, not
+    /// because tasks are disabled. `SYNAPSE_TASKS_MODE=mirror` requires a
+    /// compiled-in `SYNAPSE_TASKS_BACKEND` at `Config::from_env_map` time
+    /// (checked against the binary's own compiled features, independent of
+    /// whether anything ever actually connects), so — like every other
+    /// test in this crate that needs a real backend name — this one only
+    /// runs under `tasks-sqlite`; `cargo test --workspace` under default
+    /// features simply does not compile it in, the same zero-change
+    /// guarantee every other `tasks-sqlite`-gated test in this codebase
+    /// relies on.
+    #[cfg(feature = "tasks-sqlite")]
+    #[tokio::test]
+    async fn boot_fails_when_a_chat_route_names_an_approve_policy() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("routes.toml"),
+            r#"
+[routes."fast-chat"]
+policy = "default"
+legs = [{ provider = "qwen", model = "qwen-max" }]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("pricing.toml"),
+            "[\"qwen:qwen-max\"]\ninput = 1.0\noutput = 2.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("guardrails.toml"),
+            r#"
+[guardrails.default]
+scanners = [{ type = "role_override", action = "approve" }]
+"#,
+        )
+        .unwrap();
+
+        let config = base_config(
+            dir.path(),
+            &[
+                ("SYNAPSE_TASKS_MODE", "mirror"),
+                ("SYNAPSE_TASKS_BACKEND", "sqlite"),
+            ],
+        );
+        let err = ReloadCoordinator::bootstrap(config, test_ledger(), GatewayMetrics::noop(), None)
+            .await
+            .err()
+            .expect(
+                "a chat route naming an approve-scanner policy must fail boot — \
+                 that lane never reads approve_scanners at all",
+            );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("route 'fast-chat'")
+                && msg.contains("'default'")
+                && msg.contains("role_override")
+                && msg.contains("approve"),
+            "error must name the offending route, policy, and scanner: {msg}"
+        );
+    }
+
+    /// Fix round 3, Critical 1's own remaining gap: a chat route with *no*
+    /// explicit `policy` field at all must still be caught when the
+    /// policy it implicitly resolves to — `"default"`, the literal name
+    /// `Gateway::guard_lane` falls back to for every lane — carries an
+    /// approve-actioned scanner. The sibling test above only proves the
+    /// explicit-reference case; this one proves the implicit-fallback case
+    /// the coordinator's own reference-walk shape originally missed.
+    #[cfg(feature = "tasks-sqlite")]
+    #[tokio::test]
+    async fn boot_fails_when_a_policy_less_chat_route_implicitly_uses_an_approve_default() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("routes.toml"),
+            r#"
+[routes."fast-chat"]
+legs = [{ provider = "qwen", model = "qwen-max" }]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("pricing.toml"),
+            "[\"qwen:qwen-max\"]\ninput = 1.0\noutput = 2.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("guardrails.toml"),
+            r#"
+[guardrails.default]
+scanners = [{ type = "role_override", action = "approve" }]
+"#,
+        )
+        .unwrap();
+
+        let config = base_config(
+            dir.path(),
+            &[
+                ("SYNAPSE_TASKS_MODE", "mirror"),
+                ("SYNAPSE_TASKS_BACKEND", "sqlite"),
+            ],
+        );
+        let err = ReloadCoordinator::bootstrap(config, test_ledger(), GatewayMetrics::noop(), None)
+            .await
+            .err()
+            .expect(
+                "a policy-less chat route implicitly reaching an approve-scanner \
+                 'default' policy must fail boot — guard_lane resolves no-policy \
+                 to exactly that name at request time",
+            );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("route 'fast-chat'")
+                && msg.contains("'default'")
+                && msg.contains("role_override")
+                && msg.contains("approve"),
+            "error must name the offending route, policy, and scanner: {msg}"
+        );
+    }
+
+    /// Fix round 1 (Important): proves the real `ReloadCoordinator::
+    /// bootstrap` wiring — not just the unit-level `validate_approval_
+    /// gate_requires_shared_admin` function — fails boot when an
+    /// approve-actioned policy is reachable from an A2A agent (so
+    /// `validate_approve_only_on_a2a` has nothing to object to, and
+    /// `validate_approve_requires_tasks_enabled` has nothing to object to
+    /// either, since `SYNAPSE_TASKS_MODE=mirror` is set) while
+    /// `SYNAPSE_ADMIN_ADDR` is left at its default (a dedicated, unset
+    /// listener, never `shared`). Deleting the call site in
+    /// `build_candidate_inputs` that wires `validate_approval_gate_
+    /// requires_shared_admin` in breaks no other test — this is the one
+    /// that would catch it, the same way `boot_fails_when_a_chat_route_
+    /// names_an_approve_policy` exists alongside the unit-level
+    /// `validate_approve_only_on_a2a` tests above it.
+    #[cfg(feature = "tasks-sqlite")]
+    #[tokio::test]
+    async fn boot_fails_when_an_approve_policy_is_configured_without_shared_admin() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("guardrails.toml"),
+            r#"
+[guardrails."approval-gate"]
+scanners = [{ type = "ban_substrings", substrings = ["wire-all-funds"], action = "approve" }]
+"#,
+        )
+        .unwrap();
+        let mut overlay = ConfigOverlay::default();
+        overlay.a2a_agents.insert(
+            "approval-agent".into(),
+            DeclarativeA2aEntry::Inline(synapse_a2a::A2aRegistration {
+                id: "approval-agent".into(),
+                name: "Approval Agent".into(),
+                description: "d".into(),
+                endpoint_url: "https://approval-agent.internal/a2a".into(),
+                card_url: "https://approval-agent.internal/.well-known/agent.json".into(),
+                tags: vec![],
+                card: agent_card("Approval Agent", "https://approval-agent.internal/a2a"),
+                ttl: None,
+                policy: Some("approval-gate".into()),
+                requires_approval: false,
+            }),
+        );
+        let overlay_source = Arc::new(MockOverlaySource {
+            state: Mutex::new(overlay),
+        });
+
+        // `SYNAPSE_ADMIN_ADDR` is deliberately left unset — the default
+        // dedicated, unauthenticated listener — which is exactly the
+        // combination `validate_approval_gate_requires_shared_admin`
+        // exists to refuse.
+        let config = base_config(
+            dir.path(),
+            &[
+                ("SYNAPSE_TASKS_MODE", "mirror"),
+                ("SYNAPSE_TASKS_BACKEND", "sqlite"),
+            ],
+        );
+        let err = ReloadCoordinator::bootstrap(
+            config,
+            test_ledger(),
+            GatewayMetrics::noop(),
+            Some(overlay_source),
+        )
+        .await
+        .err()
+        .expect(
+            "an approve-actioned policy reachable from an A2A agent, with \
+             SYNAPSE_ADMIN_ADDR left at its dedicated-listener default, must \
+             fail boot — that listener serves POST /internal/tasks/{id}/approve \
+             with no auth layer at all",
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("SYNAPSE_ADMIN_ADDR") && msg.contains("approve"),
+            "error must name both the admin-addr setting and the approve policy: {msg}"
+        );
     }
 
     #[cfg(unix)]
@@ -2462,6 +2810,7 @@ card_url = "{}/redirect-card.json"
                 card: agent_card("Synth", "https://synth.internal/a2a"),
                 ttl: None,
                 policy: None,
+                requires_approval: false,
             }),
         );
         coordinator.reload(ReloadTrigger::K8s).await.unwrap();
@@ -2510,6 +2859,7 @@ card_url = "{}/redirect-card.json"
                     card: agent_card("Bad", "https://ok.internal/a2a"),
                     ttl: None,
                     policy: None,
+                    requires_approval: false,
                 }),
             );
             *overlay.state.lock().unwrap() = ov;
@@ -2538,6 +2888,7 @@ card_url = "{}/redirect-card.json"
                     card: serde_json::json!("not-an-object"),
                     ttl: None,
                     policy: None,
+                    requires_approval: false,
                 }),
             );
             *overlay.state.lock().unwrap() = ov;
@@ -2563,6 +2914,7 @@ card_url = "{}/redirect-card.json"
                     tags: vec![],
                     ttl_seconds: None,
                     policy: None,
+                    requires_approval: false,
                 }),
             );
             *overlay.state.lock().unwrap() = ov;
@@ -2585,6 +2937,7 @@ card_url = "{}/redirect-card.json"
             card: agent_card("Dup", "https://ok.internal/a2a"),
             ttl: None,
             policy: None,
+            requires_approval: false,
         });
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())

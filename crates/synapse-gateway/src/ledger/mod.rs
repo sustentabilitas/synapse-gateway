@@ -58,6 +58,27 @@ pub struct UsageEntry {
     pub tier: Option<String>,
     /// Decision outcome label (`decided` or `low_confidence`; `op = "route_decision"` only).
     pub outcome: Option<String>,
+    /// The Synapse-minted A2A task id this row is attributed to (`op =
+    /// "a2a_call"`, `SYNAPSE_TASKS_MODE` other than `disabled` only). `None`
+    /// for every other `op` and for A2A calls made while tasks are disabled.
+    pub task_id: Option<String>,
+    /// A stable digest of an edited approve/reject payload (`op =
+    /// "task_approval"` only — see `tasks/admin.rs`'s `stable_digest`).
+    /// `None` when the decision carried no edit at all (nothing to digest)
+    /// and for every other `op`. Deliberately its own field, not a reuse of
+    /// `tier`/`score` (fix round 2): those are documented above as `op =
+    /// "route_decision"` only, and a `task_approval` row populating them
+    /// would contradict that doc comment, plus corrupt any downstream
+    /// consumer of `UsageEvent` (`ledger/event.rs`) that aggregates `tier`
+    /// as a routing tier or averages `score` as a Jev difficulty score.
+    pub approval_digest: Option<String>,
+    /// The task-event seq (`TaskStore::append_event`'s own return value)
+    /// `approval_digest` corresponds to — the pointer an auditor follows
+    /// from this row to the full (undigested) content in the task's own
+    /// event log. `op = "task_approval"` only; `None` for every other `op`,
+    /// and `None` alongside `approval_digest: None` for an unedited
+    /// approval.
+    pub approval_event_seq: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -244,6 +265,9 @@ mod tests {
             confidence: None,
             tier: None,
             outcome: None,
+            task_id: None,
+            approval_digest: None,
+            approval_event_seq: None,
         }
     }
 

@@ -15,6 +15,7 @@ request que cambia el crate y recibe un encabezado de versión cuando el crate s
 | `synapse-a2a` | [crates/synapse-a2a/CHANGELOG.md](https://github.com/sustentabilitas/synapse-gateway/blob/main/crates/synapse-a2a/CHANGELOG.md) |
 | `synapse-mcp` | [crates/synapse-mcp/CHANGELOG.md](https://github.com/sustentabilitas/synapse-gateway/blob/main/crates/synapse-mcp/CHANGELOG.md) |
 | `synapse-context` | [crates/synapse-context/CHANGELOG.md](https://github.com/sustentabilitas/synapse-gateway/blob/main/crates/synapse-context/CHANGELOG.md) |
+| `synapse-task-store` | [crates/synapse-task-store/CHANGELOG.md](https://github.com/sustentabilitas/synapse-gateway/blob/main/crates/synapse-task-store/CHANGELOG.md) |
 
 Las versiones publicadas también aparecen en crates.io, por ejemplo
 [synapse-gateway](https://crates.io/crates/synapse-gateway/versions), y las imágenes del gateway

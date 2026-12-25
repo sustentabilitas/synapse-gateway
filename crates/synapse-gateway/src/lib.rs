@@ -30,6 +30,7 @@ mod route_planner;
 pub mod routing;
 #[cfg(feature = "server")]
 pub mod server;
+pub mod tasks;
 pub mod telemetry;
 pub mod trace_ctx;
 pub mod vertex_endpoint;

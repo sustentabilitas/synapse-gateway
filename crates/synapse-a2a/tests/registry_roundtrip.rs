@@ -163,6 +163,7 @@ async fn register_and_rewrite_discovery_urls_end_to_end() {
             rewrite_urls: true,
             public_base_url: Some("https://gw.acme.internal/".into()),
             default_https: false,
+            declare_task_capabilities: false,
         },
     );
     let rewritten_dynamic = a2a_public_router_with_options(
@@ -171,6 +172,7 @@ async fn register_and_rewrite_discovery_urls_end_to_end() {
             rewrite_urls: true,
             public_base_url: None,
             default_https: false,
+            declare_task_capabilities: false,
         },
     );
 

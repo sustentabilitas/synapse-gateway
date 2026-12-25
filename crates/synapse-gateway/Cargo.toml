@@ -25,6 +25,7 @@ tokio = { workspace = true }
 tower = { workspace = true, optional = true }
 tower-http = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["rustls-tls-manual-roots-no-provider"] }
+url = { workspace = true }
 genai = "=0.6.0-beta.19"
 google-cloud-auth = "1.9"
 rustls = { workspace = true }
@@ -43,9 +44,10 @@ futures = { workspace = true }
 async-trait = "0.1"
 bytes = { workspace = true }
 base64 = "0.22"
+sha2 = "0.10"
 llm-guard = "0.2"
 tap = "1"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v7"] }
 chrono = { version = "0.4", features = ["serde"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -59,6 +61,7 @@ thiserror = "1"
 synapse-a2a = { workspace = true, optional = true }
 synapse-identity = { workspace = true, optional = true }
 synapse-mcp = { workspace = true, optional = true }
+synapse-task-store = { workspace = true }
 rmcp = { workspace = true, optional = true }
 tokio-rustls = { version = "0.26", optional = true }
 hyper = { version = "1", features = ["server", "http1", "http2"], optional = true }
@@ -73,6 +76,7 @@ reqwest = { workspace = true, features = ["rustls-tls-manual-roots-no-provider"]
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"
 synapse-identity = { workspace = true }
+synapse-task-store = { workspace = true, features = ["conformance"] }
 tokio-rustls = "0.26"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -98,5 +102,7 @@ server = [
 ]
 ledger-sqlite = ["dep:sqlx", "sqlx/sqlite"]
 ledger-postgres = ["dep:sqlx", "sqlx/postgres"]
+tasks-sqlite = ["dep:sqlx", "sqlx/sqlite"]
+tasks-postgres = ["dep:sqlx", "sqlx/postgres"]
 ledger-pubsub = ["dep:google-cloud-pubsub", "dep:google-cloud-googleapis"]
 ledger-sns = ["dep:aws-sdk-sns", "dep:aws-config"]

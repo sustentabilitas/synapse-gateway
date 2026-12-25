@@ -625,6 +625,7 @@ fn register_a2a_agent(registry: &A2aRegistry, id: &str, endpoint_url: &str) {
         }),
         ttl: None,
         policy: None,
+        requires_approval: false,
     }));
 }
 

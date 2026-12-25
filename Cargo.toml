@@ -7,6 +7,7 @@ members = [
     "crates/synapse-context",
     "crates/synapse-a2a",
     "crates/synapse-identity",
+    "crates/synapse-task-store",
 ]
 
 [workspace.package]
@@ -35,3 +36,4 @@ synapse-context = { path = "crates/synapse-context", version = "1.0.0" }
 synapse-a2a = { path = "crates/synapse-a2a", version = "1.0.0" }
 synapse-identity = { path = "crates/synapse-identity", version = "0.1.0" }
 synapse-mcp = { path = "crates/synapse-mcp", version = "1.0.0" }
+synapse-task-store = { path = "crates/synapse-task-store", version = "0.1.0" }

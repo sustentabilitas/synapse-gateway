@@ -19,6 +19,25 @@ pub struct Config {
     pub quotas_path: String,
     pub quotas_mode: crate::quotas::QuotasMode,
     pub quota_sync_interval: Duration,
+    /// A2A durable task store startup mode (`SYNAPSE_TASKS_MODE`, default `disabled`).
+    pub tasks_mode: crate::tasks::TasksMode,
+    /// Task store backend (`SYNAPSE_TASKS_BACKEND`); required unless `tasks_mode` is `disabled`.
+    pub tasks_backend: Option<TaskBackend>,
+    /// Task store DSN (`SYNAPSE_TASKS_DSN`) — its own pool, never the ledger's.
+    pub tasks_dsn: Option<String>,
+    /// §5.6 duration/limit knobs consumed by `TaskBroker::new` (Task 5).
+    pub tasks_limits: crate::tasks::TaskLimits,
+    /// `SYNAPSE_TASKS_PUSH_ALLOWLIST` (Task 9) — hosts exempt from the push
+    /// delivery SSRF address check (`tasks/push.rs`'s `PushDispatcher`),
+    /// comma-separated, lowercased. Parsed and validated here rather than
+    /// inside `tasks/push.rs` at delivery time: every other `SYNAPSE_TASKS_*`
+    /// setting is parsed and validated at boot in this module, and this is
+    /// the one setting whose entire purpose is relaxing a security control —
+    /// a malformed or typo'd entry failing silently at delivery time (quietly
+    /// never matching anything) is exactly the failure mode that must not
+    /// happen here. Unset or empty is the empty (deny-all-exceptions)
+    /// allowlist, which is the common case and is not an error.
+    pub tasks_push_allowlist: Vec<String>,
     pub ai_task_types_path: String,
     pub harnesses_path: String,
     pub config_watch: bool,
@@ -206,6 +225,85 @@ fn parse_ledger_backends(list: &str) -> anyhow::Result<Vec<LedgerBackend>> {
         anyhow::bail!("SYNAPSE_LEDGER_BACKENDS resolved to an empty backend list");
     }
     Ok(out)
+}
+
+/// A2A durable task store backend, selected by `SYNAPSE_TASKS_BACKEND`.
+///
+/// Unlike [`LedgerBackend`], exactly one is active at a time (spec §5.15: the
+/// task store is config-selected, never fanned out — two stores receiving the
+/// same writes would diverge with no answer to which one `tasks/get` believes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskBackend {
+    Sqlite,
+    Postgres,
+}
+
+impl TaskBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskBackend::Sqlite => "sqlite",
+            TaskBackend::Postgres => "postgres",
+        }
+    }
+}
+
+/// The task backend names this binary was actually compiled with, so an
+/// unknown `SYNAPSE_TASKS_BACKEND` value fails naming only what could ever
+/// have worked — the message differs by feature flags rather than listing a
+/// static, binary-independent set.
+fn compiled_task_backends() -> Vec<&'static str> {
+    [
+        cfg!(feature = "tasks-sqlite").then_some("sqlite"),
+        cfg!(feature = "tasks-postgres").then_some("postgres"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn parse_task_backend(raw: &str) -> anyhow::Result<TaskBackend> {
+    let name = raw.trim().to_ascii_lowercase();
+    match name.as_str() {
+        "sqlite" if cfg!(feature = "tasks-sqlite") => Ok(TaskBackend::Sqlite),
+        "postgres" if cfg!(feature = "tasks-postgres") => Ok(TaskBackend::Postgres),
+        _ => {
+            let compiled = Some(compiled_task_backends().join("|"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "none".to_string());
+            anyhow::bail!("unknown SYNAPSE_TASKS_BACKEND '{name}' (compiled-in: {compiled})")
+        }
+    }
+}
+
+/// Parses `SYNAPSE_TASKS_PUSH_ALLOWLIST` into lowercased host entries,
+/// failing loudly (rather than silently dropping) on a blank entry — the
+/// classic symptom of a stray comma (`"a,,b"` or a trailing `"a,"`) — since
+/// this setting exists to relax a security control and a config typo here
+/// must not resolve to "quietly matches nothing."
+fn parse_tasks_push_allowlist(env: &HashMap<String, String>) -> anyhow::Result<Vec<String>> {
+    let Some(raw) = env
+        .get("SYNAPSE_TASKS_PUSH_ALLOWLIST")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(Vec::new());
+    };
+
+    raw.split(',')
+        .map(|entry| {
+            let host = entry.trim();
+            anyhow::ensure!(
+                !host.is_empty(),
+                "SYNAPSE_TASKS_PUSH_ALLOWLIST must not contain an empty entry \
+                 (check for a stray or trailing comma): '{raw}'"
+            );
+            anyhow::ensure!(
+                !host.chars().any(char::is_whitespace),
+                "SYNAPSE_TASKS_PUSH_ALLOWLIST entry '{host}' must not contain whitespace"
+            );
+            Ok(host.to_ascii_lowercase())
+        })
+        .collect()
 }
 
 /// What to do when a route table references a provider this process cannot build —
@@ -660,6 +758,25 @@ impl Config {
             quota_sync_secs <= 3600,
             "SYNAPSE_QUOTA_SYNC_SECS must be in 0..=3600, got {quota_sync_secs}"
         );
+        let tasks_mode = crate::tasks::TasksMode::from_env(env)?;
+        let tasks_backend = env
+            .get("SYNAPSE_TASKS_BACKEND")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(parse_task_backend)
+            .transpose()?;
+        anyhow::ensure!(
+            tasks_mode == crate::tasks::TasksMode::Disabled || tasks_backend.is_some(),
+            "SYNAPSE_TASKS_MODE={} requires SYNAPSE_TASKS_BACKEND (sqlite|postgres)",
+            tasks_mode.as_str()
+        );
+        let tasks_dsn = env
+            .get("SYNAPSE_TASKS_DSN")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let tasks_limits = crate::tasks::TaskLimits::from_env(env)?;
+        let tasks_push_allowlist = parse_tasks_push_allowlist(env)?;
         Ok(Self {
             addr: get_or("SYNAPSE_ADDR", "0.0.0.0:8080"),
             metrics_addr: get_or("SYNAPSE_METRICS_ADDR", "0.0.0.0:9090"),
@@ -675,6 +792,11 @@ impl Config {
             quotas_path: get_or("SYNAPSE_QUOTAS_PATH", "config/quotas.toml"),
             quotas_mode: crate::quotas::QuotasMode::from_env(env)?,
             quota_sync_interval: Duration::from_secs(quota_sync_secs),
+            tasks_mode,
+            tasks_backend,
+            tasks_dsn,
+            tasks_limits,
+            tasks_push_allowlist,
             ai_task_types_path: get_or("SYNAPSE_AI_TASK_TYPES_PATH", "config/ai_task_types.toml"),
             harnesses_path: get_or("SYNAPSE_HARNESSES_PATH", "config/harnesses.toml"),
             config_watch,
@@ -1377,6 +1499,123 @@ mod tests {
         assert!(Config::from_env_map(&env(&[("SYNAPSE_QUOTAS_MODE", "bogus")])).is_err());
         assert!(Config::from_env_map(&env(&[("SYNAPSE_QUOTA_SYNC_SECS", "3601")])).is_err());
         assert!(Config::from_env_map(&env(&[("SYNAPSE_QUOTA_SYNC_SECS", "abc")])).is_err());
+    }
+
+    #[test]
+    fn tasks_mode_defaults_to_disabled() {
+        let defaults = Config::from_env_map(&env(&[])).unwrap();
+        assert_eq!(defaults.tasks_mode, crate::tasks::TasksMode::Disabled);
+        assert_eq!(defaults.tasks_mode.as_str(), "disabled");
+        assert_eq!(defaults.tasks_backend, None);
+        assert_eq!(defaults.tasks_dsn, None);
+    }
+
+    #[test]
+    fn unknown_tasks_backend_fails_naming_compiled_set() {
+        let err = Config::from_env_map(&env(&[
+            ("SYNAPSE_TASKS_MODE", "broker"),
+            ("SYNAPSE_TASKS_BACKEND", "mysql"),
+        ]))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SYNAPSE_TASKS_BACKEND"),
+            "unexpected error: {err}"
+        );
+        // The compiled-in set the message names must track feature flags, not a
+        // hardcoded list — assert against whichever set actually applies so
+        // this holds in every configuration CI runs, default features included.
+        #[cfg(feature = "tasks-sqlite")]
+        assert!(
+            err.to_string().contains("sqlite"),
+            "unexpected error: {err}"
+        );
+        #[cfg(not(any(feature = "tasks-sqlite", feature = "tasks-postgres")))]
+        assert!(err.to_string().contains("none"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn broker_mode_without_backend_fails() {
+        let err = Config::from_env_map(&env(&[("SYNAPSE_TASKS_MODE", "broker")])).unwrap_err();
+        assert!(
+            err.to_string().contains("SYNAPSE_TASKS_BACKEND"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn tasks_limits_have_spec_defaults() {
+        let defaults = Config::from_env_map(&env(&[])).unwrap().tasks_limits;
+        assert_eq!(defaults.lease_ttl, Duration::from_secs(30));
+        assert_eq!(defaults.heartbeat_interval, Duration::from_secs(10));
+        assert_eq!(defaults.tail_poll_interval, Duration::from_millis(250));
+        assert_eq!(defaults.max_events_per_task, 10_000);
+        assert_eq!(defaults.event_retention, Duration::from_secs(604_800));
+        assert_eq!(defaults.approval_ttl, Duration::from_secs(86_400));
+    }
+
+    #[test]
+    fn tasks_push_allowlist_defaults_to_empty() {
+        let defaults = Config::from_env_map(&env(&[])).unwrap();
+        assert_eq!(defaults.tasks_push_allowlist, Vec::<String>::new());
+
+        // An explicitly empty value is the same as unset, not an error.
+        let explicit_empty =
+            Config::from_env_map(&env(&[("SYNAPSE_TASKS_PUSH_ALLOWLIST", "")])).unwrap();
+        assert_eq!(explicit_empty.tasks_push_allowlist, Vec::<String>::new());
+    }
+
+    #[test]
+    fn tasks_push_allowlist_parses_comma_separated_hosts_lowercased() {
+        let cfg = Config::from_env_map(&env(&[(
+            "SYNAPSE_TASKS_PUSH_ALLOWLIST",
+            "Internal.Example.Corp, 10.0.0.5",
+        )]))
+        .unwrap();
+        assert_eq!(
+            cfg.tasks_push_allowlist,
+            vec!["internal.example.corp".to_string(), "10.0.0.5".to_string()]
+        );
+    }
+
+    #[test]
+    fn tasks_push_allowlist_rejects_a_blank_entry_from_a_stray_comma() {
+        // A malformed/typo'd entry on this security-relaxing setting must
+        // fail loudly at boot, not silently drop the entry and leave the
+        // allowlist quietly matching less than the operator intended.
+        let err = Config::from_env_map(&env(&[(
+            "SYNAPSE_TASKS_PUSH_ALLOWLIST",
+            "internal.example.corp,,10.0.0.5",
+        )]))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SYNAPSE_TASKS_PUSH_ALLOWLIST"),
+            "unexpected error: {err}"
+        );
+
+        let trailing_comma = Config::from_env_map(&env(&[(
+            "SYNAPSE_TASKS_PUSH_ALLOWLIST",
+            "internal.example.corp,",
+        )]))
+        .unwrap_err();
+        assert!(
+            trailing_comma
+                .to_string()
+                .contains("SYNAPSE_TASKS_PUSH_ALLOWLIST"),
+            "unexpected error: {trailing_comma}"
+        );
+    }
+
+    #[test]
+    fn tasks_push_allowlist_rejects_whitespace_inside_an_entry() {
+        let err = Config::from_env_map(&env(&[(
+            "SYNAPSE_TASKS_PUSH_ALLOWLIST",
+            "internal example.corp",
+        )]))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SYNAPSE_TASKS_PUSH_ALLOWLIST"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

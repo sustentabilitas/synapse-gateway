@@ -1065,6 +1065,9 @@ fn enqueue_mcp_usage(
         confidence: None,
         tier: None,
         outcome: None,
+        task_id: None,
+        approval_digest: None,
+        approval_event_seq: None,
     });
 }
 

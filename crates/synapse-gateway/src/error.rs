@@ -63,6 +63,26 @@ pub enum GatewayError {
         is_budget: bool,
         message: String,
     },
+    /// A gateway-owned lookup (today: `tasks/pushNotificationConfig/*`,
+    /// Task 8) named a task id Synapse has no record of. Distinct from the
+    /// unknown-id pass-through rule `tasks/get`/`message/send` use: those
+    /// forward upstream because the agent may still know the id, but push
+    /// config is gateway-owned state with nothing upstream to forward to —
+    /// a missing record here is a genuine not-found.
+    #[error("task '{0}' not found")]
+    TaskNotFound(String),
+
+    /// A durable append to a task's event log failed while persisting an SSE
+    /// frame ahead of forwarding it (spec §5.4, Task 10). Surfaced only in
+    /// `TasksMode::Broker`: there, `EventLog::append_then_forward` must fail
+    /// the stream rather than let a client observe a frame the store never
+    /// durably recorded, so this error terminates it with JSON-RPC `-32002`
+    /// and the underlying task is marked `degraded`. `TasksMode::Mirror`
+    /// never produces this variant — a failed append there drops and counts
+    /// (`synapse_a2a_task_writes_dropped_total`) instead, since Mirror
+    /// promises no replay.
+    #[error("failed to persist event log entry for task '{task_id}': {reason}")]
+    TaskLogAppendFailed { task_id: String, reason: String },
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -96,6 +116,8 @@ impl GatewayError {
             GatewayError::Unauthorized { .. } => StatusCode::UNAUTHORIZED,
             GatewayError::Forbidden(_) => StatusCode::FORBIDDEN,
             GatewayError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+            GatewayError::TaskNotFound(_) => StatusCode::NOT_FOUND,
+            GatewayError::TaskLogAppendFailed { .. } => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -125,6 +147,8 @@ impl GatewayError {
                     "rate_limit_exceeded"
                 }
             }
+            GatewayError::TaskNotFound(_) => "task_not_found",
+            GatewayError::TaskLogAppendFailed { .. } => "task_log_append_failed",
         }
     }
 }

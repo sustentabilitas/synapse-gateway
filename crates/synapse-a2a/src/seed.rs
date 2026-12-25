@@ -38,6 +38,9 @@ pub struct A2aSeedAgent {
         deserialize_with = "crate::registry::deserialize_policy"
     )]
     pub policy: Option<String>,
+    /// See [`crate::registry::RegisteredA2aAgent::requires_approval`].
+    #[serde(default)]
+    pub requires_approval: bool,
 }
 
 pub fn parse_seed_toml(raw: &str) -> Result<A2aSeedFile> {
@@ -145,6 +148,7 @@ pub async fn build_seed_registrations(
             card,
             ttl: agent.ttl_seconds.map(Duration::from_secs),
             policy: normalize_policy(agent.policy.clone()),
+            requires_approval: agent.requires_approval,
         });
     }
 
@@ -192,6 +196,7 @@ pub async fn seed_agents(
                 card,
                 ttl: agent.ttl_seconds.map(Duration::from_secs),
                 policy: normalize_policy(agent.policy.clone()),
+                requires_approval: agent.requires_approval,
             },
             RegistrationSource::Declarative,
         );
@@ -310,6 +315,7 @@ policy = "   "
             tags: vec!["ghg".into()],
             ttl_seconds: None,
             policy: None,
+            requires_approval: false,
         };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -349,6 +355,7 @@ policy = "   "
             tags: vec![],
             ttl_seconds: None,
             policy: None,
+            requires_approval: false,
         };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -377,6 +384,7 @@ policy = "   "
             tags: vec![],
             ttl_seconds: None,
             policy: None,
+            requires_approval: false,
         };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -406,6 +414,7 @@ policy = "   "
             tags: vec![],
             ttl_seconds: None,
             policy: None,
+            requires_approval: false,
         };
         let mut second = make();
         second.endpoint_url = "http://second/a2a".into();
@@ -448,6 +457,7 @@ policy = "   "
             tags: vec![],
             ttl_seconds: None,
             policy: None,
+            requires_approval: false,
         };
         let ok = A2aSeedAgent {
             id: "ghg-emissions".into(),
@@ -458,6 +468,7 @@ policy = "   "
             tags: vec![],
             ttl_seconds: None,
             policy: None,
+            requires_approval: false,
         };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -515,6 +526,7 @@ card_url = "http://ploutonion/card.json"
             tags: vec![],
             ttl_seconds: None,
             policy: None,
+            requires_approval: false,
         };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
@@ -552,6 +564,7 @@ card_url = "http://ploutonion/card.json"
             tags: vec!["ghg".into()],
             ttl_seconds: Some(60),
             policy: Some("  strict  ".into()),
+            requires_approval: false,
         };
         let built = build_seed_registrations(std::slice::from_ref(&ok_agent), &client)
             .await
@@ -576,6 +589,7 @@ card_url = "http://ploutonion/card.json"
             tags: vec![],
             ttl_seconds: None,
             policy: None,
+            requires_approval: false,
         };
         assert!(build_seed_registrations(&[ok_agent, bad_card], &client)
             .await

@@ -21,6 +21,52 @@ pub enum Action {
     Block,
     Mask,
     Log,
+    /// Non-blocking human-in-the-loop (Task 13, spec's HITL milestone): a
+    /// match never blocks or masks the request, identically to `Log`, but
+    /// additionally fires a push notification (`EventFilter::NOTIFY`) and
+    /// appends a `"notify"` event to the task's log. Carries none of the
+    /// `§5.5` scanner restrictions `Action::Approve` (Task 14) will, because
+    /// nothing sensitive is ever parked or persisted beyond the event's own
+    /// policy/scanner names — valid for `secrets` and `pii` scanners too.
+    Notify,
+    /// Blocking human-in-the-loop (Task 14, spec §5.5): a match parks the
+    /// request in `InputRequired` with an approval artifact, instead of
+    /// forwarding it or returning `400`. Unlike `Notify`, a parked payload
+    /// must be durably persisted so a later admin decision (Task 15) and
+    /// resumption (Task 16) can read it back — and a payload parked by a
+    /// content-disclosure scanner (`secrets`, `pii`) would, by construction,
+    /// contain the exact credential or PII the scanner found. That is why
+    /// `Approve` is valid **only** for action-risk scanners (`data_exfil`,
+    /// `isolation_bypass`, `role_override`, `ban_substrings`) —
+    /// `guard::validate` fails boot naming the policy and the scanner for
+    /// any other combination — and also why `secrets`/`pii` are restricted
+    /// to `Block`/`Mask`/`Log` only: a false positive from those scanners is
+    /// a policy-tuning problem, never an approval-queue problem. Also valid
+    /// for the gate's actual purpose: gating risky agent *actions*, not
+    /// releasing scanner false positives on sensitive content.
+    ///
+    /// The "no flagged credential is ever written to the task store"
+    /// guarantee is a property of the whole *policy*, not of this action
+    /// alone: `guard::validate::check_approve_alongside_unmasked_content_
+    /// scanners` additionally fails boot when a co-configured `secrets`/
+    /// `pii` scanner could itself let a match through un-blocked and
+    /// un-masked — otherwise that scanner's own match would let the
+    /// credential through into the exact request `Approve` parks verbatim.
+    /// Not symmetric between the two kinds: a bare `secrets` scanner (no
+    /// explicit action) is safe as-is — every one of its patterns
+    /// hardcodes `Severity::Block`, so an unset action always resolves to
+    /// `Action::Block` — while `pii` needs an *explicit* `Block`/`Mask`,
+    /// since a shape-only match (email, phone) is deliberately
+    /// `Severity::Warn` and an unset action on it resolves to
+    /// `Action::Log`. `Log`/`Notify`, explicit, are unsafe for both.
+    ///
+    /// Also valid **only** for A2A agents: `guard::validate::
+    /// validate_approve_only_on_a2a` fails boot when a policy using this
+    /// action is named by a chat route, an embedding route, or an MCP
+    /// server — none of those lanes ever read `GuardDecision::
+    /// approve_scanners`, so this action would otherwise be a silent no-op
+    /// outside `a2a_proxy.rs`.
+    Approve,
 }
 
 /// What a classifier or Model Armor failure does to the request.

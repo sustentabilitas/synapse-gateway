@@ -2,6 +2,7 @@
 //! [`GatewayMetrics`], passed explicitly (there is no global recorder). The
 //! Prometheus and OTLP exporters sit behind the `server` feature.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use opentelemetry::metrics::{
@@ -116,6 +117,59 @@ pub struct GatewayMetrics {
     config_last_reload_timestamp: Gauge<u64>,
     quota_decisions: Counter<u64>,
     quota_syncs: Counter<u64>,
+    a2a_tasks_total: Counter<u64>,
+    a2a_tasks_active: Gauge<f64>,
+    a2a_task_duration: Histogram<f64>,
+    a2a_task_late_frames: Counter<u64>,
+    /// A task event-log append dropped rather than persisted, for
+    /// `synapse_a2a_task_writes_dropped_total` (`tasks/events.rs`, Task 10).
+    /// Only ever incremented in `TasksMode::Mirror`: `Broker` fails the
+    /// stream instead of dropping (spec §5.4).
+    a2a_task_writes_dropped: Counter<u64>,
+    /// Task 17 (spec §5.7): the live path lost a `LeaseGuard::acquire` race
+    /// against another claimant (almost always the dispatcher mid-`dispatch_
+    /// approved`, but possibly another live replica) and proceeded to
+    /// broker the call anyway (Ruling G: the A2A live-path lease is
+    /// advisory, not authoritative — see `a2a_proxy.rs`'s own docs), for
+    /// `synapse_a2a_task_lease_contention_total`.
+    a2a_task_lease_contention: Counter<u64>,
+    /// Task 18 (spec §5.7): a task the reaper recovered from an expired
+    /// lease was transitioned to `Failed` with `failure_reason =
+    /// "lease_expired"` — either because its agent card does not declare
+    /// `capabilities.streaming` (no basis to resume it), or because one
+    /// re-attach attempt did not reach a terminal state. For
+    /// `synapse_a2a_lease_expirations_total`. Deliberately not incremented
+    /// for a lease the reaper reclaimed and *successfully* resumed to a
+    /// terminal state — that is `task_transition`'s own ordinary terminal
+    /// count, not an expiration.
+    ///
+    /// Minor (Task 18 fix round 1): this name drops the `task_` infix its
+    /// closest sibling above (`synapse_a2a_task_lease_contention_total`)
+    /// carries — `synapse_a2a_lease_expirations_total`, not `synapse_a2a_
+    /// task_lease_expirations_total`. That inconsistency is deliberate, not
+    /// a typo: the name is brief-mandated (spec §5.7) as written, so it is
+    /// kept exactly as specified rather than "fixed" to match its sibling.
+    a2a_lease_expirations: Counter<u64>,
+    /// Critical 1 (whole-branch review): a task left `InputRequired` with an
+    /// operator-approved, still-undispatched `task_approved` event was
+    /// driven to a terminal state by some writer other than the dispatcher
+    /// (overwhelmingly, the live path completing the continuation the
+    /// approval itself invited) before the dispatcher's own sweep ever
+    /// claimed it — `TaskBroker::apply`'s `record_abandoned_approval_if_any`
+    /// is the one choke point that detects this, for every writer. For
+    /// `synapse_a2a_task_approval_abandoned_total`.
+    a2a_task_approval_abandoned: Counter<u64>,
+    /// One push-notification delivery's terminal outcome (`success`,
+    /// `blocked`, `exhausted`, `dropped`), for
+    /// `synapse_a2a_push_attempts_total{outcome}` (`tasks/push.rs`, Task 9).
+    a2a_push_attempts: Counter<u64>,
+    /// Per-agent active-task count backing `a2a_tasks_active`'s gauge, since
+    /// an OTel `Gauge` records an absolute value rather than a delta: this is
+    /// the running count the delta is computed against. `task_id` threading
+    /// (ledger rows, `UsageEntry`) all lives on the request path in
+    /// `a2a_proxy.rs`; this is the one piece of bookkeeping state that must
+    /// live here because the gauge instrument does.
+    active_tasks_by_agent: parking_lot::Mutex<HashMap<String, i64>>,
 }
 
 impl Default for GatewayMetrics {
@@ -195,6 +249,26 @@ impl GatewayMetrics {
                 .build(),
             quota_decisions: meter.u64_counter("synapse_quota_decisions_total").build(),
             quota_syncs: meter.u64_counter("synapse_quota_sync_total").build(),
+            a2a_tasks_total: meter.u64_counter("synapse_a2a_tasks_total").build(),
+            a2a_tasks_active: meter.f64_gauge("synapse_a2a_tasks_active").build(),
+            a2a_task_duration: seconds_histogram(meter, "synapse_a2a_task_duration_seconds"),
+            a2a_task_late_frames: meter
+                .u64_counter("synapse_a2a_task_late_frames_total")
+                .build(),
+            a2a_task_writes_dropped: meter
+                .u64_counter("synapse_a2a_task_writes_dropped_total")
+                .build(),
+            a2a_task_lease_contention: meter
+                .u64_counter("synapse_a2a_task_lease_contention_total")
+                .build(),
+            a2a_lease_expirations: meter
+                .u64_counter("synapse_a2a_lease_expirations_total")
+                .build(),
+            a2a_task_approval_abandoned: meter
+                .u64_counter("synapse_a2a_task_approval_abandoned_total")
+                .build(),
+            a2a_push_attempts: meter.u64_counter("synapse_a2a_push_attempts_total").build(),
+            active_tasks_by_agent: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -457,6 +531,93 @@ impl GatewayMetrics {
                 KeyValue::new("method", method.to_string()),
             ],
         );
+    }
+
+    /// A task reaching (or being created in) `state`, for
+    /// `synapse_a2a_tasks_total{agent,state}`.
+    pub fn task_transition(&self, agent: &str, state: &'static str) {
+        self.a2a_tasks_total.add(
+            1,
+            &[
+                KeyValue::new("agent", agent.to_string()),
+                KeyValue::new("state", state),
+            ],
+        );
+    }
+
+    /// A task entering a non-terminal state, for `synapse_a2a_tasks_active{agent}`.
+    pub fn task_active_inc(&self, agent: &str) {
+        self.record_active_delta(agent, 1);
+    }
+
+    /// A task leaving the active set (reaching a terminal state), for
+    /// `synapse_a2a_tasks_active{agent}`.
+    pub fn task_active_dec(&self, agent: &str) {
+        self.record_active_delta(agent, -1);
+    }
+
+    fn record_active_delta(&self, agent: &str, delta: i64) {
+        let mut counts = self.active_tasks_by_agent.lock();
+        let count = counts.entry(agent.to_string()).or_insert(0);
+        *count = (*count + delta).max(0);
+        self.a2a_tasks_active
+            .record(*count as f64, &[KeyValue::new("agent", agent.to_string())]);
+    }
+
+    /// A task's lifetime from creation to a terminal state, for
+    /// `synapse_a2a_task_duration_seconds{agent,state}`.
+    pub fn task_duration(&self, agent: &str, state: &'static str, secs: f64) {
+        self.a2a_task_duration.record(
+            secs,
+            &[
+                KeyValue::new("agent", agent.to_string()),
+                KeyValue::new("state", state),
+            ],
+        );
+    }
+
+    /// An upstream frame absorbed because it arrived after the task's terminal
+    /// state (spec §5.3), for `synapse_a2a_task_late_frames_total`.
+    pub fn task_late_frame(&self) {
+        self.a2a_task_late_frames.add(1, &[]);
+    }
+
+    /// A task event-log append that was dropped rather than persisted
+    /// (`TasksMode::Mirror` only — spec §5.4), for
+    /// `synapse_a2a_task_writes_dropped_total`.
+    pub fn task_write_dropped(&self) {
+        self.a2a_task_writes_dropped.add(1, &[]);
+    }
+
+    /// The live path lost a lease race and proceeded without it (spec
+    /// §5.7's advisory ruling), for `synapse_a2a_task_lease_contention_total`.
+    pub fn task_lease_contention(&self) {
+        self.a2a_task_lease_contention.add(1, &[]);
+    }
+
+    /// The reaper (Task 18) resolved an expired-lease task to `Failed` with
+    /// `failure_reason = "lease_expired"`, for
+    /// `synapse_a2a_lease_expirations_total`.
+    pub fn lease_expiration(&self) {
+        self.a2a_lease_expirations.add(1, &[]);
+    }
+
+    /// Critical 1 (whole-branch review): an approved action was never
+    /// dispatched before its task reached a terminal state, for
+    /// `synapse_a2a_task_approval_abandoned_total`.
+    pub fn task_approval_abandoned(&self) {
+        self.a2a_task_approval_abandoned.add(1, &[]);
+    }
+
+    /// One push-notification delivery's terminal outcome — `"success"`,
+    /// `"blocked"` (refused by the SSRF address check, no request sent),
+    /// `"exhausted"` (every retryable attempt failed, or a single
+    /// non-retryable-but-not-blocked failure), or `"dropped"` (the
+    /// dispatcher's bounded channel was full) — for
+    /// `synapse_a2a_push_attempts_total{outcome}`.
+    pub fn push_attempt(&self, outcome: &'static str) {
+        self.a2a_push_attempts
+            .add(1, &[KeyValue::new("outcome", outcome)]);
     }
 
     /// One governed MCP request (`tools/call` or `tools/list` as `tool = "_list"`).

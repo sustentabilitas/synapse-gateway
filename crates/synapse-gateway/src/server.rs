@@ -446,12 +446,23 @@ pub fn apps_with_reload(
     shared_admin: bool,
     auth: GatewayAuth,
 ) -> (Router, Option<Router>) {
+    // Task 12 (spec §5.2/§5.14): the served card's push-notification and
+    // state-transition-history capabilities are declared `true` only under
+    // `TasksMode::Broker`, where the gateway itself is the endpoint the
+    // card describes and genuinely provides both — never under `Mirror` or
+    // `Disabled`, where Synapse provides neither and the upstream card's
+    // own declaration passes through untouched.
+    let declare_task_capabilities = gateway
+        .task_broker
+        .as_ref()
+        .is_some_and(|broker| broker.mode() == crate::tasks::TasksMode::Broker);
     let a2a_discovery = synapse_a2a::a2a_public_router_with_options(
         a2a_registry.clone(),
         synapse_a2a::A2aPublicOptions {
             rewrite_urls: true,
             public_base_url: auth.public_url().map(str::to_string),
             default_https: false,
+            declare_task_capabilities,
         },
     )
     .layer(axum::middleware::from_fn_with_state(
@@ -480,6 +491,20 @@ pub fn apps_with_reload(
         .merge(synapse_mcp::mcp_admin_router(mcp_registry));
     if let Some(coordinator) = reload {
         admin = admin.merge(crate::reload::reload_admin_router(coordinator));
+    }
+    // Task 15 (spec §5.5): the approve/reject admin routes, mounted only
+    // when a task broker exists — under `TasksMode::Disabled` (no store,
+    // no broker) these routes do not exist at all, the same zero-change
+    // guarantee every other task-aware surface in this crate keeps.
+    // Reachable at all, with any approval gate configured, only through
+    // `shared_admin` (`SYNAPSE_ADMIN_ADDR=shared`) — enforced at boot by
+    // `guard::validate::validate_approval_gate_requires_shared_admin`, not
+    // by anything here.
+    if let Some(broker) = gateway.task_broker.clone() {
+        admin = admin.merge(crate::tasks::admin::tasks_admin_router(
+            broker,
+            gateway.clone(),
+        ));
     }
     if shared_admin {
         let protected_admin =
@@ -1652,6 +1677,9 @@ impl PassthroughUsageGuard {
             confidence: None,
             tier: None,
             outcome: None,
+            task_id: None,
+            approval_digest: None,
+            approval_event_seq: None,
         });
     }
 

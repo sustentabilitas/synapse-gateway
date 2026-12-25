@@ -1,0 +1,34 @@
+[package]
+name = "synapse-task-store"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A2A task lifecycle storage contract and trait"
+
+[lib]
+name = "synapse_task_store"
+path = "src/lib.rs"
+
+[features]
+# Pulls in the conformance test suite (`run_conformance_suite`) and the in-memory
+# backend (`MemoryTaskStore`) used to exercise it. Kept optional so that a third
+# party implementing their own backend does not inherit tokio/parking_lot just by
+# depending on this crate for the trait and types.
+conformance = ["dep:tokio", "dep:parking_lot"]
+
+[dependencies]
+async-trait = "0.1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "1"
+# Only compiled when the `conformance` feature is enabled (see [features] above).
+tokio = { version = "1", features = ["rt", "sync"], optional = true }
+parking_lot = { version = "0.12", optional = true }
+
+[dev-dependencies]
+# Needed to run this crate's own `#[tokio::test]`s (tests/memory_conformance.rs).
+# A dev-dependency is only built for this crate's own tests/examples/benches, so it
+# does not leak into a downstream backend crate's normal build.
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -611,6 +611,9 @@ impl Gateway {
                 confidence: Some(d.answers.difficulty_confidence),
                 tier: Some(composite_tier),
                 outcome: Some(selection.outcome.metric_label().to_string()),
+                task_id: None,
+                approval_digest: None,
+                approval_event_seq: None,
             });
         }
         (selection, answers, router_tokens, router_cost_usd)
@@ -837,6 +840,9 @@ impl Gateway {
                             tier_name.as_deref().unwrap_or("static")
                         )),
                         outcome: plan.outcome.map(|o| o.metric_label().to_string()),
+                        task_id: None,
+                        approval_digest: None,
+                        approval_event_seq: None,
                     });
 
                     let mut history = prior

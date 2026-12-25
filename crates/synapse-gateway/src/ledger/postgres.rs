@@ -36,7 +36,8 @@ impl PostgresLedger {
              route TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, lane TEXT NOT NULL, \
              input_tokens BIGINT NOT NULL, output_tokens BIGINT NOT NULL, cost_usd DOUBLE PRECISION NOT NULL, \
              request_id TEXT NOT NULL, status TEXT NOT NULL, user_task_type TEXT, ai_task_type TEXT, \
-             score DOUBLE PRECISION, confidence DOUBLE PRECISION, tier TEXT, outcome TEXT)",
+             score DOUBLE PRECISION, confidence DOUBLE PRECISION, tier TEXT, outcome TEXT, task_id TEXT, \
+             approval_digest TEXT, approval_event_seq BIGINT)",
         )
         .execute(&pool)
         .await
@@ -81,6 +82,18 @@ impl PostgresLedger {
             .await
             .map_err(|e| LedgerError::Backend(e.to_string()))?;
         sqlx::query("ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS outcome TEXT")
+            .execute(&pool)
+            .await
+            .map_err(|e| LedgerError::Backend(e.to_string()))?;
+        sqlx::query("ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS task_id TEXT")
+            .execute(&pool)
+            .await
+            .map_err(|e| LedgerError::Backend(e.to_string()))?;
+        sqlx::query("ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS approval_digest TEXT")
+            .execute(&pool)
+            .await
+            .map_err(|e| LedgerError::Backend(e.to_string()))?;
+        sqlx::query("ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS approval_event_seq BIGINT")
             .execute(&pool)
             .await
             .map_err(|e| LedgerError::Backend(e.to_string()))?;
@@ -155,8 +168,8 @@ impl LedgerStore for PostgresLedger {
             "INSERT INTO usage_events \
              (ts, tenant, workspace, user_id, agent_id, thread_id, message_id, route, provider, model, lane, \
               input_tokens, output_tokens, cost_usd, request_id, status, user_task_type, ai_task_type, \
-              score, confidence, tier, outcome) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)",
+              score, confidence, tier, outcome, task_id, approval_digest, approval_event_seq) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)",
         )
         .bind(e.ts)
         .bind(&e.tenant)
@@ -180,6 +193,9 @@ impl LedgerStore for PostgresLedger {
         .bind(e.confidence)
         .bind(&e.tier)
         .bind(&e.outcome)
+        .bind(&e.task_id)
+        .bind(&e.approval_digest)
+        .bind(e.approval_event_seq.map(|s| s as i64))
         .execute(&self.pool)
         .await
         .map_err(|e| LedgerError::Backend(e.to_string()))?;

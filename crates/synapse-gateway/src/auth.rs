@@ -49,6 +49,19 @@ pub struct TlsConnectionMarker;
 #[derive(Debug, Clone)]
 pub struct AuthenticatedCtx(pub RequestCtx);
 
+/// Audience prefix `tasks/push.rs`'s `mint_push_jwt` stamps on every signed
+/// push-delivery JWT (`"{PUSH_JWT_AUDIENCE_PREFIX}{receiver_origin}"`), and
+/// that this module's own gateway-facing [`JwksVerifier`] refuses outright
+/// via `rejected_audience_prefixes` in [`GatewayAuth::from_settings`]. A
+/// push-delivery token is scoped to one specific webhook receiver and must
+/// never be usable as a general bearer credential against this gateway's
+/// own protected API surface, even in an `SYNAPSE_OIDC_AUDIENCE`-unset
+/// deployment where that surface otherwise requires no audience at all.
+/// `pub` (not `pub(crate)`) so both `tasks/push.rs`, within this crate, and
+/// this crate's own integration tests can reference the exact same
+/// constant rather than a second string that must be kept in sync by hand.
+pub const PUSH_JWT_AUDIENCE_PREFIX: &str = "push:";
+
 /// Shared inbound authenticator, JWKS publisher, and RFC 8693 STS engine for `synapse-gateway`.
 #[derive(Clone)]
 pub struct GatewayAuth {
@@ -141,11 +154,24 @@ impl GatewayAuth {
                     allowed_issuers.push(oidc_iss.clone());
                 }
             }
+            // Whenever this gateway holds its own signing key, it can mint
+            // Task 9 push-delivery JWTs under that same key/issuer — and
+            // this is the verifier those tokens would otherwise be replayed
+            // against, since `local_jwks`/`allowed_issuers` above already
+            // include this signer. Refuse that audience shape outright,
+            // regardless of `required_audience` (which is `None` by
+            // default and so would otherwise impose no restriction at all).
+            let rejected_audience_prefixes = if sts_signer.is_some() {
+                vec![PUSH_JWT_AUDIENCE_PREFIX.to_string()]
+            } else {
+                Vec::new()
+            };
             let verifier = JwksVerifier::new(JwksVerifierConfig {
                 local_jwks: sts_signer.as_ref().map(|s| s.jwks_json()),
                 remote_jwks_url: settings.oidc_jwks_url.clone(),
                 allowed_issuers,
                 required_audience: settings.oidc_audience.clone(),
+                rejected_audience_prefixes,
                 ..JwksVerifierConfig::default()
             })
             .context("building gateway JWKS verifier")?;
@@ -1470,6 +1496,81 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dpop_ctx.scopes, vec!["mcp:github:write"]);
+    }
+
+    /// `GatewayAuth::from_settings` must itself wire `rejected_audience_prefixes`
+    /// into the gateway's own request-authenticating verifier (not merely
+    /// something a test replicates in isolation): a token this same signer
+    /// minted with a push-shaped `aud` (`tasks/push.rs`'s
+    /// `PUSH_JWT_AUDIENCE_PREFIX`) must be refused by
+    /// `resolve_authenticated_ctx` even though `required_audience` is left
+    /// unset — the exact STS-only, no-explicit-audience deployment shape
+    /// the gap was found in.
+    #[tokio::test]
+    async fn resolve_authenticated_ctx_refuses_a_push_shaped_audience() {
+        let settings = IdentitySettings {
+            mode: AuthMode::Strict,
+            public_url: Some("https://gateway.acme.internal".into()),
+            sts_ephemeral_key: true,
+            ..IdentitySettings::default()
+        };
+        let auth = GatewayAuth::from_settings(&settings, GatewayMetrics::noop()).unwrap();
+        let signer = auth.sts_signer().unwrap();
+
+        let (push_shaped_token, _) = signer
+            .mint_access_token(&MintTokenParams {
+                sub: "task:some-task-id".into(),
+                aud: Some(format!(
+                    "{PUSH_JWT_AUDIENCE_PREFIX}https://partner.example.com"
+                )),
+                tenant: None,
+                scopes: vec!["push".into()],
+                agent_id: None,
+                cnf_jkt: None,
+                ttl_secs: 300,
+            })
+            .unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {push_shaped_token}")).unwrap(),
+        );
+        let uri: Uri = "/v1/chat/completions".parse().unwrap();
+        let ext = Extensions::new();
+        let err = auth
+            .resolve_authenticated_ctx(&Method::POST, &uri, &headers, &ext)
+            .await
+            .expect_err("a push-shaped audience must never authenticate a general request");
+        assert!(
+            matches!(err, GatewayError::Unauthorized { .. }),
+            "unexpected error: {err:?}"
+        );
+
+        // An ordinary token (no push-shaped audience) from the very same
+        // signer must still authenticate normally — this is additive, not
+        // a new general restriction.
+        let (ordinary_token, _) = signer
+            .mint_access_token(&MintTokenParams {
+                sub: "alice@acme.com".into(),
+                aud: None,
+                tenant: Some("acme".into()),
+                scopes: vec!["a2a:invoke".into()],
+                agent_id: None,
+                cnf_jkt: None,
+                ttl_secs: 300,
+            })
+            .unwrap();
+        let mut ordinary_headers = HeaderMap::new();
+        ordinary_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {ordinary_token}")).unwrap(),
+        );
+        let ctx = auth
+            .resolve_authenticated_ctx(&Method::POST, &uri, &ordinary_headers, &ext)
+            .await
+            .unwrap();
+        assert_eq!(ctx.user.as_deref(), Some("alice@acme.com"));
     }
 
     #[tokio::test]

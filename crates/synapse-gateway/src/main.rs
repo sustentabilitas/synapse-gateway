@@ -102,6 +102,67 @@ async fn main() -> Result<()> {
         synapse::ledger::connect::build_store_with_spend_source(&config, metrics.clone()).await;
     let ledger = LedgerHandle::spawn_with_metrics(store, 10_000, metrics.clone());
 
+    // Unlike the ledger's resilient fan-out, a task-store connect failure or an
+    // unsupported backend under Broker mode fails boot outright: see
+    // `tasks::connect_store`. `TasksMode::Disabled` (the default) returns
+    // `Ok(None)` before anything here reads `tasks_dsn` or touches a backend.
+    let task_store = synapse::tasks::connect_store(&config)
+        .await
+        .context("initializing A2A durable task store")?;
+    if let Some(ref store) = task_store {
+        tracing::info!(
+            tasks_mode = config.tasks_mode.as_str(),
+            backend = store.backend_name(),
+            "A2A task store connected"
+        );
+    }
+    // Task 9: wire push-notification delivery into the one choke point every
+    // transition path goes through (`TaskBroker::apply`), so any later
+    // dispatch worker inherits this for free. Delivery needs the STS signer
+    // to sign deliveries with — if STS isn't configured there is no key to
+    // sign with, so push notifications simply never fire (logged once, not
+    // a boot failure: an A2A task store with no STS signer is still a
+    // perfectly valid deployment for everything else this binary does).
+    let task_broker = task_store.map(|store| {
+        let broker = synapse::tasks::machine::TaskBroker::new(
+            store.clone(),
+            config.tasks_mode,
+            config.tasks_limits,
+        )
+        .with_push_allowlist(config.tasks_push_allowlist.clone());
+        let broker = match auth.sts_signer() {
+            Some(signer) => {
+                let allowlist =
+                    synapse::tasks::push::PushAllowlist::new(config.tasks_push_allowlist.clone());
+                let handle = synapse::tasks::push::PushDispatcher::spawn(
+                    store,
+                    signer.clone(),
+                    allowlist,
+                    metrics.clone(),
+                );
+                broker.with_push_notifier(Arc::new(handle))
+            }
+            None => {
+                tracing::warn!(
+                    "SYNAPSE_TASKS_MODE is enabled but no STS signer is configured \
+                     (neither SYNAPSE_STS_SIGNING_KEY_PATH nor SYNAPSE_STS_EPHEMERAL_KEY=true \
+                     is set); push notification deliveries will never fire, since there is \
+                     no key to sign them with"
+                );
+                broker
+            }
+        };
+        Arc::new(broker)
+    });
+    // Task 16: the resumption worker needs its own clone of the broker —
+    // the one below is moved into `ReloadCoordinator::bootstrap_with_tracer`
+    // — plus the `Gateway`/`A2aRegistry` that coordinator builds, so it is
+    // not actually spawned until after that call (see below).
+    let task_broker_for_dispatch = task_broker.clone();
+    // Task 18: the reaper needs the same deferred wiring, for the same
+    // reason — its own clone, spawned only once `coordinator` exists.
+    let task_broker_for_reaper = task_broker.clone();
+
     let k8s_controller = if config.k8s_watch {
         let controller =
             K8sController::from_config(&config).context("initializing Kubernetes CRD client")?;
@@ -125,6 +186,7 @@ async fn main() -> Result<()> {
         tracer_handle.tracer(),
         overlay,
         None,
+        task_broker,
     )
     .await
     .context("bootstrapping gateway configuration")?;
@@ -138,6 +200,7 @@ async fn main() -> Result<()> {
         quotas_mode = ?config.quotas_mode,
         quotas_enforcing = coordinator.gateway().quota_policy().is_enforcing(),
         quota_rules_count = coordinator.gateway().snapshot().quota_rules_count(),
+        tasks_mode = config.tasks_mode.as_str(),
         passthrough_models = ?config.passthrough_models,
         config_watch = config.config_watch,
         k8s_watch = config.k8s_watch,
@@ -153,6 +216,69 @@ async fn main() -> Result<()> {
         config.admin_addr == AdminAddr::Shared,
         auth,
     );
+
+    // Task 16: resumes approved tasks (claimed via the lease CAS, spec
+    // §5.7) and expires pending approvals past `SYNAPSE_TASKS_APPROVAL_TTL_SECS`
+    // (spec §5.5). Spawned only when a task broker exists at all — the same
+    // zero-change guarantee `TasksMode::Disabled` gives every other
+    // task-aware surface in this crate. Kept alive for the life of this
+    // function (dropping it aborts the sweep loop); there is nothing to
+    // gracefully drain, since the longest a single sweep iteration holds
+    // anything is one bounded upstream HTTP call.
+    let _dispatch_handle = task_broker_for_dispatch.map(|broker| {
+        let clients = synapse::tasks::dispatch::DispatchClients {
+            gateway: Arc::clone(coordinator.gateway()),
+            registry: Arc::clone(coordinator.a2a_registry()),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap_or_default(),
+        };
+        synapse::tasks::dispatch::DispatchWorker::spawn(broker, clients, Duration::from_secs(5))
+    });
+
+    // Task 18: recovers tasks whose owning replica died before releasing
+    // its lease (spec §5.7) — the leased-and-expired subset only (fix
+    // round 1, Important 4 — this comment previously overclaimed the
+    // reaper as "the thing that actually terminates" every stale row
+    // `_dispatch_handle`'s own widened `Working` sweep re-examines; that is
+    // not true, since `expired_leases` can never see a row that was never
+    // leased, or whose lease was already released cleanly — see
+    // `tasks::reaper`'s own module docs for the full scope). Same
+    // zero-change-when-disabled and lifetime shape as the dispatcher: only
+    // spawned when a task broker exists, kept alive for the life of this
+    // function, nothing to gracefully drain on shutdown.
+    let _reaper_handle = task_broker_for_reaper.map(|broker| {
+        let clients = synapse::tasks::reaper::ReaperClients {
+            registry: Arc::clone(coordinator.a2a_registry()),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                // A backstop, not the governing bound (Task 18 fix round 2,
+                // Important 2 — this comment previously said the opposite).
+                // `tasks::reaper::attempt_reattach`'s own `reattach_budget`
+                // governs the ordinary case: it resets on every chunk the
+                // upstream sends, so a still-working stream is never reaped
+                // merely for running long, only for going idle a full
+                // budget window (see `drain_and_apply`'s doc comment). This
+                // 120s timeout is reqwest's own *absolute* per-request
+                // ceiling — it covers the whole streamed body, not just the
+                // connect phase — and exists only to bound the one
+                // pathological case `reattach_budget` cannot: an upstream
+                // that keeps dribbling bytes forever without ever reaching
+                // a terminal frame. Combined with `REAP_CONCURRENCY`/
+                // `REAP_PAGE_SIZE`, this value also sets the real worst
+                // case for an entire sweep page under that same pathology
+                // (~26 minutes at today's defaults, documented and accepted
+                // rather than further bounded — see `tasks::reaper`'s own
+                // module docs, Task 18 fix round 3, Important 2, for why).
+                .timeout(Duration::from_secs(120))
+                .build()
+                .unwrap_or_default(),
+            metrics: Arc::clone(coordinator.gateway().metrics()),
+        };
+        synapse::tasks::reaper::Reaper::spawn(broker, clients, Duration::from_secs(5))
+    });
 
     let admin_listener_and_app = match (admin_app, &config.admin_addr) {
         (Some(admin_router), AdminAddr::Listen(addr)) => {

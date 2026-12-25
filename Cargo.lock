@@ -4234,10 +4234,12 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "synapse-a2a",
  "synapse-identity",
  "synapse-mcp",
+ "synapse-task-store",
  "tap",
  "tempfile",
  "thiserror 1.0.69",
@@ -4248,6 +4250,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "wiremock",
 ]
@@ -4338,6 +4341,19 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "wiremock",
+]
+
+[[package]]
+name = "synapse-task-store"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]

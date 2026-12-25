@@ -70,6 +70,15 @@ impl SqliteLedger {
         let _ = sqlx::query("ALTER TABLE usage_events ADD COLUMN outcome TEXT")
             .execute(&pool)
             .await;
+        let _ = sqlx::query("ALTER TABLE usage_events ADD COLUMN task_id TEXT")
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("ALTER TABLE usage_events ADD COLUMN approval_digest TEXT")
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("ALTER TABLE usage_events ADD COLUMN approval_event_seq INTEGER")
+            .execute(&pool)
+            .await;
 
         Ok(Self { pool })
     }
@@ -82,8 +91,8 @@ impl LedgerStore for SqliteLedger {
             "INSERT INTO usage_events \
              (ts, tenant, workspace, user_id, agent_id, thread_id, message_id, route, provider, model, lane, \
               input_tokens, output_tokens, cost_usd, request_id, status, user_task_type, ai_task_type, \
-              score, confidence, tier, outcome) \
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              score, confidence, tier, outcome, task_id, approval_digest, approval_event_seq) \
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(e.ts.to_rfc3339())
         .bind(&e.tenant)
@@ -107,6 +116,9 @@ impl LedgerStore for SqliteLedger {
         .bind(e.confidence)
         .bind(&e.tier)
         .bind(&e.outcome)
+        .bind(&e.task_id)
+        .bind(&e.approval_digest)
+        .bind(e.approval_event_seq.map(|s| s as i64))
         .execute(&self.pool)
         .await
         .map_err(|e| LedgerError::Backend(e.to_string()))?;
@@ -145,6 +157,9 @@ mod tests {
             confidence: None,
             tier: None,
             outcome: None,
+            task_id: None,
+            approval_digest: None,
+            approval_event_seq: None,
         }
     }
 
@@ -249,13 +264,20 @@ mod tests {
             agent_id: Some("spiffe://prod.acme/ns/fin/sa/bot".into()),
             user_task_type: Some("summarisation".into()),
             ai_task_type: "conversation".into(),
+            // The legacy table above predates `task_id` entirely (unlike
+            // the other backfilled columns, it isn't even in the original
+            // column list), so this specifically proves the upgrade path
+            // for it — not just a fresh database, which would pass even if
+            // the `ALTER TABLE` for `task_id` were missing.
+            task_id: Some("task-upgrade-1".into()),
             ..entry()
         };
         store.record(&e).await.unwrap();
-        let row = sqlx::query("SELECT agent_id, user_task_type, ai_task_type FROM usage_events")
-            .fetch_one(&store.pool)
-            .await
-            .unwrap();
+        let row =
+            sqlx::query("SELECT agent_id, user_task_type, ai_task_type, task_id FROM usage_events")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
         assert_eq!(
             row.get::<Option<String>, _>("agent_id"),
             Some("spiffe://prod.acme/ns/fin/sa/bot".to_string())
@@ -267,6 +289,10 @@ mod tests {
         assert_eq!(
             row.get::<Option<String>, _>("ai_task_type"),
             Some("conversation".to_string())
+        );
+        assert_eq!(
+            row.get::<Option<String>, _>("task_id"),
+            Some("task-upgrade-1".to_string())
         );
 
         let _ = std::fs::remove_file(&path);
@@ -283,5 +309,64 @@ mod tests {
             Some("spiffe://prod.acme/ns/ai/sa/worker".to_string())
         );
         assert_eq!(stored_column(&entry(), "agent_id").await, None);
+    }
+
+    #[tokio::test]
+    async fn persists_task_id_column_and_null_when_absent() {
+        let with_task = UsageEntry {
+            task_id: Some("019...task-1".into()),
+            ..entry()
+        };
+        assert_eq!(
+            stored_column(&with_task, "task_id").await,
+            Some("019...task-1".to_string())
+        );
+        assert_eq!(stored_column(&entry(), "task_id").await, None);
+    }
+
+    /// Fix round 2: `approval_digest`/`approval_event_seq` are their own
+    /// columns, not a reuse of `tier`/`score` — the same round-trip proof
+    /// `persists_task_id_column_and_null_when_absent` gives `task_id`.
+    #[tokio::test]
+    async fn persists_approval_digest_and_event_seq_columns_and_null_when_absent() {
+        let with_approval = UsageEntry {
+            approval_digest: Some("deadbeefcafef00d".into()),
+            approval_event_seq: Some(42),
+            ..entry()
+        };
+        assert_eq!(
+            stored_column(&with_approval, "approval_digest").await,
+            Some("deadbeefcafef00d".to_string())
+        );
+
+        let store = SqliteLedger::connect("sqlite::memory:").await.unwrap();
+        store.record(&with_approval).await.unwrap();
+        let seq: Option<i64> = sqlx::query("SELECT approval_event_seq FROM usage_events")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+            .get("approval_event_seq");
+        assert_eq!(seq, Some(42));
+
+        assert_eq!(stored_column(&entry(), "approval_digest").await, None);
+        let store_absent = SqliteLedger::connect("sqlite::memory:").await.unwrap();
+        store_absent.record(&entry()).await.unwrap();
+        let seq_absent: Option<i64> = sqlx::query("SELECT approval_event_seq FROM usage_events")
+            .fetch_one(&store_absent.pool)
+            .await
+            .unwrap()
+            .get("approval_event_seq");
+        assert_eq!(seq_absent, None);
+
+        // Fix round 2's whole point: `tier`/`score` must stay untouched by
+        // an approval row, back to their documented `op = "route_decision"`
+        // meaning.
+        assert_eq!(stored_column(&with_approval, "tier").await, None);
+        let score: Option<f64> = sqlx::query("SELECT score FROM usage_events")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+            .get("score");
+        assert_eq!(score, None);
     }
 }

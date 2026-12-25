@@ -268,6 +268,7 @@ async fn end_to_end_w3c_trace_chain_across_proxy_dpop_sts_gateway_extensions_arm
         }),
         ttl: None,
         policy: Some("strict".into()),
+        requires_approval: false,
     }));
 
     let id_settings = IdentitySettings {
