@@ -101,6 +101,54 @@ async fn sqlite_rejects_transition_out_of_terminal_across_reconnect() {
     }
 }
 
+/// Important 7 (whole-branch review): `tasks::dispatch::sweep_state` issues
+/// `WHERE state = ? [AND task_id > ?] ORDER BY task_id ASC LIMIT 200` with
+/// `tenant: None` every 5s, per replica — the only non-PK index before this
+/// fix, `(tenant, state, updated_at)`, is shaped for the admin inbox and
+/// cannot serve a query whose leading column is unconstrained, so the
+/// planner fell back to a full scan of the PK index filtering on `state`.
+/// Connects through `SqliteTaskStore::connect` (so the migration actually
+/// runs), then opens a second raw connection to the same file and asks
+/// SQLite's own query planner, via `EXPLAIN QUERY PLAN`, which index it
+/// picked for exactly `sweep_state`'s query shape. RED without the fix: the
+/// plan names `sqlite_autoindex_a2a_tasks_1` (the PK) or no index at all,
+/// never `idx_a2a_tasks_state_task_id`.
+#[cfg(feature = "tasks-sqlite")]
+#[tokio::test]
+async fn sweep_state_query_plan_uses_the_state_task_id_index() {
+    use synapse::tasks::sqlite::SqliteTaskStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a2a-tasks.db");
+    let dsn = format!("sqlite://{}?mode=rwc", path.display());
+
+    // Runs the migration this test is asking about.
+    let _store = SqliteTaskStore::connect(&dsn).await.unwrap();
+
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect(&dsn)
+        .await
+        .expect("open a second raw connection to the same file");
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "EXPLAIN QUERY PLAN SELECT task_id FROM a2a_tasks \
+         WHERE state = ? AND task_id > ? ORDER BY task_id ASC LIMIT 200",
+    )
+    .bind("input-required")
+    .bind("")
+    .fetch_all(&pool)
+    .await
+    .expect("EXPLAIN QUERY PLAN");
+    let detail = plan
+        .iter()
+        .map(|(_, _, _, detail)| detail.as_str())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        detail.contains("idx_a2a_tasks_state_task_id"),
+        "sweep_state's query must use idx_a2a_tasks_state_task_id; got plan: {detail}"
+    );
+}
+
 #[cfg(feature = "tasks-postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires SYNAPSE_TEST_POSTGRES_DSN"]

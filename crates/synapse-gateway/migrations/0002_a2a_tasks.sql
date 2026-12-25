@@ -22,6 +22,16 @@ CREATE TABLE IF NOT EXISTS a2a_tasks (
 CREATE INDEX IF NOT EXISTS idx_a2a_tasks_tenant_state_updated ON a2a_tasks (tenant, state, updated_at);
 CREATE INDEX IF NOT EXISTS idx_a2a_tasks_lease_expires_at ON a2a_tasks (lease_expires_at)
     WHERE state NOT IN ('completed', 'canceled', 'failed', 'rejected');
+-- Important 7 (whole-branch review): `tasks::dispatch::sweep_state` issues
+-- `WHERE state = ? [AND task_id > ?] ORDER BY task_id ASC LIMIT 200` with
+-- `tenant: None` (the dispatcher sweeps every tenant, not one caller's own),
+-- so the leading column of idx_a2a_tasks_tenant_state_updated above is
+-- unconstrained and that index cannot serve this query at all — the planner
+-- falls back to a full scan of the PK index filtering on `state`, twice per
+-- tick, every 5s, per replica. This index's column order matches the query
+-- exactly: an equality filter on `state`, then an inequality/sort on
+-- `task_id`.
+CREATE INDEX IF NOT EXISTS idx_a2a_tasks_state_task_id ON a2a_tasks (state, task_id);
 
 -- No separate index on (task_id, seq): PRIMARY KEY (task_id, seq) already creates a
 -- unique index on exactly those columns. A second, non-unique one would only
