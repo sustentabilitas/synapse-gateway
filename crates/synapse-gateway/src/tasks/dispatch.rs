@@ -641,7 +641,20 @@ async fn dispatch_approved(
 /// problems moot. [`dispatch_approved`] calls this twice — once as a
 /// pre-claim admission filter, once as a post-claim re-read — each call
 /// still costing exactly this one read, never an extra query beyond it.
-async fn pending_approval(broker: &TaskBroker, task_id: &str, last_seq: u64) -> Option<Value> {
+///
+/// `pub(super)` (Task 18 fix round 1, Critical): `tasks::reaper` re-reads
+/// this same predicate under its own claim before deciding whether a
+/// lease-expired row is actually abandoned, or is instead a human-approved
+/// action still waiting for this module's own sweep to dispatch it. This is
+/// the exact exactly-once admission test the dispatcher already trusts for
+/// that question — exposing it is cheaper and safer than a second,
+/// independently-maintained copy of "is there an undispatched approval"
+/// living in `reaper.rs`.
+pub(super) async fn pending_approval(
+    broker: &TaskBroker,
+    task_id: &str,
+    last_seq: u64,
+) -> Option<Value> {
     let limit = u64::from(broker.limits().max_events_per_task);
     let after_seq = last_seq.saturating_sub(limit);
     let events = broker
