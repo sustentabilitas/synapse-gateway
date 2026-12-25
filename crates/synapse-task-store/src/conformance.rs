@@ -6,8 +6,8 @@
 //! fresh store and have it pass.
 //!
 //! Each guarantee below gets its own `pub async fn`, named exactly as pinned by the
-//! task brief (later tasks refer to these names). `run_conformance_suite` runs all
-//! fourteen — the ten originally pinned, plus `mark_degraded_is_independent_of_
+//! task brief (later tasks refer to these names). `run_conformance_suite` runs
+//! every case — the ten originally pinned, plus `mark_degraded_is_independent_of_
 //! terminal_state`, added when Task 5 made `mark_degraded` a load-bearing trait
 //! method (spec §5.13's `degraded` flag), plus `set_upstream_task_id_persists_
 //! and_leaves_state_untouched`, added when Task 7 made `set_upstream_task_id` a
@@ -347,6 +347,23 @@ pub async fn release_lease_by_holder_unblocks_reclaim(store: Arc<dyn TaskStore>)
         .await
         .expect("release by the holder must succeed");
     assert!(released, "release by the holder must report true");
+
+    // Important 4 (fix round 1): claimability via `expected: None` only
+    // requires `lease_owner IS NULL` — it says nothing about
+    // `lease_expires_at`. A backend that clears `lease_owner` but leaves
+    // `lease_expires_at` set would still pass the claimability check below,
+    // and then be returned by `expired_leases` forever: the exact
+    // "reaper picking up tasks forever" bug Task 3's ruling fixed. Pin both
+    // columns clear, per the trait doc at `lib.rs`'s `release_lease`.
+    let after_release = store
+        .get(task_id)
+        .await
+        .expect("get task")
+        .expect("task exists");
+    assert!(
+        after_release.lease_expires_at.is_none(),
+        "release by the holder must also clear lease_expires_at, not just lease_owner"
+    );
 
     // Now claimable again with expected: None, with no wait for `ttl`.
     match store
