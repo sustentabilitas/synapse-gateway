@@ -254,12 +254,19 @@ async fn main() -> Result<()> {
             registry: Arc::clone(coordinator.a2a_registry()),
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                // Longer than the dispatcher's own unary-call client: a
-                // re-attach's one `tasks/resubscribe` response is read in
-                // full (`attempt_reattach`'s own docs) before this worker
-                // can decide whether the task recovered, so the timeout
-                // must cover the whole resumed stream, not just a single
-                // round trip.
+                // A backstop, not the governing bound (Task 18 fix round 2,
+                // Important 2 — this comment previously said the opposite).
+                // `tasks::reaper::attempt_reattach`'s own `reattach_budget`
+                // governs the ordinary case: it resets on every chunk the
+                // upstream sends, so a still-working stream is never reaped
+                // merely for running long, only for going idle a full
+                // budget window (see `drain_and_apply`'s doc comment). This
+                // 120s timeout is reqwest's own *absolute* per-request
+                // ceiling — it covers the whole streamed body, not just the
+                // connect phase — and exists only to bound the one
+                // pathological case `reattach_budget` cannot: an upstream
+                // that keeps dribbling bytes forever without ever reaching
+                // a terminal frame.
                 .timeout(Duration::from_secs(120))
                 .build()
                 .unwrap_or_default(),

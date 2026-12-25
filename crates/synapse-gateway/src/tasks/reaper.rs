@@ -68,8 +68,30 @@
 //!   `PushNotifier` exactly as every other terminal transition does, with no
 //!   separate push plumbing needed here.
 //!
+//! **A still-streaming upstream must not be reaped merely for running long
+//! (Task 18 fix round 2, Important 1).** Fix round 1 gave the one re-attach
+//! attempt above a per-attempt budget ([`reattach_budget`]) wrapped around
+//! the *whole* attempt, to stop a non-terminating stream from pinning a
+//! sweep behind the outbound client's 120s timeout. That traded a slow
+//! wrong answer for a fast one: a healthy-but-slow upstream — a cold start,
+//! a slow TLS handshake, or simply a task whose real work takes longer than
+//! one sweep tick — now lost its task at the budget (2.5s in production)
+//! instead of the 120s the old client timeout gave it, making the same
+//! wrong outcome strictly more frequent. [`drain_and_apply`] replaces that
+//! whole-attempt budget with a budget that resets on every byte the
+//! upstream sends: a connection that keeps delivering frames, however
+//! slowly, is never reaped for duration alone; only a connection that goes
+//! silent for a full budget window is. See [`drain_and_apply`]'s own doc
+//! comment for the chosen mechanism, why the two alternatives the fix-
+//! round-1 review named were weighed the way they were, and why the
+//! obvious third option (release the lease without failing the task) is not
+//! available at all. `reaper_slow_but_progressing_reattach_is_not_reaped`
+//! (this crate's `tests/a2a_tasks_multireplica.rs`) pins the fixed
+//! behaviour with RED evidence against the pre-fix, whole-attempt-budget
+//! shape.
+//!
 //! **Re-attach duplication is accepted, not deduplicated (Task 18 fix
-//! round 1, Important 3).** [`attempt_reattach_within_budget`] appends every
+//! round 1, Important 3).** [`apply_one_frame`] appends every
 //! frame the resumed `tasks/resubscribe` stream returns through
 //! [`EventLog::append_then_forward`], which enforces only `TaskLimits::
 //! max_events_per_task` — nothing compares an incoming frame against what
@@ -80,7 +102,7 @@
 //!
 //! This is a deliberate decision, not an oversight, for three reasons:
 //! 1. **The request this codebase sends upstream carries no resumption
-//!    cursor.** `attempt_reattach_within_budget`'s JSON-RPC body is
+//!    cursor.** `attempt_reattach`'s JSON-RPC body is
 //!    `{"id": upstream_task_id}` — the A2A `tasks/resubscribe` method as
 //!    used here has no parameter for "replay after sequence N" or "after
 //!    this point in time", so there is no way to *ask* the upstream agent
@@ -236,9 +258,17 @@ impl Reaper {
     /// `sweep_interval` rather than the outbound HTTP client's own 120s
     /// timeout. A non-terminating upstream stream used to cost up to
     /// `REAP_PAGE_SIZE` × 120s before any other candidate in the same page
-    /// was even looked at; it now costs at most one candidate's share of
-    /// one tick, because candidates are also no longer processed strictly
+    /// was even looked at; candidates are also no longer processed strictly
     /// one at a time — see [`sweep_once`].
+    ///
+    /// **Important 1 (fix round 2) changed what that budget bounds.** A
+    /// genuinely stalled candidate (no bytes at all within one budget
+    /// window) still costs at most one candidate's share of one tick, as
+    /// fix round 1 intended. A candidate whose upstream keeps sending —
+    /// slowly, but never going idle for a full budget window — is no longer
+    /// bounded by this budget at all; see [`drain_and_apply`]'s doc comment
+    /// for what bounds that case instead (the 120s outbound client timeout,
+    /// now a real backstop rather than a dead one).
     pub fn spawn(
         broker: Arc<TaskBroker>,
         clients: ReaperClients,
@@ -275,15 +305,20 @@ const REAP_CONCURRENCY: usize = 8;
 /// timeout.
 const MIN_REATTACH_BUDGET: Duration = Duration::from_millis(50);
 
-/// The per-attempt timeout [`attempt_reattach`] is given, "well under the
-/// sweep interval" (Important 2, fix round 1) so a non-terminating upstream
-/// stream costs roughly one tick rather than blocking behind the full 120s
-/// outbound-client timeout `main.rs` configures for this worker's
+/// The idle budget [`attempt_reattach`] and [`drain_and_apply`] are given,
+/// "well under the sweep interval" (Important 2, fix round 1) so a *stalled*
+/// upstream stream costs roughly one tick rather than blocking behind the
+/// full 120s outbound-client timeout `main.rs` configures for this worker's
 /// `reqwest::Client`. Half of `sweep_interval`, floored at
 /// [`MIN_REATTACH_BUDGET`]: half leaves room for the rest of this
 /// candidate's own bookkeeping (the claim, the re-read, the eventual
 /// `fail_with_lease_expired` apply) to still land before the *next* tick
 /// fires, rather than racing it.
+///
+/// As of Important 1 (fix round 2), this is no longer a cap on one
+/// attempt's total duration — see [`drain_and_apply`]'s doc comment — it is
+/// the longest gap of silence from the upstream this worker will tolerate
+/// before giving up on an attempt.
 fn reattach_budget(sweep_interval: Duration) -> Duration {
     (sweep_interval / 2).max(MIN_REATTACH_BUDGET)
 }
@@ -470,49 +505,24 @@ struct ReattachCtx<'a> {
     metrics: &'a GatewayMetrics,
     task_id: &'a str,
     agent_id: &'a str,
-    /// The per-attempt budget this call must finish inside — see
-    /// [`reattach_budget`]'s own docs (Important 2, fix round 1).
+    /// The idle budget every unit of progress below must land inside — see
+    /// [`reattach_budget`]'s own docs. Renamed in meaning, not in field name,
+    /// by Important 1 (fix round 2): this used to bound the *whole* attempt
+    /// (Important 2, fix round 1); seeing even a single byte from the
+    /// upstream now resets it, so it bounds silence, not duration — see
+    /// [`drain_and_apply`]'s doc comment for why.
     budget: Duration,
 }
 
 /// Makes one `tasks/resubscribe` call to `ctx.endpoint_url` for
-/// `ctx.upstream_task_id` and, if it establishes an SSE stream, drains it —
-/// but never for longer than `ctx.budget` (Important 2, fix round 1): the
-/// whole attempt, request included, runs under [`tokio::time::timeout`], so
-/// a non-terminating upstream stream — the normal shape of a still-working
-/// agent, not a failure — costs this worker one bounded attempt rather than
-/// blocking the sweep for however long the outbound `reqwest::Client`'s own
-/// (much longer) timeout allows. A timed-out attempt is treated exactly like
-/// any other failed one: `false`, which sends the caller to
-/// `fail_with_lease_expired` — **a still-streaming upstream task is reaped
-/// as `lease_expired` by this worker**, same as a genuinely dead one, which
-/// is surprising enough to call out explicitly rather than leave implicit
-/// in the control flow: this is a one-shot recovery attempt, not a retry
-/// loop with backoff, so "still running past the budget" and "never coming
-/// back" are indistinguishable from here and are handled identically.
+/// `ctx.upstream_task_id` and, if it establishes an SSE stream, hands it to
+/// [`drain_and_apply`]. Only the connect-and-headers phase — before the
+/// upstream has sent anything at all — is bounded by a flat `ctx.budget`
+/// window here; once bytes start arriving, [`drain_and_apply`] takes over
+/// and the budget means something different from this point on (an idle
+/// gap, not a wall-clock cap — see that function's docs, Important 1, fix
+/// round 2).
 async fn attempt_reattach(ctx: &ReattachCtx<'_>) -> bool {
-    match tokio::time::timeout(ctx.budget, attempt_reattach_within_budget(ctx)).await {
-        Ok(reattached) => reattached,
-        Err(_) => {
-            tracing::info!(
-                target: "synapse::tasks",
-                task_id = ctx.task_id,
-                budget_ms = ctx.budget.as_millis() as u64,
-                "reaper: re-attach attempt exceeded its budget; treating the upstream task as \
-                 lease_expired rather than waiting further"
-            );
-            false
-        }
-    }
-}
-
-/// The unbounded-in-time half of [`attempt_reattach`], separated out only so
-/// the timeout in that function wraps a single `.await`-able unit rather
-/// than being threaded through every early return below. Returns `true`
-/// only if one of the applied frames reaches a terminal state — the one
-/// outcome that counts as "resumed brokering" rather than merely
-/// "connected".
-async fn attempt_reattach_within_budget(ctx: &ReattachCtx<'_>) -> bool {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": Uuid::new_v4().to_string(),
@@ -520,22 +530,32 @@ async fn attempt_reattach_within_budget(ctx: &ReattachCtx<'_>) -> bool {
         "params": { "id": ctx.upstream_task_id },
     });
 
-    let resp = match ctx
+    let send = ctx
         .http
         .post(ctx.endpoint_url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header(reqwest::header::ACCEPT, "text/event-stream")
         .json(&body)
-        .send()
-        .await
-    {
-        Ok(resp) => resp,
-        Err(e) => {
+        .send();
+
+    let resp = match tokio::time::timeout(ctx.budget, send).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => {
             tracing::info!(
                 target: "synapse::tasks",
                 task_id = ctx.task_id,
                 error = %e,
                 "reaper: re-attach request failed"
+            );
+            return false;
+        }
+        Err(_) => {
+            tracing::info!(
+                target: "synapse::tasks",
+                task_id = ctx.task_id,
+                budget_ms = ctx.budget.as_millis() as u64,
+                "reaper: re-attach request did not even get a response within its budget; \
+                 treating the upstream task as lease_expired"
             );
             return false;
         }
@@ -551,73 +571,176 @@ async fn attempt_reattach_within_budget(ctx: &ReattachCtx<'_>) -> bool {
         return false;
     }
 
-    let Some(bytes) = read_capped_body(resp).await else {
-        tracing::info!(
-            target: "synapse::tasks",
-            task_id = ctx.task_id,
-            max_bytes = MAX_PARKED_BODY_BYTES,
-            "reaper: re-attach response exceeded the buffered-body cap or failed mid-read; \
-             abandoning this attempt"
-        );
-        return false;
-    };
+    drain_and_apply(ctx, resp).await
+}
 
-    for frame in split_sse_frames(&bytes) {
-        let translated = translate_frame(&frame, ctx.task_id, Some(ctx.upstream_task_id));
-        // Important 3 (fix round 1): appended with no dedup against
-        // whatever `ctx.task_id`'s event log already holds from the dead
-        // replica that persisted frames before this reaper ever claimed
-        // the lease. This is a deliberate, documented acceptance of
-        // duplication, not an oversight — see this module's own top-level
-        // "Re-attach duplication" docs for the evidence and the reasoning;
-        // `reaper_reattach_does_not_dedup_against_the_existing_tail`
-        // (test module, this file) pins exactly this behaviour.
-        if ctx
-            .event_log
-            .append_then_forward(ctx.task_id, &translated)
-            .await
-            .is_err()
-        {
+/// **Important 1 (Task 18 fix round 2) — the chosen fix.** Drains `resp`'s
+/// body incrementally and applies each complete SSE frame to the task log
+/// as soon as it is available, rather than buffering the whole response
+/// before any frame is applied (the previous round's shape — see below).
+/// Each read of the underlying byte stream is wrapped in its own
+/// `tokio::time::timeout(ctx.budget, ...)`, and that timeout is taken
+/// freshly on every iteration — so it bounds the **gap since the last byte
+/// arrived**, not the attempt's total duration. A still-streaming upstream
+/// that keeps sending — however slowly, as long as no single gap exceeds
+/// `ctx.budget` — is never reaped merely for running long; only an upstream
+/// that goes silent for a full `ctx.budget` window is treated as dead. This
+/// is the "incremental drain" shape the fix-round-1 review named, chosen
+/// over "a bounded attempt count before `LeaseExpired`" (retrying the whole
+/// `tasks/resubscribe` call some fixed number of times): a bounded retry
+/// loop would still kill a slow-but-live stream on attempt 1 (nothing about
+/// retrying *more* attempts helps a single attempt that is already
+/// receiving data too slowly for a flat per-attempt budget), and this
+/// module's own docs already commit to "a recovery path, not a retry loop"
+/// (see the module header) — reopening that commitment to add retries would
+/// undo a decision this round did not ask to revisit. The third, rejected
+/// shape — releasing the lease without failing the task when the budget
+/// runs out — is not available at all: per this module's own scope note, an
+/// unleased non-terminal row is permanently invisible to
+/// `TaskStore::expired_leases`, so "try again next sweep" is not a real
+/// option here the way it is for `tasks::dispatch`'s `LeaseConflict` path.
+///
+/// **What still bounds this, and where the bound actually comes from.**
+/// Nothing in this function imposes a ceiling on total elapsed time — by
+/// design, since the whole point is that duration alone must not be reaped.
+/// The bound instead falls out of two things neither of which is this
+/// function's own budget:
+/// 1. **A connection that goes idle for one `ctx.budget` window fails
+///    here**, the ordinary case this round exists to fix elsewhere — ends
+///    in a bounded number of budget windows because each one either ends in
+///    progress or ends the attempt.
+/// 2. **A connection that never goes idle but also never reaches a
+///    terminal frame** — the pathological case neither shape the review
+///    named actually closes — is bounded by `main.rs`'s outbound
+///    `reqwest::Client` timeout (120s), which reqwest enforces as an
+///    absolute, total-request ceiling covering the entire streamed body,
+///    not merely the connect phase. That timeout used to be redundant (the
+///    old whole-attempt `ctx.budget` always fired first); it is now this
+///    attempt's actual outer bound for that one pathological case, and
+///    `main.rs`'s comment at the client construction site is corrected to
+///    say so (Important 2, fix round 2).
+///
+/// **This subsumes fix-round-1's Important 2 Minor about the per-frame
+/// apply loop**, rather than doing both: that Minor observed that wrapping
+/// the *whole* attempt in one timeout could cancel the future mid-apply,
+/// after some frames were persisted but before a trailing terminal frame
+/// was reached, recording a task `Failed` that had actually completed. That
+/// failure mode required a timeout racing the synchronous apply step. Here,
+/// no timeout ever wraps an apply: [`tokio::time::timeout`] only ever wraps
+/// `byte_stream.next()`, and every complete frame already sitting in the
+/// buffer is drained and applied synchronously, with no `.await` (let alone
+/// a timeout) in between. A budget expiring can now only ever happen while
+/// waiting on the network for more bytes, never in the middle of applying
+/// bytes already received — so the race the Minor described cannot occur.
+///
+/// Returns `true` only if one of the applied frames reaches a terminal
+/// state — the one outcome that counts as "resumed brokering" rather than
+/// merely "connected".
+async fn drain_and_apply(ctx: &ReattachCtx<'_>, resp: reqwest::Response) -> bool {
+    let mut byte_stream = resp.bytes_stream();
+    let mut buf = bytes::BytesMut::new();
+    loop {
+        let chunk = match tokio::time::timeout(ctx.budget, byte_stream.next()).await {
+            Ok(Some(Ok(chunk))) => chunk,
+            Ok(Some(Err(e))) => {
+                tracing::info!(
+                    target: "synapse::tasks",
+                    task_id = ctx.task_id,
+                    error = %e,
+                    "reaper: re-attach stream failed mid-read"
+                );
+                return false;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                tracing::info!(
+                    target: "synapse::tasks",
+                    task_id = ctx.task_id,
+                    budget_ms = ctx.budget.as_millis() as u64,
+                    "reaper: re-attach stream went idle for a full budget window; treating the \
+                     upstream task as lease_expired"
+                );
+                return false;
+            }
+        };
+
+        if buf.len() + chunk.len() > MAX_PARKED_BODY_BYTES {
+            tracing::info!(
+                target: "synapse::tasks",
+                task_id = ctx.task_id,
+                max_bytes = MAX_PARKED_BODY_BYTES,
+                "reaper: re-attach response exceeded the buffered-body cap; abandoning this \
+                 attempt"
+            );
             return false;
         }
-        let Some(event) = parse_sse_envelope(&translated)
-            .as_ref()
-            .and_then(|envelope| envelope.get("result"))
-            .and_then(derive_event_from_envelope)
-        else {
-            continue;
-        };
-        if let Some(updated) =
-            apply_and_record(ctx.broker, ctx.metrics, ctx.task_id, ctx.agent_id, event).await
+        buf.extend_from_slice(&chunk);
+
+        while let Some((frame_end, delim_len)) = crate::a2a_proxy::find_sse_frame_boundary(&buf, 0)
         {
-            if updated.state.is_terminal() {
-                return true;
+            let frame = buf.split_to(frame_end + delim_len).freeze();
+            match apply_one_frame(ctx, &frame).await {
+                FrameOutcome::Terminal => return true,
+                FrameOutcome::Aborted => return false,
+                FrameOutcome::Continue => {}
             }
         }
     }
-    false
+
+    match trailing_frame(&buf) {
+        Some(frame) => matches!(apply_one_frame(ctx, &frame).await, FrameOutcome::Terminal),
+        None => false,
+    }
 }
 
-/// Reads `resp`'s body incrementally, giving up (`None`) the moment more
-/// than [`MAX_PARKED_BODY_BYTES`] has been received, rather than buffering
-/// an unbounded amount of a non-terminating upstream's reply in memory
-/// (Important 2, fix round 1) — `tasks::dispatch`'s own
-/// `record_dispatch_result` caps a buffered body at the same constant for
-/// the same reason. `None` on any transport error partway through the body
-/// too: a partially-received re-attach reply is treated the same as one
-/// that never arrived, since this is a one-shot attempt with no resumption
-/// cursor to retry from mid-stream.
-async fn read_capped_body(resp: reqwest::Response) -> Option<bytes::Bytes> {
-    let mut stream = resp.bytes_stream();
-    let mut buf = bytes::BytesMut::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.ok()?;
-        if buf.len() + chunk.len() > MAX_PARKED_BODY_BYTES {
-            return None;
-        }
-        buf.extend_from_slice(&chunk);
+/// What applying one SSE frame to the task log concluded, distinguishing
+/// "reached a terminal state" (stop draining, report success) from "an
+/// ordinary intermediate frame" (keep going) from "the append itself
+/// failed" (stop draining, report failure) — a plain `bool` cannot carry
+/// three outcomes, and conflating the last two would make
+/// [`drain_and_apply`]'s loop keep reading after a store failure it can
+/// never recover from.
+enum FrameOutcome {
+    Terminal,
+    Continue,
+    Aborted,
+}
+
+/// Translates and persists one already-delimited SSE `frame`, then applies
+/// whatever `UpstreamEvent` it derives to — see [`FrameOutcome`].
+///
+/// Important 3 (fix round 1): appended with no dedup against whatever
+/// `ctx.task_id`'s event log already holds from the dead replica that
+/// persisted frames before this reaper ever claimed the lease. This is a
+/// deliberate, documented acceptance of duplication, not an oversight — see
+/// this module's own top-level "Re-attach duplication" docs for the
+/// evidence and the reasoning; `reaper_reattach_does_not_dedup_against_the_
+/// existing_tail` (test module, this file) pins exactly this behaviour.
+async fn apply_one_frame(ctx: &ReattachCtx<'_>, frame: &[u8]) -> FrameOutcome {
+    let translated = translate_frame(frame, ctx.task_id, Some(ctx.upstream_task_id));
+    if ctx
+        .event_log
+        .append_then_forward(ctx.task_id, &translated)
+        .await
+        .is_err()
+    {
+        return FrameOutcome::Aborted;
     }
-    Some(buf.freeze())
+
+    let event = parse_sse_envelope(&translated)
+        .as_ref()
+        .and_then(|envelope| envelope.get("result"))
+        .and_then(derive_event_from_envelope);
+    match event {
+        Some(event) => {
+            match apply_and_record(ctx.broker, ctx.metrics, ctx.task_id, ctx.agent_id, event).await
+            {
+                Some(updated) if updated.state.is_terminal() => FrameOutcome::Terminal,
+                _ => FrameOutcome::Continue,
+            }
+        }
+        None => FrameOutcome::Continue,
+    }
 }
 
 /// `resp`'s `Content-Type` names `text/event-stream` — the same check the
@@ -630,44 +753,21 @@ fn is_event_stream(resp: &reqwest::Response) -> bool {
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
 }
 
-/// Splits a fully-buffered SSE response into its delimited frames (`\n\n` or
-/// `\r\n\r\n`-terminated, matching `a2a_proxy.rs`'s own `find_sse_frame_
-/// boundary`), including each frame's own delimiter — the same byte-level
-/// contract `EventLog::append_then_forward`'s callers already rely on
-/// (`FRAME_EVENT_TYPE`'s doc: "the base64-encoded raw bytes, delimiter
-/// included"). A trailing, non-delimited remainder (an upstream that closed
-/// the connection without a final blank line) is still emitted as one last
-/// frame with a synthesized `\n\n` appended, rather than silently dropped.
-///
-/// Minor (fix round 1): rebuilt as a pure iterator chain over
-/// `std::iter::successors` rather than a `while let` loop with three
-/// mutable loop variables, per this project's standing Rust FP constraint.
-/// `search_from` no longer exists at all — the original always reset it to
-/// `0` on every iteration (dead state restated each pass, never actually
-/// threaded through), and every search here already begins at the start of
-/// its own remaining slice, so there was never anything for it to carry.
-fn split_sse_frames(raw: &bytes::Bytes) -> Vec<bytes::Bytes> {
-    let frame_boundaries: Vec<usize> = std::iter::successors(Some(0usize), |&consumed| {
-        crate::a2a_proxy::find_sse_frame_boundary(&raw[consumed..], 0)
-            .map(|(frame_end, delim_len)| consumed + frame_end + delim_len)
-    })
-    .collect();
-
-    let delimited_frames = frame_boundaries
-        .windows(2)
-        .map(|offsets| raw.slice(offsets[0]..offsets[1]));
-
-    let consumed = frame_boundaries.last().copied().unwrap_or(0);
-    let trailing = &raw[consumed..];
-    let trimmed_len = trailing
+/// The non-delimited remainder left in `buf` once [`drain_and_apply`]'s
+/// stream ends cleanly (an upstream that closed the connection without a
+/// final blank line) — synthesized into one last frame with a `\n\n`
+/// delimiter appended, matching the byte-level contract `EventLog::
+/// append_then_forward`'s callers rely on (`FRAME_EVENT_TYPE`'s doc: "the
+/// base64-encoded raw bytes, delimiter included"), rather than silently
+/// dropped. `None` when nothing but trailing `\r`/`\n` bytes (or nothing at
+/// all) remains.
+fn trailing_frame(buf: &[u8]) -> Option<bytes::Bytes> {
+    let trimmed_len = buf
         .iter()
         .rposition(|b| *b != b'\r' && *b != b'\n')
         .map_or(0, |idx| idx + 1);
-
-    let trailing_frame = (trimmed_len > 0)
-        .then(|| bytes::Bytes::from([&trailing[..trimmed_len], b"\n\n".as_slice()].concat()));
-
-    delimited_frames.chain(trailing_frame).collect()
+    (trimmed_len > 0)
+        .then(|| bytes::Bytes::from([&buf[..trimmed_len], b"\n\n".as_slice()].concat()))
 }
 
 /// Transitions `record` to `Failed` with `failure_reason = "lease_expired"`
@@ -750,20 +850,22 @@ mod tests {
         ));
     }
 
-    /// RED evidence: a splitter that only recognized `\n\n` (never
-    /// `\r\n\r\n`) would merge the two frames below into one.
+    /// RED evidence: a trailing-frame synthesizer that forgot to append a
+    /// delimiter would hand `EventLog::append_then_forward` a frame that
+    /// does not match `FRAME_EVENT_TYPE`'s own byte-level contract.
     #[test]
-    fn split_sse_frames_handles_lf_and_crlf_delimiters_and_a_trailing_remainder() {
-        let raw = bytes::Bytes::from_static(b"data: 1\n\ndata: 2\r\n\r\ndata: 3");
-        let frames = split_sse_frames(&raw);
-        assert_eq!(frames.len(), 3, "{frames:?}");
-        assert_eq!(&frames[0][..], b"data: 1\n\n");
-        assert_eq!(&frames[1][..], b"data: 2\r\n\r\n");
-        assert_eq!(&frames[2][..], b"data: 3\n\n");
+    fn trailing_frame_synthesizes_a_delimiter_and_trims_bare_newlines() {
+        assert_eq!(&trailing_frame(b"data: 3").unwrap()[..], b"data: 3\n\n");
+        assert_eq!(
+            &trailing_frame(b"data: 3\r\n").unwrap()[..],
+            b"data: 3\n\n",
+            "a bare trailing CRLF with no payload after it must not become its own empty frame"
+        );
     }
 
     #[test]
-    fn split_sse_frames_on_empty_input_is_empty() {
-        assert!(split_sse_frames(&bytes::Bytes::new()).is_empty());
+    fn trailing_frame_on_empty_or_delimiter_only_input_is_none() {
+        assert!(trailing_frame(b"").is_none());
+        assert!(trailing_frame(b"\r\n\r\n").is_none());
     }
 }
