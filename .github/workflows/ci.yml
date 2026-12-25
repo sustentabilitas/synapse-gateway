@@ -42,6 +42,12 @@ jobs:
           - name: build (ledger-pubsub ledger-sns)
             cache: cloud
             run: build-cloud
+          - name: lint + test (tasks-sqlite)
+            cache: tasks-sqlite
+            run: lint-tasks-sqlite test-tasks-sqlite
+          - name: build + lint (tasks-postgres)
+            cache: tasks-postgres
+            run: build-tasks-postgres lint-tasks-postgres
           - name: build (crates + lean core)
             cache: build
             run: build build-lean $CRATES

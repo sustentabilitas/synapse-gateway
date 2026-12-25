@@ -26,6 +26,26 @@ command = "cargo build -p synapse-gateway --features 'ledger-pubsub ledger-sns'"
 [projects."crates/synapse-gateway".targets.build-lean]
 command = "cargo build -p synapse-gateway --no-default-features --lib"
 
+# The durable A2A task store backends are feature-gated (tasks-sqlite, tasks-postgres) and in
+# neither `default` nor `server`, so without these targets they are invisible to `fmt lint test`,
+# clippy, and every build-* target above. tasks-sqlite's integration suite needs no external
+# service (SqliteTaskStore::connect("sqlite::memory:") is self-contained), so its target actually
+# runs the tests. tasks-postgres's conformance case is `#[ignore]`d behind
+# `SYNAPSE_TEST_POSTGRES_DSN` (see tests/task_store_conformance.rs) because CI provides no
+# Postgres service, matching this file's existing build-postgres (ledger) treatment; its target
+# therefore builds and clippy-checks the backend without attempting to run that ignored case.
+[projects."crates/synapse-gateway".targets.lint-tasks-sqlite]
+command = "cargo clippy -p synapse-gateway --features 'server tasks-sqlite' --tests -- -D warnings"
+
+[projects."crates/synapse-gateway".targets.test-tasks-sqlite]
+command = "cargo test -p synapse-gateway --features 'server tasks-sqlite'"
+
+[projects."crates/synapse-gateway".targets.build-tasks-postgres]
+command = "cargo build -p synapse-gateway --features tasks-postgres"
+
+[projects."crates/synapse-gateway".targets.lint-tasks-postgres]
+command = "cargo clippy -p synapse-gateway --features 'server tasks-postgres' --tests -- -D warnings"
+
 # The docs site uses npm, not pnpm, so it's declared here. Run `npm ci` in docs/ first.
 [projects.docs.targets.test]
 command = "npm test"

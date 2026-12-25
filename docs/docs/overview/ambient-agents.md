@@ -254,10 +254,11 @@ five guarantees:
 
 Anyone adding a backend — in-tree or third-party — is expected to run this suite against a fresh
 store and pass every case; it is the actual contract, not the trait signatures alone. The in-tree
-SQLite backend's conformance test runs in every CI build that enables it; the Postgres backend's
-equivalent test is gated on a live database (`SYNAPSE_TEST_POSTGRES_DSN`) that CI does not provide,
-so its correctness currently rests on the SQL being safe by construction (row-level locking)
-rather than on an observed passing run.
+SQLite backend's conformance test runs in CI, in a dedicated job that builds and tests the
+`tasks-sqlite` feature on every push and pull request; the Postgres backend's equivalent test is
+gated on a live database (`SYNAPSE_TEST_POSTGRES_DSN`) that CI does not provide, so its
+correctness currently rests on the SQL being safe by construction (row-level locking) rather than
+on an observed passing run.
 
 ## What Synapse is not {#what-synapse-is-not}
 

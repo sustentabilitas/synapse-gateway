@@ -278,8 +278,9 @@ de verdad cinco garantías:
 
 Quien añada un backend — en el propio árbol o de terceros — debe ejecutar esta suite contra un
 almacén nuevo y pasar cada caso; ese es el contrato real, no solo las firmas del trait. El test
-de conformidad del backend SQLite incluido en el árbol se ejecuta en cada build de CI que lo
-habilita; el equivalente del backend de Postgres está condicionado a una base de datos en vivo
+de conformidad del backend SQLite incluido en el árbol se ejecuta en CI, en un job dedicado que
+compila y prueba la característica (`feature`) `tasks-sqlite` en cada push y pull request; el
+equivalente del backend de Postgres está condicionado a una base de datos en vivo
 (`SYNAPSE_TEST_POSTGRES_DSN`) que CI no proporciona, así que su corrección descansa hoy en que
 el SQL sea seguro por construcción (bloqueo a nivel de fila) y no en una ejecución observada que
 haya pasado.
