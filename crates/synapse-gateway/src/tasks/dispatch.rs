@@ -202,17 +202,64 @@ impl DispatchWorker {
     }
 }
 
-/// One sweep: pages through every `InputRequired` task across every tenant
-/// (`TaskListFilter::tenant: None` — a plain passthrough query, not
-/// tenant-scoped the way the admin routes are, since this worker is not
-/// acting on behalf of any one caller) and routes each row to
-/// [`maybe_expire`] (still parked) or [`dispatch_approved`] (parked request
-/// already consumed) per the module docs' distinguishing rule.
+/// One sweep: pages through every `InputRequired` task across every tenant,
+/// **and** (Task 17 fix round 1, Ruling J — closing the Critical below)
+/// every `Working` task, since a live continuation can now drive an
+/// approved task out of `InputRequired` before this worker's own sweep ever
+/// claims it.
+///
+/// **Critical (Task 17 fix round 1, Ruling I/J): the dispatcher could
+/// permanently lose an approved action.** A task approved but not yet dispatched sits at
+/// `InputRequired` with `parked == None` — and `input-required` is exactly
+/// the A2A signal that invites a client continuation on the same id. If
+/// that continuation wins the lease first (Ruling G: the live path never
+/// fails a request over lease contention) and its own response drives the
+/// task to `Working` (`a2a_proxy.rs`'s `apply_on_response`/`LifecycleWork::
+/// apply`) before this sweep gets to it, the old `state: Some(TaskState::
+/// InputRequired)`-only filter would never list the row again:
+/// `task_approved` stands with no `task_dispatched` marker, forever — never
+/// performed, never expired, never terminal. This is the same condition
+/// Task 16 carried and Task 17 closed, arriving by a new route, and by this
+/// branch's calibration it is Critical even though at-most-once survives.
+///
+/// **Why widening is safe now.** An earlier ruling on this branch
+/// deliberately kept approved tasks at `InputRequired` to avoid scanning
+/// every `Working` task's event log, "where a mis-scan re-dispatches a
+/// genuinely running request". That was correct when made — the
+/// `task_dispatched` marker (Important 2, fix round 1) did not exist yet.
+/// It exists now: [`dispatch_approved`]'s own [`pending_approval`] admission
+/// filter already skips any `Working` row with no undispatched
+/// `task_approved` event — which is every ordinary, never-approved `Working`
+/// task — *before* claiming anything, so an ordinary in-flight request is
+/// never touched. The lease CAS downstream remains the sole arbiter of
+/// exactly-once; widening the listing widens only what gets *looked at*, not
+/// what may dispatch. (`TaskListFilter::tenant: None` on both sweeps below —
+/// a plain passthrough query, not tenant-scoped the way the admin routes
+/// are, since this worker is not acting on behalf of any one caller.)
 async fn sweep_once(broker: &TaskBroker, clients: &DispatchClients, owner: &str) {
+    for state in [TaskState::InputRequired, TaskState::Working] {
+        sweep_state(broker, clients, owner, state).await;
+    }
+}
+
+/// One state's worth of [`sweep_once`]: keyset-paginated exactly like the
+/// single sweep this replaced, so the scan grows with the number of states
+/// swept but never becomes unbounded within a state. Routes each row to
+/// [`maybe_expire`] (still parked — only ever true for an `InputRequired`
+/// row; a `Working` row's parked request, if it ever had one, was already
+/// consumed by the approval that moved it along) or [`dispatch_approved`]
+/// (parked request already consumed, or never existed) per the module docs'
+/// distinguishing rule.
+async fn sweep_state(
+    broker: &TaskBroker,
+    clients: &DispatchClients,
+    owner: &str,
+    state: TaskState,
+) {
     let mut after_task_id = None;
     loop {
         let filter = TaskListFilter {
-            state: Some(TaskState::InputRequired),
+            state: Some(state),
             after_task_id: after_task_id.clone(),
             limit: LIST_PAGE_SIZE,
             ..Default::default()
@@ -223,7 +270,8 @@ async fn sweep_once(broker: &TaskBroker, clients: &DispatchClients, owner: &str)
                 tracing::warn!(
                     target: "synapse::tasks",
                     error = %e,
-                    "dispatch sweep: failed to list input-required tasks"
+                    ?state,
+                    "dispatch sweep: failed to list tasks"
                 );
                 return;
             }
@@ -396,9 +444,13 @@ async fn dispatch_approved(
     {
         Ok(guard) => guard,
         Err(TaskStoreError::LeaseConflict { .. }) => {
-            // Another worker (this process or a different replica) already
-            // owns this task's dispatch. Not an error — this is the
-            // exactly-once arbiter doing its job.
+            // Minor 1 (Task 17 fix round 1): the holder is not necessarily
+            // another worker's own dispatch claim — it may just as well be
+            // a `live-` request's lease (`a2a_proxy.rs`), which owns no
+            // dispatch at all and will never perform one. Either way, not
+            // an error: this is the exactly-once arbiter doing its job,
+            // and a later sweep will see the row free once whichever
+            // claimant holds it now releases it.
             return;
         }
         Err(e) => {
@@ -413,12 +465,21 @@ async fn dispatch_approved(
     };
 
     // Re-read under the lease: the `list` snapshot that found this row may
-    // be stale by now (an admin could have canceled it in the meantime).
+    // be stale by now (an admin could have canceled it in the meantime, or
+    // — Task 17 fix round 1, Ruling J — a live continuation could have
+    // driven it from `InputRequired` to `Working` after the snapshot was
+    // taken but before this claim won). Both `InputRequired` (the ordinary
+    // case) and `Working` (the widened sweep's own case) are legitimate
+    // states to dispatch from; anything else (every terminal state, or
+    // `Submitted` — which can never carry a `task_approved` event in the
+    // first place) is not, and bails here rather than at `pending_approval`
+    // below so a canceled-away task never even reaches the transition
+    // attempt.
     let current = match broker.get(&record.task_id).await {
         Ok(Some(r)) => r,
         _ => return,
     };
-    if current.state != TaskState::InputRequired {
+    if !matches!(current.state, TaskState::InputRequired | TaskState::Working) {
         return;
     }
 
@@ -469,9 +530,17 @@ async fn dispatch_approved(
     // Moving the append here opens no duplicate-dispatch window: the
     // marker exists for a task that *returns* to `InputRequired` after a
     // dispatch, which can only happen once this transition has genuinely
-    // succeeded; a crash between this point and `perform_dispatch` leaves
-    // the task at `Working`, which the sweep (lists only `InputRequired`)
-    // never revisits regardless of whether the marker was written.
+    // succeeded. A crash *before* this append ever runs leaves the task at
+    // `Working` with no marker and `perform_dispatch` never having been
+    // reached — Task 17 fix round 1 (Ruling J) now revisits exactly that
+    // row on a later sweep (the widened `Working` listing) and dispatches
+    // it for the first time, closing what used to be a permanent stall
+    // under the old `InputRequired`-only filter. A crash *after* this
+    // append succeeds is the opposite case: the marker is already durable,
+    // so `pending_approval` excludes the task from every later sweep
+    // regardless of what `perform_dispatch` itself goes on to do (or never
+    // gets to do) — exactly-once is decided here, by the marker, never by
+    // which states a sweep happens to list.
     if let Err(e) = broker
         .append_event(
             &record.task_id,
