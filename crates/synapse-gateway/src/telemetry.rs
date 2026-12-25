@@ -126,6 +126,13 @@ pub struct GatewayMetrics {
     /// Only ever incremented in `TasksMode::Mirror`: `Broker` fails the
     /// stream instead of dropping (spec §5.4).
     a2a_task_writes_dropped: Counter<u64>,
+    /// Task 17 (spec §5.7): the live path lost a `LeaseGuard::acquire` race
+    /// against another claimant (almost always the dispatcher mid-`dispatch_
+    /// approved`, but possibly another live replica) and proceeded to
+    /// broker the call anyway (Ruling G: the A2A live-path lease is
+    /// advisory, not authoritative — see `a2a_proxy.rs`'s own docs), for
+    /// `synapse_a2a_task_lease_contention_total`.
+    a2a_task_lease_contention: Counter<u64>,
     /// One push-notification delivery's terminal outcome (`success`,
     /// `blocked`, `exhausted`, `dropped`), for
     /// `synapse_a2a_push_attempts_total{outcome}` (`tasks/push.rs`, Task 9).
@@ -224,6 +231,9 @@ impl GatewayMetrics {
                 .build(),
             a2a_task_writes_dropped: meter
                 .u64_counter("synapse_a2a_task_writes_dropped_total")
+                .build(),
+            a2a_task_lease_contention: meter
+                .u64_counter("synapse_a2a_task_lease_contention_total")
                 .build(),
             a2a_push_attempts: meter.u64_counter("synapse_a2a_push_attempts_total").build(),
             active_tasks_by_agent: parking_lot::Mutex::new(HashMap::new()),
@@ -545,6 +555,12 @@ impl GatewayMetrics {
     /// `synapse_a2a_task_writes_dropped_total`.
     pub fn task_write_dropped(&self) {
         self.a2a_task_writes_dropped.add(1, &[]);
+    }
+
+    /// The live path lost a lease race and proceeded without it (spec
+    /// §5.7's advisory ruling), for `synapse_a2a_task_lease_contention_total`.
+    pub fn task_lease_contention(&self) {
+        self.a2a_task_lease_contention.add(1, &[]);
     }
 
     /// One push-notification delivery's terminal outcome — `"success"`,

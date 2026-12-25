@@ -24,7 +24,7 @@ use futures::future::BoxFuture;
 use futures::{Stream, StreamExt};
 use serde_json::{json, Map, Value};
 use synapse_a2a::{is_valid_agent_id, A2aRegistry};
-use synapse_task_store::{NewTaskEvent, ParkedRequest, TaskState};
+use synapse_task_store::{NewTaskEvent, ParkedRequest, TaskState, TaskStoreError};
 
 use crate::error::GatewayError;
 use crate::extensions::{ExtensionRequest, ExtensionSurface, ExtensionTarget, ExtensionVerdict};
@@ -36,6 +36,7 @@ use crate::ledger::UsageEntry;
 use crate::quotas::{QuotaCheck, QuotaLease, QuotaSurface, QuotaTarget};
 use crate::server::{stamped_ctx_from_extensions, SharedRequestTraceMeta};
 use crate::tasks::events::{EventLog, FRAME_EVENT_TYPE};
+use crate::tasks::lease::{replica_id, LeaseGuard};
 use crate::tasks::machine::{derive_event_from_envelope, NewTask, TaskBroker, UpstreamEvent};
 use crate::tasks::rewrite::{extract_upstream_task_id, rewrite_inbound, rewrite_outbound};
 
@@ -740,11 +741,26 @@ async fn proxy_a2a_agent(
     // never fall into that fallback — see `ExistingTaskLookup`'s docs for
     // the regression this distinction fixes.
     let mut no_id_present = false;
+    // Task 17 (spec §5.7): whether this call, once admission below actually
+    // lets it reach upstream, must claim `telemetry.task()`'s lease —
+    // `ExistingTaskLookup::Found` alone is not enough, since `tasks/get`/
+    // `tasks/resubscribe` resolve a `Found` task too without ever driving
+    // its state machine (`apply_on_response: false`). Deliberately *not*
+    // set for the creation fallback further down (`create_task_after_
+    // admission`): a task this very call is about to mint cannot be raced
+    // by anything else — no other caller can yet know an id that does not
+    // exist until this request creates it, and the dispatcher only ever
+    // claims a lease on an `InputRequired` row, which a just-created
+    // (`Submitted`) task never is.
+    let mut wants_live_lease = false;
     if let Some(broker) = state.gateway.task_broker.as_ref() {
         let mut null_params = Value::Null;
         let params_mut = obj.get_mut("params").unwrap_or(&mut null_params);
         match resolve_existing_task_context(broker, &method, &tenant, &id, params_mut).await {
-            ExistingTaskLookup::Found(task) => telemetry.set_task(task),
+            ExistingTaskLookup::Found(task) => {
+                wants_live_lease = task.apply_on_response;
+                telemetry.set_task(task);
+            }
             ExistingTaskLookup::NoIdPresent => no_id_present = true,
             ExistingTaskLookup::UnknownId => {}
         }
@@ -1042,6 +1058,64 @@ async fn proxy_a2a_agent(
         }
     }
 
+    // Task 17 (spec §5.7): the live path claims the task's lease for this
+    // brokered call, now that quota/guard/approval admission have all
+    // already succeeded and an upstream call is actually about to happen —
+    // `dispatch.rs`'s own `dispatch_approved` claims at the exact analogous
+    // point, right before its own hand-off. Held as a local for the rest of
+    // the unary path below (releases via `Drop` on *every* return path once
+    // acquired: a clean reply, an upstream error, the cancel-timeout
+    // synthesis, a body-too-large rejection — never only the happy path),
+    // or moved into `A2aStreamFinalizer` a little further down for the
+    // streaming path, which ties its lifetime to the stream rather than
+    // this handler (the same precedent `A2aStreamFinalizer` already
+    // establishes for `quota_lease`).
+    //
+    // Ruling G: a `LeaseConflict` here — overwhelmingly the dispatcher
+    // already mid-`dispatch_approved` on this same task, conceivably
+    // another live replica — is advisory, not authoritative. The lease's
+    // purpose (spec §5.7) is making a claim traceable to a replica and
+    // reclaimable by the reaper, not mutual exclusion of legitimate
+    // clients: failing a real client's call because a 30s background lease
+    // is held would be a self-inflicted outage strictly worse than the
+    // contention it prevents. So this logs, counts, and still forwards the
+    // request — never returns an error of its own.
+    let mut live_lease: Option<LeaseGuard> = None;
+    if wants_live_lease {
+        if let (Some(task), Some(broker)) = (telemetry.task(), state.gateway.task_broker.as_ref()) {
+            let limits = broker.limits();
+            let owner = format!("live-{}", replica_id());
+            match LeaseGuard::acquire(
+                broker.store_handle(),
+                &task.synapse_id,
+                &owner,
+                limits.lease_ttl,
+                limits.heartbeat_interval,
+            )
+            .await
+            {
+                Ok(guard) => live_lease = Some(guard),
+                Err(TaskStoreError::LeaseConflict { held_by }) => {
+                    state.gateway.metrics.task_lease_contention();
+                    tracing::warn!(
+                        target: "synapse::tasks",
+                        task_id = %task.synapse_id,
+                        held_by = ?held_by,
+                        "live path: task lease held by another claimant; brokering without it"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "synapse::tasks",
+                        task_id = %task.synapse_id,
+                        error = %e,
+                        "live path: failed to claim task lease; brokering without it"
+                    );
+                }
+            }
+        }
+    }
+
     let outbound_bytes = match serde_json::to_vec(&Value::Object(obj)) {
         Ok(b) => b,
         Err(_) => {
@@ -1266,6 +1340,7 @@ async fn proxy_a2a_agent(
             trace_scope: Some(a2a_scope),
             finalized: false,
             task_id: task_id_for_stream.clone(),
+            live_lease,
         };
         let sse_stream = A2aSseStream::new(
             resp.bytes_stream(),
@@ -2538,6 +2613,23 @@ struct A2aStreamFinalizer {
     /// `apply_task_mirroring` does for the unary path. `None` under
     /// `TasksMode::Disabled` or for a method with no task semantics.
     task_id: Option<String>,
+    /// Task 17 (spec §5.7): the live path's claim on `task_id`'s lease, held
+    /// for exactly as long as this finalizer is — which is exactly as long
+    /// as the stream it is embedded in (`A2aSseStream::finalizer`), not only
+    /// the request handler. `Drop`ping this field releases the lease the
+    /// moment the stream itself is dropped, by any path: a clean EOF, a
+    /// client disconnect, or a panic unwind — the same guarantee `dispatch.rs`'s
+    /// `_lease` local gets from an ordinary function return. `None` whenever
+    /// no lease was ever claimed: `TasksMode::Disabled`, a method with no
+    /// task semantics, a brand-new task this same call just minted (nothing
+    /// else can race an id that did not exist a moment ago), or a `LeaseConflict`
+    /// the live path chose to proceed through (Ruling G, advisory not
+    /// authoritative).
+    ///
+    /// Never read — its only job is to exist long enough to `Drop` at the
+    /// right moment, exactly like `dispatch.rs`'s own `_lease` local.
+    #[allow(dead_code)]
+    live_lease: Option<LeaseGuard>,
 }
 
 impl A2aStreamFinalizer {
@@ -3684,6 +3776,7 @@ mod tests {
             trace_scope: None,
             finalized: false,
             task_id: Some(task_id.clone()),
+            live_lease: None,
         };
 
         let safe_frame = format!(
@@ -3794,6 +3887,7 @@ mod tests {
             trace_scope: None,
             finalized: true,
             task_id: None,
+            live_lease: None,
         };
         let mut multi_sse = A2aSseStream::new(
             futures::stream::empty::<Result<Bytes, std::io::Error>>(),
@@ -3835,6 +3929,7 @@ mod tests {
             trace_scope: None,
             finalized: false,
             task_id: None,
+            live_lease: None,
         };
         let mut trickle_sse = A2aSseStream::new(
             futures::stream::empty::<Result<Bytes, std::io::Error>>(),
@@ -3886,6 +3981,7 @@ mod tests {
             trace_scope: None,
             finalized: false,
             task_id: None,
+            live_lease: None,
         };
 
         let huge = Bytes::from(vec![b'a'; MAX_SSE_FRAME_BYTES + 128]);
@@ -3951,6 +4047,7 @@ mod tests {
             trace_scope: None,
             finalized: false,
             task_id: None,
+            live_lease: None,
         };
         let tail_frame = format!(
             "data: {}",
@@ -3995,6 +4092,7 @@ mod tests {
                 trace_scope: None,
                 finalized: false,
                 task_id: None,
+                live_lease: None,
             };
             let pending_upstream = futures::stream::pending::<Result<Bytes, std::io::Error>>();
             let _dropped_stream = A2aSseStream::new(
