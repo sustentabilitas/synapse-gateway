@@ -266,7 +266,12 @@ async fn main() -> Result<()> {
                 // connect phase — and exists only to bound the one
                 // pathological case `reattach_budget` cannot: an upstream
                 // that keeps dribbling bytes forever without ever reaching
-                // a terminal frame.
+                // a terminal frame. Combined with `REAP_CONCURRENCY`/
+                // `REAP_PAGE_SIZE`, this value also sets the real worst
+                // case for an entire sweep page under that same pathology
+                // (~26 minutes at today's defaults, documented and accepted
+                // rather than further bounded — see `tasks::reaper`'s own
+                // module docs, Task 18 fix round 3, Important 2, for why).
                 .timeout(Duration::from_secs(120))
                 .build()
                 .unwrap_or_default(),

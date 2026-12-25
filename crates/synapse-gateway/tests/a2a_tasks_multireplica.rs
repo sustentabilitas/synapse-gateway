@@ -1460,4 +1460,147 @@ mod reaper_tests {
         );
         assert!(after.failure_reason.is_none(), "{after:?}");
     }
+
+    /// Task 18 fix round 3, item 1: `drain_and_apply`'s own idle-timeout
+    /// branch (the `Err(_)` arm of the `tokio::time::timeout(ctx.budget,
+    /// byte_stream.next())` call inside its loop) had no test in any
+    /// flavour. The two tests that come closest each exercise one half of
+    /// a different pair of branches:
+    /// `expired_lease_reattach_times_out_within_its_budget_not_the_full_client_timeout`
+    /// uses `wiremock`'s `set_delay`, which delays the *entire* response —
+    /// headers included — so it never reaches `drain_and_apply` at all; it
+    /// fails inside `attempt_reattach`'s separate connect-phase `timeout`
+    /// call, on a different future.
+    /// `reaper_slow_but_progressing_reattach_is_not_reaped` reaches
+    /// `drain_and_apply` but only ever exercises the success path — no gap
+    /// in that test exceeds the budget.
+    ///
+    /// This test is the one that actually drives `drain_and_apply`'s idle
+    /// branch: headers arrive immediately, two ordinary (non-terminal)
+    /// frames arrive promptly — well inside the budget, so real progress is
+    /// made and persisted first — and then the connection goes silent, held
+    /// open (not closed) for far longer than one budget window, with no
+    /// terminal frame ever sent. A real axum upstream is used, not
+    /// `wiremock`, for the same reason the progressing test uses one:
+    /// `wiremock::set_delay` cannot gate individual chunks within one
+    /// response, only the response as a whole.
+    ///
+    /// RED evidence (demonstrated live): temporarily replaced
+    /// `tokio::time::timeout(ctx.budget, byte_stream.next()).await` inside
+    /// `drain_and_apply` with a bare `byte_stream.next().await` (removing
+    /// the idle-timeout branch entirely). The upstream in this test never
+    /// closes the connection or sends a terminal frame on its own — it
+    /// holds the connection open indefinitely after the second frame — so
+    /// with the timeout removed, `drain_and_apply` blocked forever waiting
+    /// on that same `.next()` call, and this test's own 5s
+    /// `wait_for_task_state` ceiling fired: "timed out waiting for task
+    /// state", a definite failure distinct from the expected `Failed`/
+    /// `lease_expired` outcome. Reverted immediately after confirming; the
+    /// test passes again with the per-chunk timeout restored.
+    #[tokio::test]
+    async fn reaper_reattach_stalls_after_progress_is_reaped() {
+        use axum::body::Body;
+        use axum::http::{header, HeaderValue, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::Router;
+
+        let upstream_task_id = "upstream-stalls-after-progress-1";
+        let frame = |seq: u64, state: &str| -> Vec<u8> {
+            let envelope = json!({
+                "jsonrpc": "2.0",
+                "id": seq,
+                "result": { "id": upstream_task_id, "status": { "state": state } },
+            });
+            format!("data: {envelope}\n\n").into_bytes()
+        };
+        // Two frames, both well inside the 100ms budget below (sweep
+        // interval 200ms), followed by silence held open far longer than
+        // any budget this test configures — long enough that, absent the
+        // idle-timeout fix, this test would hang rather than merely run
+        // slowly; see the RED-evidence note above.
+        let steps: Vec<(Duration, Vec<u8>)> = vec![
+            (Duration::ZERO, frame(1, "working")),
+            (Duration::from_millis(20), frame(2, "working")),
+        ];
+
+        let router = Router::new().route(
+            "/a2a",
+            post(move || {
+                let steps = steps.clone();
+                async move {
+                    let body_stream = futures::stream::unfold(0usize, move |i| {
+                        let steps = steps.clone();
+                        async move {
+                            match steps.get(i) {
+                                Some((delay, bytes)) => {
+                                    tokio::time::sleep(*delay).await;
+                                    Some((
+                                        Ok::<_, std::io::Error>(Bytes::from(bytes.clone())),
+                                        i + 1,
+                                    ))
+                                }
+                                // Gone silent: hold the connection open with
+                                // no further bytes for far longer than any
+                                // budget configured below — `drain_and_apply`'s
+                                // own per-chunk timeout must fire long before
+                                // this elapses.
+                                None => {
+                                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                                    None
+                                }
+                            }
+                        }
+                    });
+                    let mut resp = (StatusCode::OK, Body::from_stream(body_stream)).into_response();
+                    resp.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    );
+                    resp
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let store: Arc<dyn TaskStore> = Arc::new(
+            SqliteTaskStore::connect("sqlite::memory:")
+                .await
+                .expect("connect"),
+        );
+        let broker = Arc::new(TaskBroker::new(
+            store.clone(),
+            TasksMode::Broker,
+            TaskLimits::default(),
+        ));
+        let registry = Arc::new(A2aRegistry::new());
+        register_test_agent(&registry, "worker", &format!("http://{addr}/a2a"), true);
+
+        let task_id = seed_abandoned_task(&broker, &store, "worker", Some(upstream_task_id)).await;
+
+        let clients = ReaperClients {
+            registry: registry.clone(),
+            // No client-level timeout: only `reattach_budget` (100ms,
+            // derived from the 200ms sweep interval below) can cut this
+            // attempt short, and here it must — the silence after the
+            // second frame is held open for 3600s, far past the budget.
+            http: reqwest::Client::new(),
+            metrics: Arc::new(GatewayMetrics::default()),
+        };
+        let _handle = Reaper::spawn(broker.clone(), clients, Duration::from_millis(200));
+
+        let after = wait_for_task_state(&store, &task_id, TaskState::is_terminal).await;
+        assert_eq!(
+            after.state,
+            TaskState::Failed,
+            "a re-attach that makes real progress and then goes idle for a full budget window, \
+             with no terminal frame ever arriving, must be reaped as lease_expired — not \
+             awaited indefinitely and not left Working: {after:?}"
+        );
+        assert_eq!(after.failure_reason.as_deref(), Some("lease_expired"));
+    }
 }

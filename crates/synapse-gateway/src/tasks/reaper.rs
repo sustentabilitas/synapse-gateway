@@ -19,7 +19,9 @@
 //! without reaching a terminal state". Neither claim is true, and the code
 //! never implemented either:
 //! - `TaskStore::expired_leases` returns only rows that currently carry a
-//!   lease, expired or not — the same four-boundary contract its own
+//!   lease that is both expired *and* non-terminal (`tasks/sqlite.rs`'s
+//!   query: `lease_expires_at IS NOT NULL AND lease_expires_at <= ? AND
+//!   state NOT IN (...)`) — the same four-boundary contract its own
 //!   conformance case pins. A `Working` task that never carried a lease at
 //!   all (a Mirror-mode task that went `working` and will never be
 //!   continued) is invisible to it *by construction*, in every backend, so
@@ -89,6 +91,53 @@
 //! (this crate's `tests/a2a_tasks_multireplica.rs`) pins the fixed
 //! behaviour with RED evidence against the pre-fix, whole-attempt-budget
 //! shape.
+//!
+//! **The real page-level worst case, stated rather than left implicit (Task
+//! 18 fix round 3, Important 2).** Fixing the case above changed what the
+//! worst case actually is, and it is worth doing the arithmetic rather than
+//! waving at it. [`reattach_budget`] only bounds *idle* gaps now; a
+//! candidate whose upstream never goes idle but also never reaches a
+//! terminal frame is bounded solely by `main.rs`'s outbound `reqwest::
+//! Client` timeout (120s) — see [`drain_and_apply`]'s doc comment. With
+//! [`REAP_CONCURRENCY`] = 8 and [`REAP_PAGE_SIZE`] = 100, a page in which
+//! every candidate behaves this way (every one dribbles forever, never
+//! idle, never terminal — an adversarial or badly-broken upstream, not an
+//! ordinary slow one) costs `ceil(100 / 8) × 120s ≈ 1560s`, about **26
+//! minutes**, before that page's last candidate is even looked at.
+//! `tokio::time::MissedTickBehavior::Delay` (set in [`Reaper::spawn`])
+//! keeps ticks from piling up while this runs; it does not shrink the 26
+//! minutes itself.
+//!
+//! **This is accepted as the documented worst case, not bounded further, by
+//! deliberate choice.** The heartbeat renews each held lease for the full
+//! duration of its own candidate's attempt (same as every other path
+//! through [`reap_one`]), so nothing here is a correctness defect — no
+//! lease is ever silently dropped or double-claimed while this runs, and
+//! every other candidate in the store is still reachable by the *next*
+//! sweep tick, which this worst case merely delays rather than starves
+//! forever. It is a throughput degradation, bounded at ~26 minutes, under a
+//! specific adversarial condition: every single candidate in one page
+//! simultaneously exhibiting the one upstream behaviour (never idle, never
+//! terminal) this module's own design deliberately chose not to bound by
+//! duration alone (see the paragraph above). Two real levers exist to
+//! shrink this number — lowering `main.rs`'s 120s client timeout, or
+//! raising [`REAP_CONCURRENCY`] — and both were considered and rejected for
+//! this round specifically: lowering the 120s timeout would reintroduce a
+//! short, duration-based total ceiling on the *exact* case this module
+//! spent two prior fix rounds learning not to bound that way (a real but
+//! slow task, not an adversarial one, could legitimately run past a tighter
+//! ceiling and be wrongly killed for it — precisely fix round 1's defect,
+//! just moved from the per-chunk budget to the client timeout); raising
+//! `REAP_CONCURRENCY` trades this latency bound for a *different* one this
+//! module already documents as deliberately capped — how many simultaneous
+//! outbound connections one sweep will open to possibly the same agent.
+//! Neither lever has an evidence-backed value to set it to, and guessing
+//! one under a "final, small fix" brief risks repeating exactly the mistake
+//! named above: a plausible-sounding timeout change that quietly re-breaks
+//! the progress case. Stating the true number is the fix this round makes;
+//! changing it is left to whoever has the operational data (real upstream
+//! task-duration distributions, real fleet concurrency limits) to choose a
+//! value deliberately rather than by guess.
 //!
 //! **Re-attach duplication is accepted, not deduplicated (Task 18 fix
 //! round 1, Important 3).** [`apply_one_frame`] appends every
@@ -268,7 +317,11 @@ impl Reaper {
     /// slowly, but never going idle for a full budget window — is no longer
     /// bounded by this budget at all; see [`drain_and_apply`]'s doc comment
     /// for what bounds that case instead (the 120s outbound client timeout,
-    /// now a real backstop rather than a dead one).
+    /// now a real backstop rather than a dead one), and the module docs'
+    /// "real page-level worst case" paragraph (Task 18 fix round 3,
+    /// Important 2) for what that backstop implies once every candidate in
+    /// a page behaves this way at once — a stated, accepted ~26-minute
+    /// worst case, not an unbounded one.
     pub fn spawn(
         broker: Arc<TaskBroker>,
         clients: ReaperClients,
@@ -636,9 +689,28 @@ async fn attempt_reattach(ctx: &ReattachCtx<'_>) -> bool {
 /// Returns `true` only if one of the applied frames reaches a terminal
 /// state — the one outcome that counts as "resumed brokering" rather than
 /// merely "connected".
+///
+/// **The buffer-and-boundary bookkeeping lives in [`FrameAccumulator`], not
+/// here (Minor, fix round 1; reduced scope, fix round 3).** Fix round 1
+/// asked for this whole function's imperative shape — a `mut` byte buffer,
+/// a `loop`, in-place `split_to`/`extend_from_slice` — to become a pure
+/// combinator chain. That full rewrite was tried for this round and
+/// rejected: the async per-chunk timeout (each iteration must `.await` a
+/// fresh `tokio::time::timeout` against live network I/O) and the
+/// incremental parsing (a chunk boundary and a frame boundary are different
+/// things — one read can complete zero, one, or several frames) both need a
+/// genuine control-flow loop driving genuine `.await` points, which is
+/// exactly what a `Stream`/`try_fold` combinator chain would have to
+/// reimplement by hand to get back the same short-circuiting on `Terminal`/
+/// `Aborted` this `loop` already gives for free — net *more* machinery, not
+/// less, for the same behaviour. So the ask here is the reduced one: isolate
+/// the mutable buffer and the frame-boundary scan into [`FrameAccumulator`],
+/// a small struct with no `.await` of its own, so this function's own loop
+/// only ever drives the two genuinely async things (reading the next chunk,
+/// applying a complete frame) and never touches a byte buffer directly.
 async fn drain_and_apply(ctx: &ReattachCtx<'_>, resp: reqwest::Response) -> bool {
     let mut byte_stream = resp.bytes_stream();
-    let mut buf = bytes::BytesMut::new();
+    let mut frames = FrameAccumulator::new();
     loop {
         let chunk = match tokio::time::timeout(ctx.budget, byte_stream.next()).await {
             Ok(Some(Ok(chunk))) => chunk,
@@ -664,21 +736,21 @@ async fn drain_and_apply(ctx: &ReattachCtx<'_>, resp: reqwest::Response) -> bool
             }
         };
 
-        if buf.len() + chunk.len() > MAX_PARKED_BODY_BYTES {
-            tracing::info!(
-                target: "synapse::tasks",
-                task_id = ctx.task_id,
-                max_bytes = MAX_PARKED_BODY_BYTES,
-                "reaper: re-attach response exceeded the buffered-body cap; abandoning this \
-                 attempt"
-            );
-            return false;
-        }
-        buf.extend_from_slice(&chunk);
+        let ready = match frames.push(&chunk) {
+            Ok(ready) => ready,
+            Err(BufferOverflow) => {
+                tracing::info!(
+                    target: "synapse::tasks",
+                    task_id = ctx.task_id,
+                    max_bytes = MAX_PARKED_BODY_BYTES,
+                    "reaper: re-attach response exceeded the buffered-body cap; abandoning this \
+                     attempt"
+                );
+                return false;
+            }
+        };
 
-        while let Some((frame_end, delim_len)) = crate::a2a_proxy::find_sse_frame_boundary(&buf, 0)
-        {
-            let frame = buf.split_to(frame_end + delim_len).freeze();
+        for frame in ready {
             match apply_one_frame(ctx, &frame).await {
                 FrameOutcome::Terminal => return true,
                 FrameOutcome::Aborted => return false,
@@ -687,9 +759,60 @@ async fn drain_and_apply(ctx: &ReattachCtx<'_>, resp: reqwest::Response) -> bool
         }
     }
 
-    match trailing_frame(&buf) {
+    match frames.finish() {
         Some(frame) => matches!(apply_one_frame(ctx, &frame).await, FrameOutcome::Terminal),
         None => false,
+    }
+}
+
+/// `chunk` pushed onto a [`FrameAccumulator`] would have exceeded
+/// `MAX_PARKED_BODY_BYTES` — the accumulator refuses the push rather than
+/// buffering past the cap; the caller must abandon the attempt, not call
+/// [`FrameAccumulator::push`] again.
+struct BufferOverflow;
+
+/// The mutable buffer-and-boundary bookkeeping [`drain_and_apply`]'s loop
+/// used to do inline, isolated into its own small type (Minor, fix round 1;
+/// reduced scope, fix round 3 — see [`drain_and_apply`]'s own doc comment
+/// for why a fully pure combinator form was tried and rejected instead).
+/// Holds the one piece of state that must survive across chunks — the tail
+/// of a frame that has not finished arriving yet — and nothing else; no
+/// `.await` appears anywhere on this type, so every method below is a plain
+/// synchronous call from [`drain_and_apply`]'s perspective.
+struct FrameAccumulator {
+    buf: bytes::BytesMut,
+}
+
+impl FrameAccumulator {
+    fn new() -> Self {
+        Self {
+            buf: bytes::BytesMut::new(),
+        }
+    }
+
+    /// Appends `chunk` to the buffer, then drains and returns every
+    /// complete SSE frame now sitting at its front, in arrival order.
+    /// `Err(BufferOverflow)` when appending `chunk` would exceed
+    /// `MAX_PARKED_BODY_BYTES`; the buffer is left untouched in that case,
+    /// since the caller abandons the attempt rather than pushing again.
+    fn push(&mut self, chunk: &[u8]) -> Result<Vec<bytes::Bytes>, BufferOverflow> {
+        if self.buf.len() + chunk.len() > MAX_PARKED_BODY_BYTES {
+            return Err(BufferOverflow);
+        }
+        self.buf.extend_from_slice(chunk);
+        let frames = std::iter::from_fn(|| {
+            crate::a2a_proxy::find_sse_frame_boundary(&self.buf, 0)
+                .map(|(frame_end, delim_len)| self.buf.split_to(frame_end + delim_len).freeze())
+        })
+        .collect();
+        Ok(frames)
+    }
+
+    /// Consumes the accumulator once the upstream stream has ended cleanly,
+    /// returning whatever non-delimited remainder is left synthesized into
+    /// one last frame — see [`trailing_frame`].
+    fn finish(self) -> Option<bytes::Bytes> {
+        trailing_frame(&self.buf)
     }
 }
 
