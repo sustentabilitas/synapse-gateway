@@ -256,16 +256,6 @@ impl TaskStore for RaceInjectingStore {
         self.inner.delete_push_config(task_id, config_id).await
     }
 
-    async fn add_usage(
-        &self,
-        task_id: &str,
-        input: u64,
-        output: u64,
-        cost_usd: f64,
-    ) -> Result<(), TaskStoreError> {
-        self.inner.add_usage(task_id, input, output, cost_usd).await
-    }
-
     async fn set_upstream_task_id(
         &self,
         task_id: &str,

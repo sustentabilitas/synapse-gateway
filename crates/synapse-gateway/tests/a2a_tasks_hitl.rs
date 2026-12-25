@@ -489,15 +489,6 @@ impl TaskStore for FailAppendStore {
     ) -> Result<bool, TaskStoreError> {
         self.inner.delete_push_config(task_id, config_id).await
     }
-    async fn add_usage(
-        &self,
-        task_id: &str,
-        input: u64,
-        output: u64,
-        cost_usd: f64,
-    ) -> Result<(), TaskStoreError> {
-        self.inner.add_usage(task_id, input, output, cost_usd).await
-    }
     async fn set_upstream_task_id(
         &self,
         task_id: &str,
@@ -605,15 +596,6 @@ impl TaskStore for FailTransitionStore {
         config_id: &str,
     ) -> Result<bool, TaskStoreError> {
         self.inner.delete_push_config(task_id, config_id).await
-    }
-    async fn add_usage(
-        &self,
-        task_id: &str,
-        input: u64,
-        output: u64,
-        cost_usd: f64,
-    ) -> Result<(), TaskStoreError> {
-        self.inner.add_usage(task_id, input, output, cost_usd).await
     }
     async fn set_upstream_task_id(
         &self,
@@ -2605,6 +2587,138 @@ async fn approved_task_is_dispatched_with_no_live_request() {
     let after = wait_for_task_state(&store, &task_id, |s| s == TaskState::Working).await;
     assert_eq!(after.state, TaskState::Working, "{after:?}");
 }
+
+/// Builds a `Working` task directly against the store (bypassing
+/// `TaskBroker::create`, which always stamps `created_at = Utc::now()`) so
+/// its age can be controlled, then appends the same `task_approved` event
+/// `admin::approve_task` would — a genuinely undispatched approval, exactly
+/// the shape Important 8's `since` bound on the `Working` sweep must
+/// exclude once `created_at` falls outside `event_retention`.
+async fn raw_working_task_with_pending_approval(
+    store: &Arc<dyn TaskStore>,
+    broker: &Arc<TaskBroker>,
+    agent_id: &str,
+    task_id: &str,
+    created_at: chrono::DateTime<chrono::Utc>,
+) {
+    let record = TaskRecord {
+        task_id: task_id.to_string(),
+        agent_id: agent_id.to_string(),
+        tenant: "tenant-a".to_string(),
+        workspace: None,
+        user: None,
+        context_id: None,
+        state: TaskState::Working,
+        upstream_task_id: None,
+        created_at,
+        updated_at: created_at,
+        traceparent: None,
+        lease_owner: None,
+        lease_expires_at: None,
+        last_seq: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd: 0.0,
+        degraded: false,
+        failure_reason: None,
+    };
+    store.create(&record).await.expect("create raw task");
+    broker
+        .append_event(
+            task_id,
+            &NewTaskEvent {
+                timestamp: chrono::Utc::now(),
+                event_type: "task_approved".to_string(),
+                details: json!({
+                    "resume": {
+                        "agent_id": agent_id,
+                        "body": {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "message/send",
+                            "params": {
+                                "message": {
+                                    "role": "user",
+                                    "parts": [{"kind": "text", "text": "resume"}],
+                                    "taskId": task_id,
+                                }
+                            }
+                        }
+                    }
+                }),
+            },
+        )
+        .await
+        .expect("append task_approved");
+}
+
+/// Important 8 (whole-branch review): `tasks::dispatch::sweep_once` bounds
+/// the `Working`-state sweep's population by `TaskLimits::event_retention`
+/// (`TaskListFilter::since`) — a `Working` row older than the retention
+/// window stops being swept at all, even one still carrying an undispatched
+/// `task_approved` event, closing the "stays `Working` forever, re-examined
+/// every tick forever" cost finding 8 describes. RED without the fix (no
+/// `since` bound on that filter): both the stale and the fresh row would be
+/// swept and dispatched, so the stale row's agent would receive a request
+/// too and its state would move off `Working`.
+#[tokio::test]
+async fn stale_working_row_past_event_retention_is_not_swept() {
+    let upstream = MockServer::start().await;
+    mount_message_send_working(&upstream).await;
+
+    let limits = TaskLimits {
+        event_retention: Duration::from_millis(200),
+        ..TaskLimits::default()
+    };
+    let (gw, store, broker) = build_gateway_for_dispatch(APPROVE_GUARDRAILS, limits, None).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+
+    let now = chrono::Utc::now();
+    raw_working_task_with_pending_approval(
+        &store,
+        &broker,
+        "worker",
+        "stale-working-task",
+        now - chrono::Duration::seconds(10),
+    )
+    .await;
+    raw_working_task_with_pending_approval(&store, &broker, "worker", "fresh-working-task", now)
+        .await;
+
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(20));
+
+    // The fresh row is well within retention and gets dispatched normally.
+    wait_for_requests(&upstream, 1).await;
+    let dispatched = first_request_json(&upstream).await;
+    assert_eq!(dispatched["method"], "message/send");
+
+    // The stale row, past retention from the moment it was created, must
+    // never even be looked at: give many sweep ticks (20ms each) a real
+    // chance to reach it, then assert it was not touched.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stale_after = store
+        .get("stale-working-task")
+        .await
+        .unwrap()
+        .expect("stale task still exists");
+    assert_eq!(
+        stale_after.state,
+        TaskState::Working,
+        "a Working row past event_retention must not be dispatched by the sweep at all"
+    );
+    assert_eq!(
+        upstream.received_requests().await.unwrap().len(),
+        1,
+        "only the fresh row's dispatch should ever have reached the upstream agent"
+    );
+}
+
 /// A2A permits `message/send` to answer with a bare `Message` instead of a
 /// `Task` — no `status`, no task id anywhere `derive_event_from_envelope`/
 /// `extract_upstream_task_id` look. The live data-plane path
@@ -3382,15 +3496,6 @@ impl TaskStore for RacesToTerminalBeforeExpiryApply {
     ) -> Result<bool, TaskStoreError> {
         self.inner.delete_push_config(task_id, config_id).await
     }
-    async fn add_usage(
-        &self,
-        task_id: &str,
-        input: u64,
-        output: u64,
-        cost_usd: f64,
-    ) -> Result<(), TaskStoreError> {
-        self.inner.add_usage(task_id, input, output, cost_usd).await
-    }
     async fn set_upstream_task_id(
         &self,
         task_id: &str,
@@ -3576,15 +3681,6 @@ impl TaskStore for TransitionFailsOnceThenRecoversStore {
         config_id: &str,
     ) -> Result<bool, TaskStoreError> {
         self.inner.delete_push_config(task_id, config_id).await
-    }
-    async fn add_usage(
-        &self,
-        task_id: &str,
-        input: u64,
-        output: u64,
-        cost_usd: f64,
-    ) -> Result<(), TaskStoreError> {
-        self.inner.add_usage(task_id, input, output, cost_usd).await
     }
     async fn set_upstream_task_id(
         &self,
@@ -3974,15 +4070,6 @@ impl TaskStore for DecoyLateFrameOnTransition {
         config_id: &str,
     ) -> Result<bool, TaskStoreError> {
         self.inner.delete_push_config(task_id, config_id).await
-    }
-    async fn add_usage(
-        &self,
-        task_id: &str,
-        input: u64,
-        output: u64,
-        cost_usd: f64,
-    ) -> Result<(), TaskStoreError> {
-        self.inner.add_usage(task_id, input, output, cost_usd).await
     }
     async fn set_upstream_task_id(
         &self,

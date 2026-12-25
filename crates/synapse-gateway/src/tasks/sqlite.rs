@@ -605,31 +605,6 @@ impl TaskStore for SqliteTaskStore {
         Ok(result.rows_affected() > 0)
     }
 
-    async fn add_usage(
-        &self,
-        task_id: &str,
-        input: u64,
-        output: u64,
-        cost_usd: f64,
-    ) -> Result<(), TaskStoreError> {
-        let result = sqlx::query(
-            "UPDATE a2a_tasks SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ?, \
-             cost_usd = cost_usd + ? WHERE task_id = ?",
-        )
-        .bind(input as i64)
-        .bind(output as i64)
-        .bind(cost_usd)
-        .bind(task_id)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-
-        match result.rows_affected() {
-            0 => Err(TaskStoreError::NotFound),
-            _ => Ok(()),
-        }
-    }
-
     async fn set_upstream_task_id(
         &self,
         task_id: &str,

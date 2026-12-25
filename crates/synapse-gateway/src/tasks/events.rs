@@ -862,15 +862,6 @@ mod tests {
         ) -> Result<bool, TaskStoreError> {
             Ok(false)
         }
-        async fn add_usage(
-            &self,
-            _task_id: &str,
-            _input: u64,
-            _output: u64,
-            _cost_usd: f64,
-        ) -> Result<(), TaskStoreError> {
-            Err(TaskStoreError::Backend("unsupported by test double".into()))
-        }
         async fn set_upstream_task_id(
             &self,
             _task_id: &str,
@@ -1246,15 +1237,6 @@ mod tests {
         ) -> Result<bool, TaskStoreError> {
             self.inner.delete_push_config(task_id, config_id).await
         }
-        async fn add_usage(
-            &self,
-            task_id: &str,
-            input: u64,
-            output: u64,
-            cost_usd: f64,
-        ) -> Result<(), TaskStoreError> {
-            self.inner.add_usage(task_id, input, output, cost_usd).await
-        }
         async fn set_upstream_task_id(
             &self,
             task_id: &str,
@@ -1458,15 +1440,6 @@ mod tests {
         ) -> Result<bool, TaskStoreError> {
             self.inner.delete_push_config(task_id, config_id).await
         }
-        async fn add_usage(
-            &self,
-            task_id: &str,
-            input: u64,
-            output: u64,
-            cost_usd: f64,
-        ) -> Result<(), TaskStoreError> {
-            self.inner.add_usage(task_id, input, output, cost_usd).await
-        }
         async fn set_upstream_task_id(
             &self,
             task_id: &str,
@@ -1650,15 +1623,6 @@ mod tests {
             config_id: &str,
         ) -> Result<bool, TaskStoreError> {
             self.inner.delete_push_config(task_id, config_id).await
-        }
-        async fn add_usage(
-            &self,
-            task_id: &str,
-            input: u64,
-            output: u64,
-            cost_usd: f64,
-        ) -> Result<(), TaskStoreError> {
-            self.inner.add_usage(task_id, input, output, cost_usd).await
         }
         async fn set_upstream_task_id(
             &self,
@@ -2118,15 +2082,6 @@ mod tests {
             config_id: &str,
         ) -> Result<bool, TaskStoreError> {
             self.inner.delete_push_config(task_id, config_id).await
-        }
-        async fn add_usage(
-            &self,
-            task_id: &str,
-            input: u64,
-            output: u64,
-            cost_usd: f64,
-        ) -> Result<(), TaskStoreError> {
-            self.inner.add_usage(task_id, input, output, cost_usd).await
         }
         async fn set_upstream_task_id(
             &self,

@@ -147,11 +147,19 @@ pub trait TaskStore: Send + Sync {
     /// reaper picking up tasks forever.
     async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError>;
 
-    /// Park a request (waiting for input or auth) atomically with the transition
-    /// to `InputRequired` or `AuthRequired` state.
+    /// Park a request (waiting for human input, approval, or a decision)
+    /// atomically with the transition to `InputRequired`.
     ///
-    /// This is atomic guarantee 5: the move to the target state and the storage of
-    /// the parked request are indivisible.
+    /// This is atomic guarantee 5: the move to `InputRequired` and the
+    /// storage of the parked request are indivisible.
+    ///
+    /// Minor (whole-branch review, Important 5): this doc previously said
+    /// "to `InputRequired` or `AuthRequired` state" — a destination no
+    /// backend has ever implemented or could, since `ParkedRequest` carries
+    /// no target-state field for a backend to read. All three in-tree
+    /// backends hardcode the transition to `InputRequired`; this is the one
+    /// document a third-party backend author reads as the contract, so it
+    /// must say what the code actually does.
     async fn park(&self, task_id: &str, request: &ParkedRequest) -> Result<(), TaskStoreError>;
 
     /// Retrieve and consume a parked request (if any).
@@ -178,15 +186,6 @@ pub trait TaskStore: Send + Sync {
         task_id: &str,
         config_id: &str,
     ) -> Result<bool, TaskStoreError>;
-
-    /// Add usage (input tokens, output tokens, cost) to a task's totals.
-    async fn add_usage(
-        &self,
-        task_id: &str,
-        input: u64,
-        output: u64,
-        cost_usd: f64,
-    ) -> Result<(), TaskStoreError>;
 
     /// Records the upstream agent's own task id, learned from its first
     /// response (spec §5.6: Synapse mints its own id at creation, with

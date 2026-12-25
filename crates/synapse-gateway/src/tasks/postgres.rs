@@ -132,6 +132,16 @@ impl PostgresTaskStore {
         .execute(&pool)
         .await
         .map_err(db_err)?;
+        // Important 7 (whole-branch review): mirrors
+        // `migrations/0002_a2a_tasks.sql`'s own `idx_a2a_tasks_state_task_id`
+        // — see that file for why `tasks::dispatch::sweep_state`'s
+        // `tenant: None` query needs it.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_a2a_tasks_state_task_id ON a2a_tasks (state, task_id)",
+        )
+        .execute(&pool)
+        .await
+        .map_err(db_err)?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS a2a_task_events (\
              task_id TEXT NOT NULL, seq BIGINT NOT NULL, timestamp TIMESTAMPTZ NOT NULL, \
@@ -624,31 +634,6 @@ impl TaskStore for PostgresTaskStore {
                 .await
                 .map_err(db_err)?;
         Ok(result.rows_affected() > 0)
-    }
-
-    async fn add_usage(
-        &self,
-        task_id: &str,
-        input: u64,
-        output: u64,
-        cost_usd: f64,
-    ) -> Result<(), TaskStoreError> {
-        let result = sqlx::query(
-            "UPDATE a2a_tasks SET input_tokens = input_tokens + $1, output_tokens = output_tokens + $2, \
-             cost_usd = cost_usd + $3 WHERE task_id = $4",
-        )
-        .bind(input as i64)
-        .bind(output as i64)
-        .bind(cost_usd)
-        .bind(task_id)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-
-        match result.rows_affected() {
-            0 => Err(TaskStoreError::NotFound),
-            _ => Ok(()),
-        }
     }
 
     async fn set_upstream_task_id(

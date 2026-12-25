@@ -827,9 +827,9 @@ async fn record_cost_rollup_is_derived_from_ledger_rows_only() {
     // record was never written to at all" — both read as `0.0 == 0.0`.
     // Write a ledger row with a *non-zero* cost directly, bypassing the
     // live request flow, to make the rollup assertion actually falsifiable:
-    // if `TaskStore::add_usage` (or any other accumulator) were ever wired
-    // up alongside the ledger write, this row's cost would need to show up
-    // on the record too, and it must not.
+    // if some usage/cost accumulator on `TaskRecord` were ever wired up
+    // alongside the ledger write, this row's cost would need to show up on
+    // the record too, and it must not.
     let synthetic_cost = UsageEntry {
         cost_usd: 0.05,
         task_id: Some(synapse_id.clone()),
@@ -851,10 +851,14 @@ async fn record_cost_rollup_is_derived_from_ledger_rows_only() {
     );
 
     // `record.cost_usd` is never independently accumulated by this
-    // integration (no `TaskStore::add_usage` call anywhere in the A2A
-    // proxy) — there is exactly one place A2A call cost lives, the ledger —
-    // so it must NOT pick up the synthetic row's cost, even though that row
-    // is attributed to the same task id.
+    // integration — `TaskStore::add_usage` (the one trait method that
+    // could have done so) was dropped as dead surface (Minor 12,
+    // whole-branch review: implemented by all three backends, called by
+    // nothing in `src/`) rather than wired up, precisely so no such
+    // accumulator can quietly start existing here — there is exactly one
+    // place A2A call cost lives, the ledger, so it must NOT pick up the
+    // synthetic row's cost, even though that row is attributed to the same
+    // task id.
     let record = task_store.get(&synapse_id).await.unwrap().unwrap();
     assert_eq!(
         record.cost_usd, 0.0,
