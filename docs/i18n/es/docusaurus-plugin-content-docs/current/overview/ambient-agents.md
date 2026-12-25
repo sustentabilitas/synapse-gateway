@@ -132,11 +132,17 @@ streaming) con un artefacto de aprobación — el stream se cierra entonces de f
 pueden aparcar**: `data_exfil`, `isolation_bypass`, `role_override` y `ban_substrings`.
 `secrets` y `pii` tienen prohibido `action = "approve"` al arrancar, porque aparcar persiste en
 el almacén de tareas exactamente el payload que un escáner acaba de marcar — y una credencial
-marcada no debe llegar nunca ahí. Un operador que quiera tanto aprobación-ante-exfiltración como
-registro-ante-secretos necesita poner el escáner de secrets/PII en `mask` o `block`, no dejarlo
-sin definir, junto a un escáner que apruebe en la misma política; un escáner de contenido sin
-definir o que solo registra junto a uno que aprueba falla la validación al arrancar por la
-misma razón.
+marcada no debe llegar nunca ahí. La validación que impone esto no es simétrica entre los dos tipos
+de escáner. Cada patrón de `secrets` tiene codificado `Severity::Block`, así que un escáner `secrets`
+*sin definir* — sin acción fijada — ya resuelve a `block` y es seguro junto a un escáner que aprueba
+en la misma política; la validación lo deja pasar. `pii` no es uniforme: una coincidencia validada
+por checksum (tarjeta de crédito vía Luhn, IBAN vía mod-97) es `Block`, pero una coincidencia solo de
+forma (email, teléfono — nada que verificar por checksum) es `Severity::Warn`, que una acción sin
+definir resuelve a `log` — así que un escáner `pii` sin definir *no* es seguro, y falla la validación
+al arrancar. La única forma en que `secrets` falla el mismo control es con una anulación *explícita*:
+fijarlo a `log` o `notify` neutraliza su propio valor por defecto de `Block` codificado y deja pasar
+sin bloquear ni enmascarar una credencial marcada, lo que falla la validación por la misma razón que
+un escáner `pii` sin definir.
 
 La resolución ocurre en el router de administración, acotada por tenant:
 
@@ -227,6 +233,7 @@ panic se desenrolla — libera su lease al salir en lugar de dejarlo expirar, as
 que queda no terminal por un replica que *sobrevivió* pasa a no tener lease, no a tener un lease
 expirado, y a partir de ahí es permanentemente invisible para el reaper. El alcance real del
 reaper es solo el subconjunto de caídas: un replica que murió mientras aún sostenía el lease.
+Cuando actúa, transiciona la tarea a `Failed` con `failure_reason = "lease_expired"`.
 Relacionado, y hoy sin límite: una tarea que llega a `Working` y nunca se continúa, cuyo
 replica nunca llegó a caerse, simplemente permanece en `Working` para siempre — nada en el
 árbol de código la barre. `SYNAPSE_TASKS_EVENT_RETENTION_SECS` existe como ajuste, pero ningún
@@ -283,8 +290,8 @@ Esta es la frontera que más a menudo se malinterpreta, así que conviene decirl
 
 - **Synapse no ejecuta el bucle del agente.** Intermedia llamadas a agentes que se ejecutan en
   otro lugar; el razonamiento, el uso de herramientas y la planificación dentro de un turno de
-  agente no son competencia de este gateway, y nada aquí extiende `harness_planner.rs` para
-  hacer ese trabajo dentro del propio proceso.
+  agente no son competencia de este gateway — este gateway no tiene ningún componente que ejecute
+  los pasos de razonamiento interno de un agente.
 - **Synapse no guarda memoria del agente.** Persiste el *estado* de la tarea — qué ocurrió, en
   qué orden, a la espera de qué — no un almacén con namespace que un agente lea para "recordar"
   a un usuario o una decisión anterior. Un gateway que acumulara eso habría dejado de ser un

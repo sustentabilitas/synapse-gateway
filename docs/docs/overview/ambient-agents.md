@@ -124,10 +124,15 @@ artifact — the stream then closes cleanly without `final: true`, because the t
 terminal. **Only action-risk scanners may park**: `data_exfil`, `isolation_bypass`, `role_override`,
 and `ban_substrings`. `secrets` and `pii` are refused `action = "approve"` at boot, because parking
 persists the exact payload a scanner just flagged to the task store — and a flagged credential must
-never land there. An operator who wants both approval-on-exfiltration and logging-on-secrets needs
-the secrets/PII scanner set to `mask` or `block`, not left unset, alongside an approving scanner in
-the same policy; an unset or merely-logging content scanner next to an approving one fails
-validation at boot for the same reason.
+never land there. The validation that enforces this is not symmetric between the two scanner kinds.
+Every `secrets` pattern hardcodes `Severity::Block`, so a *bare* `secrets` scanner — no action set —
+already resolves to `block` and is safe alongside an approving scanner in the same policy; validation
+lets it pass. `pii` is not uniform: a checksum-validated match (credit card via Luhn, IBAN via mod-97)
+is `Block`, but a shape-only match (email, phone — nothing to checksum) is `Severity::Warn`, which an
+unset action resolves to `log` — so a bare `pii` scanner is *not* safe, and fails validation at boot.
+The one way `secrets` can fail the same check is an *explicit* override: setting it to `log` or
+`notify` neuters its own hardcoded-`Block` default and leaves a flagged credential un-blocked and
+un-masked, which fails validation for the same reason a bare `pii` scanner does.
 
 Resolution happens on the admin router, tenant-scoped:
 
@@ -210,7 +215,8 @@ rows that are both non-terminal *and* currently carry an expired lease. A stream
 the way out rather than leaving it to expire, so a task left non-terminal by a replica that
 *survived* becomes unleased, not leased-and-expired, and is permanently invisible to the reaper
 from that point on. The reaper's real reach is the crash subset only: a replica that died while
-still holding the lease. Related, and currently unbounded: a task that reaches `Working` and is
+still holding the lease. When it acts, it transitions the task to `Failed` with
+`failure_reason = "lease_expired"`. Related, and currently unbounded: a task that reaches `Working` and is
 never continued, and whose replica never crashed, simply stays `Working` forever — nothing in the
 tree sweeps it. `SYNAPSE_TASKS_EVENT_RETENTION_SECS` exists as a setting, but no background job in
 this codebase currently reads it to delete anything; treat it as reserved, not enforced, today.
@@ -258,8 +264,8 @@ rather than on an observed passing run.
 This is the boundary readers most often get wrong, so it is worth stating directly:
 
 - **Synapse does not run the agent loop.** It brokers calls to agents that run elsewhere; the
-  reasoning, tool use, and planning inside a single agent turn are not this gateway's concern, and
-  nothing here extends `harness_planner.rs` to do that work in-process.
+  reasoning, tool use, and planning inside a single agent turn are not this gateway's concern — this
+  gateway has no component that executes an agent's internal reasoning steps.
 - **Synapse does not hold agent memory.** It persists task *state* — what happened, in what order,
   waiting on what — not a namespaced store an agent reads back to "remember" a user or a prior
   decision. A gateway that accumulated that would have stopped being a gateway.
