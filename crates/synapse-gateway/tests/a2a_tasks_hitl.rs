@@ -42,6 +42,7 @@ use synapse::routing::executor::StreamTimeouts;
 use synapse::routing::table::RouteTable;
 use synapse::server::apps_with_auth;
 use synapse::tasks::dispatch::{DispatchClients, DispatchWorker};
+use synapse::tasks::lease::replica_id;
 use synapse::tasks::machine::{NewTask, TaskBroker, UpstreamEvent};
 use synapse::tasks::push::{PushAllowlist, PushDispatcher};
 use synapse::tasks::sqlite::SqliteTaskStore;
@@ -2606,6 +2607,130 @@ async fn approved_task_is_dispatched_with_no_live_request() {
     assert_eq!(after.state, TaskState::Working, "{after:?}");
 }
 
+/// Restores `HOSTNAME` to whatever it was before the guard was created,
+/// on `Drop` — including on a panicking unwind, which is exactly when
+/// [`dispatch_worker_lease_owner_is_the_replica_id`] needs the restore
+/// most (so a failed assertion in that test doesn't leak a fake `HOSTNAME`
+/// into every test run after it in this binary).
+struct HostnameGuard(Option<String>);
+
+impl Drop for HostnameGuard {
+    fn drop(&mut self) {
+        // SAFETY: see the safety comment at this guard's construction
+        // site — the same reasoning (no other test in this binary reads
+        // `HOSTNAME` through an assertion on its value) applies
+        // symmetrically to restoring it.
+        match self.0.take() {
+            Some(previous) => unsafe { std::env::set_var("HOSTNAME", previous) },
+            None => unsafe { std::env::remove_var("HOSTNAME") },
+        }
+    }
+}
+
+/// Important 1 (fix round 1): the dispatch worker's lease-owner identity
+/// must be `dispatch-{replica_id()}` (spec §5.7: `HOSTNAME`, falling back
+/// to a process-start UUID) — not an independently-minted random UUID per
+/// worker instance — so an abandoned lease is traceable to the specific
+/// pod that held it, and a restarted pod can recognise its own prior
+/// lease.
+///
+/// This test pins `HOSTNAME` to a known value for its own duration
+/// ([`HostnameGuard`] restores whatever was there before, on every exit
+/// path). Without that, the assertion below would be unprovable rather
+/// than merely weaker: with `HOSTNAME` unset, `replica_id()` mints a
+/// *fresh* random UUID on every call (by design — see
+/// `tasks::lease::replica_id`'s own docs), so a second, independent call
+/// to it from this test could never deterministically equal the first
+/// call `DispatchWorker::spawn` already made internally, regardless of
+/// which implementation is under test.
+///
+/// RED evidence: `DispatchWorker::spawn` minting `format!("dispatch-{}",
+/// uuid::Uuid::new_v4())` (this module's shape before this fix) ignores
+/// `HOSTNAME` entirely, so the lease owner this test observes would be a
+/// fresh random UUID suffix, not `"pod-dispatch-replica-test-7f9c2"` —
+/// the final assertion fails deterministically, not merely with high
+/// probability.
+#[tokio::test]
+async fn dispatch_worker_lease_owner_is_the_replica_id() {
+    const TEST_HOSTNAME: &str = "pod-dispatch-replica-test-7f9c2";
+    // SAFETY: `HOSTNAME` is read, in this binary, only by
+    // `tasks::lease::replica_id()` (via `DispatchWorker::spawn`); no other
+    // test in this file asserts on the *value* of a dispatch worker's
+    // lease-owner string — every other test only inspects task *state* —
+    // so a concurrently-running test cannot observe a different, wrong
+    // result because of this mutation, even though `cargo test` may run
+    // this file's tests on separate threads within the one shared
+    // process `std::env` belongs to.
+    let _hostname_guard = HostnameGuard(std::env::var("HOSTNAME").ok());
+    unsafe {
+        std::env::set_var("HOSTNAME", TEST_HOSTNAME);
+    }
+
+    let upstream = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/a2a"))
+        .and(MethodIs("message/send"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "id": "upstream-1", "status": { "state": "working" } }
+                }))
+                .set_delay(Duration::from_millis(200)),
+        )
+        .mount(&upstream)
+        .await;
+
+    let (gw, store, broker) =
+        build_gateway_for_dispatch(APPROVE_GUARDRAILS, TaskLimits::default(), None).await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    let task_id = park_task(app.clone(), "worker", "tenant-a").await;
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "tenant-a",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
+
+    // Poll the store directly for the lease rather than waiting on
+    // `upstream` — its delayed response is the whole point: the lease
+    // must already be visible well before that response ever returns.
+    let owner = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(Some(record)) = store.get(&task_id).await {
+                if let Some(owner) = record.lease_owner {
+                    return owner;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for the lease to be claimed");
+
+    assert_eq!(
+        owner,
+        format!("dispatch-{}", replica_id()),
+        "the dispatch worker's lease owner must be derived from replica_id(), not an \
+         independently-minted random identity"
+    );
+
+    wait_for_task_state(&store, &task_id, |s| s == TaskState::Working).await;
+}
+
 /// A2A permits `message/send` to answer with a bare `Message` instead of a
 /// `Task` — no `status`, no task id anywhere `derive_event_from_envelope`/
 /// `extract_upstream_task_id` look. The live data-plane path
@@ -3740,7 +3865,7 @@ async fn failed_transition_does_not_burn_the_dispatched_marker_so_recovery_still
 /// dispatch's own still-live owner and returns, forever — upstream never
 /// receives a second request.
 #[tokio::test]
-async fn second_approved_turn_dispatches_despite_a_lease_still_held_from_the_first() {
+async fn second_approved_turn_dispatches_because_the_first_turns_lease_was_released() {
     let upstream = MockServer::start().await;
     let call_count = Arc::new(AtomicUsize::new(0));
     {
@@ -3794,7 +3919,33 @@ async fn second_approved_turn_dispatches_despite_a_lease_still_held_from_the_fir
     // Step 2: the worker dispatches turn 1; upstream's `input-required`
     // reply sends the task back to `InputRequired` with no park of its
     // own, and (pre-Task-17) a lease nothing will ever release.
+    //
+    // Two waits, not one (fix round 1, Minor 3 — the brief's own suggested
+    // replacement, a bare `wait_for_task_state(.. == InputRequired)` in
+    // place of this, turned out to be vacuous and wrong: the task is
+    // already `InputRequired` from the initial park in step 1, before
+    // turn 1's dispatch has even been swept, so that predicate is already
+    // satisfied at t=0 and the wait returns immediately. Dropping
+    // `wait_for_requests` entirely then lets step 3 race *ahead* of the
+    // sweep that is supposed to claim turn 1's lease: step 3's own
+    // `requiresApproval` re-park can land first and make the row look
+    // still-parked to the very next sweep, which then routes it to
+    // `maybe_expire` instead of `dispatch_approved` and turn 1 is never
+    // dispatched at all — this reliably timed out at step 5 when tried).
+    //
+    // `wait_for_requests(&upstream, 1)` first proves turn 1's own
+    // dispatch has already claimed the lease and moved the task to
+    // `Working` — `dispatch_approved` applies that transition strictly
+    // before its upstream HTTP call, so receipt of that call is proof the
+    // transition already landed — which closes the race above. Only
+    // *then* does waiting for `InputRequired` mean anything: starting
+    // from `Working`, it is no longer vacuous, and it closes the
+    // original Minor 3 concern — `Frame(InputRequired)` is applied only
+    // after that same response *returns*, strictly after upstream
+    // receives it, so step 3 must not fire until this second wait, not
+    // the first, is satisfied.
     wait_for_requests(&upstream, 1).await;
+    wait_for_task_state(&store, &task_id, |s| s == TaskState::InputRequired).await;
 
     // Step 3: the client answers on the same task; `requiresApproval`
     // parks it again.

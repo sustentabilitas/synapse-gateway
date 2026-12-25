@@ -7,11 +7,14 @@
 //! piece that turns the one-shot CAS into "hold this task for as long as
 //! I'm actively working it": [`LeaseGuard::acquire`] claims the lease (with
 //! expiry-aware takeover from a claimant that crashed before releasing —
-//! see [`claim_or_reclaim`]), spawns a background task that renews it every
-//! `ttl / 3` for as long as the guard lives, and — when the guard is
-//! dropped, by any path: a clean return, an early `return`, or a panic
-//! unwind — sends that background task a stop signal that makes it issue
-//! one best-effort `release_lease` call before exiting.
+//! see [`claim_or_reclaim`]), spawns a background task that renews it on
+//! the caller's configured heartbeat cadence (spec §5.7,
+//! `TaskLimits::heartbeat_interval`) — clamped to at most `ttl / 3` as a
+//! safety floor, see [`clamped_heartbeat_interval`] — for as long as the
+//! guard lives, and — when the guard is dropped, by any path: a clean
+//! return, an early `return`, or a panic unwind — sends that background
+//! task a stop signal that makes it issue one best-effort `release_lease`
+//! call before exiting.
 //!
 //! This is the same Drop-guard shape `a2a_proxy.rs`'s `A2aStreamFinalizer`
 //! and `gateway.rs`'s `StreamSideEffects` already use for streaming side
@@ -78,6 +81,17 @@ pub fn replica_id_from(env: &std::collections::HashMap<String, String>) -> Strin
 /// takeover, never an unconditional overwrite. A lease that is merely
 /// unreleased but still live is left alone: `Conflict` is returned as-is,
 /// exactly like the bare CAS, so a live holder is never preempted.
+///
+/// **Assumption (fix round 1, Minor 4):** "expired" here is judged against
+/// *this* replica's own `Utc::now()`, not the lease holder's — the same
+/// assumption `sqlite.rs`'s and `postgres.rs`'s `expired_leases` already
+/// make by binding `Utc::now()` from the application rather than the
+/// database server. A replica with a meaningfully fast clock could
+/// therefore judge a still-live lease expired and take it over (still via
+/// a CAS, so exactly-once is preserved — only the *timing* of who may
+/// attempt it is affected). This is accepted, not fixed, here: the
+/// heartbeat renews at well under a third of `ttl`, which leaves a wide
+/// margin before ordinary clock skew could matter.
 async fn claim_or_reclaim(
     store: &Arc<dyn TaskStore>,
     task_id: &str,
@@ -116,6 +130,15 @@ impl LeaseGuard {
     /// on success, starts the background heartbeat loop and returns a
     /// guard that releases the lease when dropped.
     ///
+    /// `heartbeat_interval` is the caller's configured cadence
+    /// (`TaskLimits::heartbeat_interval`, spec §5.7) — but it is a request,
+    /// not an order: [`clamped_heartbeat_interval`] caps it at `ttl / 3` so
+    /// an operator setting it longer than the lease's own `ttl` can never
+    /// make the lease expire out from under a still-working holder. A zero
+    /// interval (an operator setting `SYNAPSE_TASKS_HEARTBEAT_SECS=0`) is
+    /// treated the same as "unconfigured" and also falls back to the
+    /// `ttl / 3` floor, never a busy-loop.
+    ///
     /// Returns `Err(TaskStoreError::LeaseConflict { held_by: Some(_) })`
     /// when another, still-live owner holds the lease — an ordinary,
     /// expected outcome of racing another replica or worker for the same
@@ -125,6 +148,7 @@ impl LeaseGuard {
         task_id: &str,
         owner: &str,
         ttl: Duration,
+        heartbeat_interval: Duration,
     ) -> Result<Self, TaskStoreError> {
         match claim_or_reclaim(&store, task_id, owner, ttl).await? {
             LeaseClaim::Conflict { held_by } => Err(TaskStoreError::LeaseConflict {
@@ -132,7 +156,14 @@ impl LeaseGuard {
             }),
             LeaseClaim::Acquired { .. } => {
                 let (stop_tx, stop_rx) = oneshot::channel();
-                spawn_heartbeat_loop(store, task_id.to_string(), owner.to_string(), ttl, stop_rx);
+                spawn_heartbeat_loop(
+                    store,
+                    task_id.to_string(),
+                    owner.to_string(),
+                    ttl,
+                    clamped_heartbeat_interval(ttl, heartbeat_interval),
+                    stop_rx,
+                );
                 Ok(Self {
                     task_id: task_id.to_string(),
                     owner: owner.to_string(),
@@ -151,22 +182,40 @@ impl LeaseGuard {
     }
 }
 
+/// Caps `requested` at `ttl / 3` — the safety floor (fix round 1,
+/// Important 3) that keeps an operator-configured
+/// `SYNAPSE_TASKS_HEARTBEAT_SECS` from ever being slower than what is
+/// needed to keep a live holder's lease alive: a heartbeat cadence looser
+/// than a third of `ttl` risks the lease expiring, and being reclaimed out
+/// from under its still-working holder, before the next renewal lands. A
+/// zero `requested` (unconfigured, or explicitly set to `0`) is treated the
+/// same as "use the floor" rather than producing a zero-duration ticker.
+fn clamped_heartbeat_interval(ttl: Duration, requested: Duration) -> Duration {
+    let ceiling = ttl.checked_div(3).filter(|d| !d.is_zero()).unwrap_or(ttl);
+    match requested.is_zero() {
+        true => ceiling,
+        false => requested.min(ceiling),
+    }
+}
+
 /// The heartbeat loop a successful [`LeaseGuard::acquire`] spawns: renews
-/// the lease every `ttl / 3` (so a 30s `ttl` — the production default,
-/// `TaskLimits::lease_ttl` — renews on the same 10s cadence
-/// `TaskLimits::heartbeat_interval` already defaults to) until it is told
-/// to stop, at which point it makes one best-effort `release_lease` call
-/// and exits. A failed heartbeat or release is logged and swallowed —
-/// there is no caller left to report it to by the time this runs detached
-/// from whatever created the guard.
+/// the lease every `heartbeat_interval` (the caller's configured cadence,
+/// already passed through [`clamped_heartbeat_interval`] — so a 30s `ttl`,
+/// the production default `TaskLimits::lease_ttl`, renews on the 10s
+/// cadence `TaskLimits::heartbeat_interval` defaults to, since 10s is
+/// already under that `ttl`'s 10s floor) until it is told to stop, at which
+/// point it makes one best-effort `release_lease` call and exits. A failed
+/// heartbeat or release is logged and swallowed — there is no caller left
+/// to report it to by the time this runs detached from whatever created
+/// the guard.
 fn spawn_heartbeat_loop(
     store: Arc<dyn TaskStore>,
     task_id: String,
     owner: String,
     ttl: Duration,
+    heartbeat_interval: Duration,
     mut stop_rx: oneshot::Receiver<()>,
 ) {
-    let heartbeat_interval = ttl.checked_div(3).filter(|d| !d.is_zero()).unwrap_or(ttl);
     tokio::spawn(async move {
         let mut ticker =
             tokio::time::interval_at(Instant::now() + heartbeat_interval, heartbeat_interval);
@@ -174,26 +223,32 @@ fn spawn_heartbeat_loop(
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    if let Err(e) = store.heartbeat(&task_id, &owner, ttl).await {
-                        tracing::warn!(
-                            target: "synapse::tasks",
-                            task_id = %task_id,
-                            owner = %owner,
-                            error = %e,
-                            "lease heartbeat failed"
-                        );
-                    }
+                    let _ = store
+                        .heartbeat(&task_id, &owner, ttl)
+                        .await
+                        .inspect_err(|e| {
+                            tracing::warn!(
+                                target: "synapse::tasks",
+                                task_id = %task_id,
+                                owner = %owner,
+                                error = %e,
+                                "lease heartbeat failed"
+                            );
+                        });
                 }
                 _ = &mut stop_rx => {
-                    if let Err(e) = store.release_lease(&task_id, &owner).await {
-                        tracing::warn!(
-                            target: "synapse::tasks",
-                            task_id = %task_id,
-                            owner = %owner,
-                            error = %e,
-                            "lease release failed"
-                        );
-                    }
+                    let _ = store
+                        .release_lease(&task_id, &owner)
+                        .await
+                        .inspect_err(|e| {
+                            tracing::warn!(
+                                target: "synapse::tasks",
+                                task_id = %task_id,
+                                owner = %owner,
+                                error = %e,
+                                "lease release failed"
+                            );
+                        });
                     break;
                 }
             }
@@ -203,12 +258,85 @@ fn spawn_heartbeat_loop(
 
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
-        if let Some(tx) = self.stop_tx.take() {
-            // The receiver lives in the detached heartbeat task; a send
-            // error here only means that task already exited (e.g. the
-            // process is shutting down), which is not this Drop's problem
-            // to report.
-            let _ = tx.send(());
+        // The receiver lives in the detached heartbeat task; a send error
+        // here only means that task already exited (e.g. the process is
+        // shutting down), which is not this Drop's problem to report.
+        self.stop_tx.take().map(|tx| tx.send(()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Restores `HOSTNAME` to whatever it was before the guard was built,
+    /// on every exit path (including a panicking assertion) — so a failed
+    /// run of [`replica_id_feeds_the_real_process_environment_into_
+    /// replica_id_from`] never leaks a fake `HOSTNAME` into whichever
+    /// test this crate's lib binary happens to run next.
+    struct HostnameGuard(Option<String>);
+
+    impl Drop for HostnameGuard {
+        fn drop(&mut self) {
+            // SAFETY: see the safety comment at this guard's construction
+            // site below.
+            match self.0.take() {
+                Some(previous) => unsafe { std::env::set_var("HOSTNAME", previous) },
+                None => unsafe { std::env::remove_var("HOSTNAME") },
+            }
         }
+    }
+
+    /// Important 2 (fix round 1): `replica_id_from` — the pure, testable
+    /// half — is exercised against constructed maps elsewhere
+    /// (`tests/a2a_tasks_multireplica.rs`), but nothing previously proved
+    /// that [`replica_id`] itself, the thin wrapper that actually reads
+    /// `HOSTNAME` from the real process environment, feeds that real
+    /// environment into `replica_id_from` rather than some other source
+    /// (e.g. ignoring it and always minting a fresh UUID). A prior
+    /// report's claim that `replica_id` was "fully tested" was wrong;
+    /// this closes that gap.
+    ///
+    /// Pins `HOSTNAME` to a known value for both assertions below rather
+    /// than branching on whatever the ambient environment happens to be:
+    /// on a machine (or CI runner) where `HOSTNAME` is unset, a "fall
+    /// back to a UUID when unset" branch alone cannot distinguish the
+    /// correct implementation from the broken one this test exists to
+    /// catch — a `replica_id()` that ignores the environment entirely
+    /// and always mints a fresh UUID would also produce a parseable
+    /// UUID, passing that branch vacuously. Pinning closes that hole for
+    /// both the "set" and the "unset" case.
+    ///
+    /// RED evidence: a `replica_id()` that did not read `std::env::vars()`
+    /// at all fails the first `assert_eq!` deterministically (its output
+    /// would be a fresh random UUID, not `"replica-id-unit-test-hostname
+    /// -4f1c"`), regardless of what `HOSTNAME` happens to be set to in
+    /// whatever environment this test runs in.
+    #[test]
+    fn replica_id_feeds_the_real_process_environment_into_replica_id_from() {
+        const TEST_HOSTNAME: &str = "replica-id-unit-test-hostname-4f1c";
+        // SAFETY: grepped — no other code in this crate reads or writes
+        // `HOSTNAME`, so a concurrently-running unrelated test cannot
+        // observe, or cause, a different outcome because of this
+        // mutation, even though `cargo test` runs this binary's tests on
+        // separate threads within the one process `std::env` belongs to.
+        let _guard = HostnameGuard(std::env::var("HOSTNAME").ok());
+        unsafe {
+            std::env::set_var("HOSTNAME", TEST_HOSTNAME);
+        }
+        assert_eq!(
+            replica_id(),
+            replica_id_from(&std::env::vars().collect()),
+            "replica_id() must agree with replica_id_from fed the real environment"
+        );
+        assert_eq!(replica_id(), TEST_HOSTNAME);
+
+        unsafe {
+            std::env::remove_var("HOSTNAME");
+        }
+        assert!(
+            uuid::Uuid::parse_str(&replica_id()).is_ok(),
+            "with HOSTNAME unset, replica_id() must fall back to a UUID"
+        );
     }
 }

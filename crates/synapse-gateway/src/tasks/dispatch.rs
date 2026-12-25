@@ -102,7 +102,7 @@ use crate::gateway::{Gateway, RequestCtx};
 use crate::quotas::{QuotaCheck, QuotaSurface, QuotaTarget};
 
 use super::admin::re_park;
-use super::lease::LeaseGuard;
+use super::lease::{replica_id, LeaseGuard};
 use super::machine::{derive_event_from_envelope, TaskBroker, UpstreamEvent};
 use super::rewrite::extract_upstream_task_id;
 use super::state_to_str;
@@ -173,16 +173,23 @@ pub struct DispatchWorker;
 
 impl DispatchWorker {
     /// Spawns the background sweep loop, polling every `sweep_interval`.
-    /// Each instance mints its own lease-owner identity (a random UUID, not
-    /// a fixed string), so running more than one `DispatchWorker` in the
-    /// same process — or across replicas — is exactly the scenario the
-    /// lease CAS is designed to arbitrate, never a configuration error.
+    /// The lease-owner identity is `dispatch-{replica_id()}` (fix round 1,
+    /// Important 1) — the `dispatch-` prefix distinguishes a worker's
+    /// claims from the live-path claims a later round will add, and
+    /// `replica_id()` (spec §5.7: `HOSTNAME`, falling back to a
+    /// process-start UUID) is what makes an abandoned lease traceable to
+    /// the pod that held it. Running more than one `DispatchWorker` in the
+    /// same process would previously have minted distinct random owners
+    /// per instance; it now shares one identity per replica, which is
+    /// still exactly the scenario the lease CAS is designed to arbitrate
+    /// (two claimants, same owner or not, racing the same task), never a
+    /// configuration error.
     pub fn spawn(
         broker: Arc<TaskBroker>,
         clients: DispatchClients,
         sweep_interval: Duration,
     ) -> DispatchHandle {
-        let owner = format!("dispatch-{}", uuid::Uuid::new_v4());
+        let owner = format!("dispatch-{}", replica_id());
         let task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(sweep_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -377,25 +384,33 @@ async fn dispatch_approved(
     }
 
     let lease_ttl = broker.limits().lease_ttl;
-    let _lease =
-        match LeaseGuard::acquire(broker.store_handle(), &record.task_id, owner, lease_ttl).await {
-            Ok(guard) => guard,
-            Err(TaskStoreError::LeaseConflict { .. }) => {
-                // Another worker (this process or a different replica) already
-                // owns this task's dispatch. Not an error — this is the
-                // exactly-once arbiter doing its job.
-                return;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target: "synapse::tasks",
-                    task_id = %record.task_id,
-                    error = %e,
-                    "dispatch: failed to claim lease"
-                );
-                return;
-            }
-        };
+    let heartbeat_interval = broker.limits().heartbeat_interval;
+    let _lease = match LeaseGuard::acquire(
+        broker.store_handle(),
+        &record.task_id,
+        owner,
+        lease_ttl,
+        heartbeat_interval,
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(TaskStoreError::LeaseConflict { .. }) => {
+            // Another worker (this process or a different replica) already
+            // owns this task's dispatch. Not an error — this is the
+            // exactly-once arbiter doing its job.
+            return;
+        }
+        Err(e) => {
+            tracing::warn!(
+                target: "synapse::tasks",
+                task_id = %record.task_id,
+                error = %e,
+                "dispatch: failed to claim lease"
+            );
+            return;
+        }
+    };
 
     // Re-read under the lease: the `list` snapshot that found this row may
     // be stale by now (an admin could have canceled it in the meantime).

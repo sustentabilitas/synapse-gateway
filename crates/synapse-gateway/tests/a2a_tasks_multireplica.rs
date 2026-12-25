@@ -93,12 +93,22 @@ async fn brokering_replica_holds_and_heartbeats_the_lease() {
     store.create(&sample_record(task_id)).await.unwrap();
 
     // Short enough ttl that this test observes real renewals quickly
-    // (heartbeat fires every ttl/3 = 50ms) without waiting out a
-    // production-sized lease.
+    // without waiting out a production-sized lease. The configured
+    // heartbeat interval (the production default, 10s) is far longer than
+    // this ttl, so it is clamped to ttl/3 = 50ms — see
+    // `configured_heartbeat_interval_is_honoured_when_under_the_ttl_floor`
+    // and `overlong_configured_heartbeat_interval_is_clamped_to_the_ttl_
+    // floor` below for tests that pin the clamp itself.
     let ttl = Duration::from_millis(150);
-    let guard = LeaseGuard::acquire(Arc::clone(&store), task_id, "replica-a", ttl)
-        .await
-        .expect("acquire must succeed on an unleased task");
+    let guard = LeaseGuard::acquire(
+        Arc::clone(&store),
+        task_id,
+        "replica-a",
+        ttl,
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("acquire must succeed on an unleased task");
     assert_eq!(guard.owner(), "replica-a");
     assert_eq!(guard.task_id(), task_id);
 
@@ -130,6 +140,112 @@ async fn brokering_replica_holds_and_heartbeats_the_lease() {
     );
 }
 
+/// Important 3 (fix round 1): a configured heartbeat interval well under
+/// the `ttl / 3` safety floor must be honoured as-is, not silently
+/// replaced by the floor.
+///
+/// RED evidence: with `ttl = 900ms` (floor = 300ms) and a configured
+/// interval of 50ms, a fix that ignored the configured interval and
+/// always used `ttl / 3` would see no tick fire within the 260ms sleep
+/// below (the first — and only — floor-cadence tick lands at 300ms), so
+/// `renewed_expires_at` would equal `initial_expires_at` and the
+/// assertion would fail.
+#[tokio::test]
+async fn configured_heartbeat_interval_is_honoured_when_under_the_ttl_floor() {
+    let store = fresh_store().await;
+    let task_id = "multireplica-heartbeat-honoured";
+    store.create(&sample_record(task_id)).await.unwrap();
+
+    let ttl = Duration::from_millis(900);
+    let guard = LeaseGuard::acquire(
+        Arc::clone(&store),
+        task_id,
+        "replica-a",
+        ttl,
+        Duration::from_millis(50),
+    )
+    .await
+    .expect("acquire must succeed on an unleased task");
+
+    let initial_expires_at = store
+        .get(task_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .lease_expires_at
+        .expect("lease_expires_at must be set once acquired");
+
+    tokio::time::sleep(Duration::from_millis(260)).await;
+
+    let renewed_expires_at = store
+        .get(task_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .lease_expires_at
+        .expect("lease must still be held while the guard is alive");
+    assert!(
+        renewed_expires_at > initial_expires_at,
+        "a 50ms configured heartbeat interval must fire well within a 260ms window even though \
+         ttl/3 (300ms) has not yet elapsed: initial={initial_expires_at:?}, \
+         renewed={renewed_expires_at:?}"
+    );
+    drop(guard);
+}
+
+/// Important 3 (fix round 1): a configured heartbeat interval *longer*
+/// than `ttl / 3` must be clamped down to the floor, not obeyed literally
+/// — the safety property that keeps a misconfigured operator setting from
+/// letting a live holder's lease expire.
+///
+/// RED evidence: with `ttl = 150ms` (floor = 50ms) and a configured
+/// interval of 10s, a fix that obeyed the configured interval literally
+/// (no clamp) would see no tick fire within the 260ms sleep below (the
+/// first tick would land at 10s), so `renewed_expires_at` would equal
+/// `initial_expires_at` and the assertion would fail.
+#[tokio::test]
+async fn overlong_configured_heartbeat_interval_is_clamped_to_the_ttl_floor() {
+    let store = fresh_store().await;
+    let task_id = "multireplica-heartbeat-clamped";
+    store.create(&sample_record(task_id)).await.unwrap();
+
+    let ttl = Duration::from_millis(150);
+    let guard = LeaseGuard::acquire(
+        Arc::clone(&store),
+        task_id,
+        "replica-a",
+        ttl,
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("acquire must succeed on an unleased task");
+
+    let initial_expires_at = store
+        .get(task_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .lease_expires_at
+        .expect("lease_expires_at must be set once acquired");
+
+    tokio::time::sleep(Duration::from_millis(260)).await;
+
+    let renewed_expires_at = store
+        .get(task_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .lease_expires_at
+        .expect("lease must still be held while the guard is alive");
+    assert!(
+        renewed_expires_at > initial_expires_at,
+        "a 10s configured heartbeat interval must be clamped to ttl/3 (50ms) rather than obeyed \
+         literally, so it must still fire within a 260ms window: \
+         initial={initial_expires_at:?}, renewed={renewed_expires_at:?}"
+    );
+    drop(guard);
+}
+
 /// RED evidence: an `acquire` that claimed the lease unconditionally
 /// (bypassing the store's CAS, or treating `expected: None` as a
 /// force-claim) would let this second acquire also return `Ok`, instead of
@@ -141,11 +257,25 @@ async fn second_replica_cannot_claim_a_live_lease() {
     store.create(&sample_record(task_id)).await.unwrap();
 
     let ttl = Duration::from_secs(30);
-    let _held_by_replica_a = LeaseGuard::acquire(Arc::clone(&store), task_id, "replica-a", ttl)
-        .await
-        .expect("the first replica's acquire must succeed");
+    let _held_by_replica_a = LeaseGuard::acquire(
+        Arc::clone(&store),
+        task_id,
+        "replica-a",
+        ttl,
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("the first replica's acquire must succeed");
 
-    match LeaseGuard::acquire(Arc::clone(&store), task_id, "replica-b", ttl).await {
+    match LeaseGuard::acquire(
+        Arc::clone(&store),
+        task_id,
+        "replica-b",
+        ttl,
+        Duration::from_secs(10),
+    )
+    .await
+    {
         Err(TaskStoreError::LeaseConflict { held_by }) => {
             assert_eq!(
                 held_by,
@@ -172,9 +302,15 @@ async fn lease_is_released_when_the_stream_ends() {
     store.create(&sample_record(task_id)).await.unwrap();
 
     let ttl = Duration::from_secs(30);
-    let guard = LeaseGuard::acquire(Arc::clone(&store), task_id, "replica-a", ttl)
-        .await
-        .expect("acquire must succeed");
+    let guard = LeaseGuard::acquire(
+        Arc::clone(&store),
+        task_id,
+        "replica-a",
+        ttl,
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("acquire must succeed");
 
     drop(guard); // "the stream ends"
 
