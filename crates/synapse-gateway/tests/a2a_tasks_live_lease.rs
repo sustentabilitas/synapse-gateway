@@ -476,6 +476,63 @@ async fn spawn_streaming_upstream() -> std::net::SocketAddr {
     addr
 }
 
+/// Spawns a real upstream agent (not wiremock — a genuine SSE body is
+/// needed, same reason as [`spawn_streaming_upstream`]) whose `message/
+/// stream`/`tasks/resubscribe` response is a **single** SSE frame reporting
+/// `completed` directly — no intervening `working` frame at all. This is
+/// the exact shape the final fix wave completion brief calls out: `a2a_
+/// proxy.rs`'s `promote_working` (`!self.promoted_to_working`) is `true`
+/// for the first frame of *every* stream, so `LifecycleWork::apply` still
+/// applies `Frame(Working)` before `Frame(Completed)` even when the
+/// upstream only ever sent one frame — two `TaskBroker::apply` calls from
+/// one upstream frame, the second starting from `before.state == Working`,
+/// never `InputRequired`.
+async fn spawn_single_frame_completed_upstream() -> std::net::SocketAddr {
+    use axum::body::Bytes;
+    use axum::routing::post;
+
+    let router = Router::new().route(
+        "/a2a",
+        post(|body: Bytes| async move {
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let method = parsed["method"].as_str().unwrap_or_default();
+            let rpc_id = parsed["id"].clone();
+
+            if method == "message/stream" || method == "tasks/resubscribe" {
+                let payload = json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": { "id": "upstream-single-frame", "status": { "state": "completed" } },
+                });
+                let frame: Result<Bytes, std::convert::Infallible> =
+                    Ok(Bytes::from(format!("data: {payload}\n\n")));
+                return axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(futures::stream::iter(vec![frame])))
+                    .unwrap();
+            }
+
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": { "id": "upstream-create-1", "status": { "state": "working" } },
+            });
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    addr
+}
+
 async fn open_stream(app: axum::Router, agent: &str, task_id: &str) -> axum::response::Response {
     let resp = app
         .oneshot(
@@ -961,52 +1018,49 @@ async fn an_approved_task_driven_to_working_by_a_live_continuation_is_still_disp
     );
 }
 
-/// Critical 1 (whole-branch review). The test above closes the case where
-/// a live continuation drives an approved-but-undispatched task from
-/// `InputRequired` to `Working` — the dispatcher still gets to perform it
-/// later. A continuation can just as easily drive the same task straight to
-/// a **terminal** state instead, and before this fix nothing recorded that
-/// the approval was lost in that case: no event, no metric, no log —
-/// `task_approved` would stand with no `task_dispatched` marker forever,
-/// and no actor (not the dispatcher's sweep, not the reaper, not
-/// `approve_task`, which refuses anything but `InputRequired`) could ever
-/// recover it.
+/// Critical 1 (whole-branch review), **rebuilt** for the final fix wave
+/// completion. The test this replaced
+/// (`approved_task_completed_by_a_live_continuation_records_the_
+/// abandonment`) drove its continuation through plain `message/send` and
+/// got a single upstream response that resolved straight to `completed` —
+/// one `TaskBroker::apply` call, `before.state == InputRequired` by
+/// construction. That shape happened to satisfy the pre-fix guard's
+/// `before.state == TaskState::InputRequired` half, so the test passed
+/// *because of* the very condition the residual Critical says is wrong,
+/// not despite it: real RED evidence (the test failed with that call
+/// removed), but no coverage of the actual escape, which is the
+/// **streaming** route. On that route, `a2a_proxy.rs`'s `promote_working`
+/// (`!self.promoted_to_working`, latched on the first frame of every
+/// stream) makes `LifecycleWork::apply` call `TaskBroker::apply` with
+/// `Frame(Working)` *before* `Frame(terminal)` even for a stream whose one
+/// and only frame is `completed` — so the call that actually loses the
+/// approval starts from `before.state == Working`, which the old guard's
+/// state check silently let through.
 ///
-/// Builds exactly that interleaving, deterministically: approve, then run
-/// a live continuation whose own upstream response resolves the task
-/// directly to `completed` — *before* any `DispatchWorker` is even
-/// spawned, so the dispatcher's sweep never gets a chance to see the
-/// still-undispatched approval before the task goes terminal. No
-/// `DispatchWorker` is spawned anywhere in this test: once the task is
-/// terminal there is nothing left for one to do, which is exactly the
-/// point — the approval is gone for good, and the only question this test
-/// asks is whether that loss is recorded.
+/// This test builds exactly that: approve, then open a `message/stream`
+/// continuation against a real upstream agent
+/// ([`spawn_single_frame_completed_upstream`]) whose entire response is one
+/// SSE frame reporting `completed` directly — never `working` — so no
+/// `task_dispatched` marker is ever appended and the dispatcher sweep never
+/// becomes relevant at all. No `DispatchWorker` runs anywhere in this test:
+/// once the task is terminal there is nothing left for one to do, which is
+/// exactly the point — the only question this test asks is whether the
+/// lost approval is recorded.
 ///
-/// RED evidence: with `TaskBroker::apply`'s call to `record_abandoned_
-/// approval_if_any` removed, this test's task still reaches `Completed`
-/// (the live continuation's own job, unaffected), but none of the three
-/// assertions below hold — no `task_approval_abandoned` event is ever
-/// appended and the `synapse_a2a_task_approval_abandoned_total` metric
-/// never appears in the Prometheus scrape — so this test fails exactly
-/// where the fix's own choke point would have fired. Confirmed by
-/// commenting out that call and observing both assertions fail, before
-/// restoring the fix.
+/// RED evidence: against the guard as it stood before this fix
+/// (`before.state != TaskState::InputRequired || !to.is_terminal()`), this
+/// test fails — the stream's first `apply` call (`Frame(Working)`) finds
+/// `to` non-terminal and returns `false`; its second call (`Frame(
+/// Completed)`) finds `before.state == Working`, not `InputRequired`, and
+/// also returns `false`. No `task_approval_abandoned` event is appended and
+/// the metric never appears in the scrape, even though the task reaches
+/// `Completed` and the approval is genuinely lost. Confirmed by reverting
+/// `record_abandoned_approval_if_any`'s guard to that exact condition and
+/// observing all three assertions below fail, before restoring the fix
+/// (`to.is_terminal()` alone).
 #[tokio::test]
-async fn approved_task_completed_by_a_live_continuation_records_the_abandonment() {
-    let upstream = MockServer::start().await;
-    // The live continuation's own response resolves the task directly to
-    // `completed` — never `working` — so no `task_dispatched` marker is
-    // ever appended and the dispatcher sweep never becomes relevant at all.
-    Mock::given(wiremock::matchers::method("POST"))
-        .and(wiremock::matchers::path("/a2a"))
-        .and(MessageTextContains("continuing"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "result": { "id": "upstream-continue", "status": { "state": "completed" } }
-        })))
-        .mount(&upstream)
-        .await;
+async fn a_single_frame_stream_resolving_straight_to_completed_records_the_abandonment() {
+    let up_addr = spawn_single_frame_completed_upstream().await;
 
     let (gw, store, _broker, _ledger, exporter) = build_gateway(
         TasksMode::Mirror,
@@ -1015,9 +1069,12 @@ async fn approved_task_completed_by_a_live_continuation_records_the_abandonment(
     )
     .await;
     let registry = Arc::new(A2aRegistry::new());
-    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    register_test_agent(&registry, "worker", &format!("http://{up_addr}/a2a"));
     let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
 
+    // `park_task`'s own `message/send` trips the guard before any upstream
+    // call is made, so this never reaches `up_addr` — the mock only ever
+    // sees the streaming continuation below.
     let task_id = park_task(app.clone(), "worker").await;
     let (status, body) = post_admin(
         app.clone(),
@@ -1028,30 +1085,12 @@ async fn approved_task_completed_by_a_live_continuation_records_the_abandonment(
     .await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
 
-    // Deliberately no `DispatchWorker` anywhere in this test: this live
-    // continuation is the only actor that ever touches this task again,
-    // and the row is unleased between the approval above and here — a
-    // clean lease acquisition, not a contention case, exactly as the
-    // brief describes.
-    let (status, body) = post_a2a(
-        app.clone(),
-        "worker",
-        json!({
-            "jsonrpc": "2.0",
-            "id": "req-continue",
-            "method": "message/send",
-            "params": {
-                "message": {
-                    "role": "user",
-                    "taskId": task_id,
-                    "parts": [{ "kind": "text", "text": "continuing" }]
-                }
-            }
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
-    assert_eq!(body["result"]["status"]["state"], "completed", "{body:?}");
+    // Deliberately no `DispatchWorker` anywhere in this test: this
+    // streaming continuation is the only actor that ever touches this task
+    // again, and the row is unleased between the approval above and here —
+    // a clean lease acquisition, not a contention case.
+    let resp = open_stream(app.clone(), "worker", &task_id).await;
+    let _ = resp.into_body().collect().await.unwrap().to_bytes();
 
     wait_for_task_state(&store, &task_id, |s| s == TaskState::Completed).await;
 

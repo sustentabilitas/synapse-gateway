@@ -150,10 +150,15 @@ pub struct ApplyOutcome {
     pub record: TaskRecord,
     pub late_frame: bool,
     /// Critical 1 (whole-branch review): `true` exactly when this call is
-    /// the one that drove the task out of `InputRequired` into a terminal
-    /// state while an operator's `task_approved` decision was still
-    /// undispatched (no newer [`TASK_DISPATCHED_EVENT_TYPE`] marker) — an
-    /// approved action that will now never be performed. Reported per call,
+    /// the one that drove the task into a terminal state while an
+    /// operator's `task_approved` decision was still undispatched (no newer
+    /// [`TASK_DISPATCHED_EVENT_TYPE`] marker) — an approved action that
+    /// will now never be performed. Not limited to a call whose `before`
+    /// state was `InputRequired` itself: a two-hop route through `Working`
+    /// (an ordinary live-continuation stream, see `record_abandoned_
+    /// approval_if_any`'s own docs) loses the same approval on its *second*
+    /// `apply` call, and that call is the one this flag must catch. Reported
+    /// per call,
     /// for the same reason `late_frame` is (see this struct's own docs
     /// above): a caller must be able to tell *its own* call apart from some
     /// other task's event landing in the same window. See `TaskBroker::
@@ -694,17 +699,40 @@ impl TaskBroker {
         }
     }
 
-    /// Critical 1 (whole-branch review): when `before.state` was
-    /// `InputRequired` and the transition this call just committed landed
-    /// on a terminal `to`, checks whether an operator's `task_approved`
-    /// decision was still undispatched (`pending_approval`, the exact
-    /// predicate `dispatch_approved` admits on and `reaper::reap_one`
-    /// defers on) — and, if so, records it as abandoned: a `warn!` naming
-    /// the task, a durable `task_approval_abandoned` event (so an auditor
-    /// reading the log sees *why* `task_approved` stands with no
-    /// `task_dispatched` forever, not silence), and `true` on the returned
-    /// `ApplyOutcome` so the caller can count
-    /// `synapse_a2a_task_approval_abandoned_total` exactly once.
+    /// Critical 1 (whole-branch review, residual fix): when the transition
+    /// this call just committed landed on a terminal `to`, checks whether
+    /// an operator's `task_approved` decision was still undispatched
+    /// (`pending_approval`, the exact predicate `dispatch_approved` admits
+    /// on and `reaper::reap_one` defers on) — and, if so, records it as
+    /// abandoned: a `warn!` naming the task, a durable
+    /// `task_approval_abandoned` event (so an auditor reading the log sees
+    /// *why* `task_approved` stands with no `task_dispatched` forever, not
+    /// silence), and `true` on the returned `ApplyOutcome` so the caller
+    /// can count `synapse_a2a_task_approval_abandoned_total` exactly once.
+    ///
+    /// **Deliberately does not gate on `before.state`.** An earlier
+    /// version of this guard additionally required `before.state ==
+    /// TaskState::InputRequired`, on the reasoning that an abandoned
+    /// approval can only ever be lost from `InputRequired`. That reasoning
+    /// does not hold: `next_state` maps `Frame(to) => Ok(*to)` from *any*
+    /// non-terminal state, so `InputRequired -> Working -> terminal` is an
+    /// ordinary two-`apply` sequence, and `a2a_proxy.rs`'s own
+    /// `promote_working` (`!self.promoted_to_working`, latched `true` on
+    /// the first frame of *every* stream) makes this the route every
+    /// `message/stream`/`tasks/resubscribe` continuation on an approved
+    /// task takes — including a single-frame stream whose one frame is
+    /// `completed`: `LifecycleWork::apply` still applies `Frame(Working)`
+    /// before `Frame(terminal)`, so by the second `apply` call
+    /// `before.state` is `Working`, not `InputRequired`, and the old guard
+    /// missed it. `pending_approval` is already the real predicate — it
+    /// reads the event log, not `TaskRecord::state` (see this module's own
+    /// `reaper.rs` docs, which make exactly this argument for the
+    /// reaper's equivalent check) and returns `None` for a properly-
+    /// dispatched or never-approved task — so dropping the state half of
+    /// the guard introduces no false positives; it only removes a false
+    /// negative. The cost is one event-log read per terminal transition,
+    /// in place of the short-circuit the old `before.state` check gave on
+    /// the overwhelmingly common path.
     ///
     /// **Honouring the approval here is not possible, only recording it
     /// is.** By the time this runs, `to` has already been decided by
@@ -720,12 +748,8 @@ impl TaskBroker {
     /// advisory-lease ruling (`a2a_proxy.rs`'s own docs) already rejected
     /// as worse than the race it prevents. Recording is therefore the only
     /// correct response, not a fallback.
-    ///
-    /// Cheap on the overwhelmingly common path: `before.state !=
-    /// InputRequired` (true for almost every transition this broker ever
-    /// applies) short-circuits before any event-log read.
     async fn record_abandoned_approval_if_any(&self, before: &TaskRecord, to: TaskState) -> bool {
-        if before.state != TaskState::InputRequired || !to.is_terminal() {
+        if !to.is_terminal() {
             return false;
         }
         let Some(resume) = pending_approval(self, &before.task_id, before.last_seq).await else {
