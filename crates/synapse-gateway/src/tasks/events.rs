@@ -811,6 +811,13 @@ mod tests {
         ) -> Result<(), TaskStoreError> {
             Err(TaskStoreError::Backend("unsupported by test double".into()))
         }
+        async fn release_lease(
+            &self,
+            _task_id: &str,
+            _owner: &str,
+        ) -> Result<bool, TaskStoreError> {
+            Err(TaskStoreError::Backend("unsupported by test double".into()))
+        }
         async fn expired_leases(&self, _limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
             Ok(Vec::new())
         }
@@ -1196,6 +1203,9 @@ mod tests {
         ) -> Result<(), TaskStoreError> {
             self.inner.heartbeat(task_id, owner, ttl).await
         }
+        async fn release_lease(&self, task_id: &str, owner: &str) -> Result<bool, TaskStoreError> {
+            self.inner.release_lease(task_id, owner).await
+        }
         async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
             self.inner.expired_leases(limit).await
         }
@@ -1405,6 +1415,9 @@ mod tests {
         ) -> Result<(), TaskStoreError> {
             self.inner.heartbeat(task_id, owner, ttl).await
         }
+        async fn release_lease(&self, task_id: &str, owner: &str) -> Result<bool, TaskStoreError> {
+            self.inner.release_lease(task_id, owner).await
+        }
         async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
             self.inner.expired_leases(limit).await
         }
@@ -1594,6 +1607,9 @@ mod tests {
             ttl: Duration,
         ) -> Result<(), TaskStoreError> {
             self.inner.heartbeat(task_id, owner, ttl).await
+        }
+        async fn release_lease(&self, task_id: &str, owner: &str) -> Result<bool, TaskStoreError> {
+            self.inner.release_lease(task_id, owner).await
         }
         async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
             self.inner.expired_leases(limit).await
@@ -2059,6 +2075,9 @@ mod tests {
             ttl: Duration,
         ) -> Result<(), TaskStoreError> {
             self.inner.heartbeat(task_id, owner, ttl).await
+        }
+        async fn release_lease(&self, task_id: &str, owner: &str) -> Result<bool, TaskStoreError> {
+            self.inner.release_lease(task_id, owner).await
         }
         async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
             self.inner.expired_leases(limit).await

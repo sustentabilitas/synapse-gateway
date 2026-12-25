@@ -7,7 +7,7 @@
 //!
 //! Each guarantee below gets its own `pub async fn`, named exactly as pinned by the
 //! task brief (later tasks refer to these names). `run_conformance_suite` runs all
-//! thirteen — the ten originally pinned, plus `mark_degraded_is_independent_of_
+//! fourteen — the ten originally pinned, plus `mark_degraded_is_independent_of_
 //! terminal_state`, added when Task 5 made `mark_degraded` a load-bearing trait
 //! method (spec §5.13's `degraded` flag), plus `set_upstream_task_id_persists_
 //! and_leaves_state_untouched`, added when Task 7 made `set_upstream_task_id` a
@@ -17,10 +17,13 @@
 //! Task 8 made `set_push_config`/`push_configs`/`delete_push_config` load-bearing
 //! trait methods (spec §5.8: push-notification subscriptions are gateway-owned
 //! state with nothing upstream to fall back to, so a backend that no-ops these
-//! three would silently lose every webhook registration). Per the standing
-//! ruling from Task 2: any task that makes a trait method load-bearing extends
-//! this suite with a case for it — a backend that ships a method as a silent
-//! no-op must fail the suite, not pass it.
+//! three would silently lose every webhook registration), plus
+//! `release_lease_by_holder_unblocks_reclaim`, added when Task 17 made
+//! `release_lease` a load-bearing trait method (the means `LeaseGuard`'s `Drop`
+//! uses to make a task reclaimable the instant a claimant finishes rather than
+//! waiting out `ttl`). Per the standing ruling from Task 2: any task that makes
+//! a trait method load-bearing extends this suite with a case for it — a backend
+//! that ships a method as a silent no-op must fail the suite, not pass it.
 //!
 //! The two concurrency-proving cases (`concurrent_appends_allocate_distinct_seqs`,
 //! `concurrent_reapers_yield_exactly_one_winner`) and the terminal-state race case
@@ -296,6 +299,86 @@ pub async fn concurrent_reapers_yield_exactly_one_winner(store: Arc<dyn TaskStor
         conflicts,
         reapers - 1,
         "the other 7 reapers must observe Conflict"
+    );
+}
+
+/// `release_lease` is the means Task 17's `LeaseGuard` relies on (via its
+/// `Drop`) to make a completed claim's task reclaimable the instant a
+/// claimant finishes, rather than waiting for `ttl` to elapse. Pins the
+/// three guarantees the Task 17 carry file calls for in one case: release by
+/// the holder succeeds and leaves the row claimable again with `expected:
+/// None`; release by a non-holder is a no-op that does not disturb the real
+/// holder's lease; and releasing an already-released lease is not an error.
+pub async fn release_lease_by_holder_unblocks_reclaim(store: Arc<dyn TaskStore>) {
+    let task_id = "conformance-release-lease-by-holder-unblocks-reclaim";
+    store
+        .create(&sample_record(task_id))
+        .await
+        .expect("create task");
+    let ttl = Duration::from_secs(30);
+
+    store
+        .claim_lease(task_id, "worker-a", None, ttl)
+        .await
+        .expect("claim lease");
+
+    // A non-holder's release must be a no-op: the lease is untouched.
+    let released_by_non_holder = store
+        .release_lease(task_id, "worker-b")
+        .await
+        .expect("release_lease call itself must not error");
+    assert!(
+        !released_by_non_holder,
+        "a non-holder's release must not report true"
+    );
+    match store
+        .claim_lease(task_id, "worker-b", None, ttl)
+        .await
+        .expect("claim lease")
+    {
+        LeaseClaim::Conflict { held_by } => assert_eq!(held_by, "worker-a"),
+        LeaseClaim::Acquired { owner, .. } => {
+            panic!("a non-holder's release must not have cleared the lease, got Acquired({owner})")
+        }
+    }
+
+    let released = store
+        .release_lease(task_id, "worker-a")
+        .await
+        .expect("release by the holder must succeed");
+    assert!(released, "release by the holder must report true");
+
+    // Now claimable again with expected: None, with no wait for `ttl`.
+    match store
+        .claim_lease(task_id, "worker-c", None, ttl)
+        .await
+        .expect("claim lease")
+    {
+        LeaseClaim::Acquired { owner, .. } => assert_eq!(owner, "worker-c"),
+        LeaseClaim::Conflict { held_by } => panic!(
+            "expected the released lease to be immediately claimable, got Conflict({held_by})"
+        ),
+    }
+
+    // Releasing an already-released lease (by a prior holder who no longer
+    // holds it) is not an error, and must not disturb worker-c's lease.
+    let released_again = store
+        .release_lease(task_id, "worker-a")
+        .await
+        .expect("release_lease on an already-released lease must not error");
+    assert!(
+        !released_again,
+        "releasing an already-released lease must report false, not true"
+    );
+    let record = store
+        .get(task_id)
+        .await
+        .expect("get task")
+        .expect("task exists");
+    assert_eq!(
+        record.lease_owner.as_deref(),
+        Some("worker-c"),
+        "a stale release must not disturb the current holder's lease"
     );
 }
 
@@ -886,6 +969,7 @@ pub async fn run_conformance_suite(store: Arc<dyn TaskStore>) {
     claim_lease_succeeds_on_matching_owner(Arc::clone(&store)).await;
     claim_lease_fails_on_stale_expectation(Arc::clone(&store)).await;
     concurrent_reapers_yield_exactly_one_winner(Arc::clone(&store)).await;
+    release_lease_by_holder_unblocks_reclaim(Arc::clone(&store)).await;
     transition_out_of_terminal_is_refused(Arc::clone(&store)).await;
     cancel_racing_terminal_frame_leaves_one_terminal_state(Arc::clone(&store)).await;
     mark_degraded_is_independent_of_terminal_state(Arc::clone(&store)).await;

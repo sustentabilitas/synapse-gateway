@@ -217,6 +217,9 @@ impl TaskStore for RaceInjectingStore {
     ) -> Result<(), TaskStoreError> {
         self.inner.heartbeat(task_id, owner, ttl).await
     }
+    async fn release_lease(&self, task_id: &str, owner: &str) -> Result<bool, TaskStoreError> {
+        self.inner.release_lease(task_id, owner).await
+    }
 
     async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
         self.inner.expired_leases(limit).await

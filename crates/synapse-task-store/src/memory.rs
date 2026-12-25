@@ -198,6 +198,19 @@ impl TaskStore for MemoryTaskStore {
         }
     }
 
+    async fn release_lease(&self, task_id: &str, owner: &str) -> Result<bool, TaskStoreError> {
+        let mut tasks = self.tasks.write();
+        let entry = tasks.get_mut(task_id).ok_or(TaskStoreError::NotFound)?;
+        match entry.record.lease_owner.as_deref() == Some(owner) {
+            true => {
+                entry.record.lease_owner = None;
+                entry.record.lease_expires_at = None;
+                Ok(true)
+            }
+            false => Ok(false),
+        }
+    }
+
     async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
         let tasks = self.tasks.read();
         let now = Utc::now();

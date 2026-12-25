@@ -117,6 +117,27 @@ pub trait TaskStore: Send + Sync {
         ttl: Duration,
     ) -> Result<(), TaskStoreError>;
 
+    /// Releases a lease held by `owner`, clearing `lease_owner` and
+    /// `lease_expires_at` so the task becomes claimable again via
+    /// `claim_lease(expected: None)` immediately — not only once `ttl`
+    /// elapses.
+    ///
+    /// This is `LeaseGuard`'s (Task 17, `synapse_gateway::tasks::lease`)
+    /// release-on-`Drop` means: a claimant that finishes normally releases
+    /// here rather than leaving the lease to expire, which is what makes a
+    /// task re-claimable the moment a dispatch completes instead of after a
+    /// full `lease_ttl` wait. `claim_lease`'s own CAS is a disjoint
+    /// mechanism (expiry-aware takeover for a claimant that crashed before
+    /// releasing); this method must never be implemented as an
+    /// unconditional overwrite the way an unchecked `UPDATE` would be.
+    ///
+    /// Returns `Ok(true)` if a lease held by `owner` was actually cleared;
+    /// `Ok(false)` if the task was not currently leased to `owner` —
+    /// including a lease already released, or one a different owner now
+    /// holds. Both are ordinary, expected outcomes of a race, never an
+    /// error: only a missing task itself is `Err(TaskStoreError::NotFound)`.
+    async fn release_lease(&self, task_id: &str, owner: &str) -> Result<bool, TaskStoreError>;
+
     /// List non-terminal tasks whose leases have expired.
     ///
     /// Only tasks whose state is not terminal (`TaskState::is_terminal()` false) are

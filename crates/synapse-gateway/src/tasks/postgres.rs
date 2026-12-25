@@ -423,6 +423,26 @@ impl TaskStore for PostgresTaskStore {
         }
     }
 
+    async fn release_lease(&self, task_id: &str, owner: &str) -> Result<bool, TaskStoreError> {
+        let result = sqlx::query(
+            "UPDATE a2a_tasks SET lease_owner = NULL, lease_expires_at = NULL \
+             WHERE task_id = $1 AND lease_owner = $2",
+        )
+        .bind(task_id)
+        .bind(owner)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        match result.rows_affected() {
+            0 => match self.get(task_id).await? {
+                None => Err(TaskStoreError::NotFound),
+                Some(_) => Ok(false),
+            },
+            _ => Ok(true),
+        }
+    }
+
     async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
         // Non-terminal only: a completed-while-leased task's lease is stale data,
         // not reaper work (see the trait doc on `expired_leases`), and this
