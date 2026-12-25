@@ -115,6 +115,25 @@ pub fn live_owner_id() -> &'static str {
 /// attempt it is affected). This is accepted, not fixed, here: the
 /// heartbeat renews at well under a third of `ttl`, which leaves a wide
 /// margin before ordinary clock skew could matter.
+///
+/// **A second, sharper assumption (Minor 13, whole-branch review):** the
+/// retry CAS below, `claim_lease(expected: Some(&held_by))`, is an
+/// owner-only comparison — every backend's `claim_lease` matches on
+/// `lease_owner` alone, never re-checking `lease_expires_at` at the moment
+/// of the write. So a holder whose own heartbeat lands in the window
+/// between this function's `store.get()` read (which observed the lease as
+/// expired) and this retry's CAS call loses the lease anyway: the CAS still
+/// sees `lease_owner == held_by` and succeeds, overwriting a lease that, by
+/// the time the write actually lands, has already been renewed and is no
+/// longer expired. Exactly-once is still preserved (the loser's own
+/// subsequent writes are no longer under a lease it holds, so `LeaseGuard`'s
+/// heartbeat loop will itself start failing with `LeaseConflict`), but the
+/// *task* it was working on is reassigned to this caller regardless of
+/// whether the original holder was actually dead. Shipping with this
+/// behaviour, for the same reason as the clock-skew assumption above: the
+/// window is the single round trip between the `get` and the `claim_lease`
+/// retry, not a whole `ttl`, so in practice it is rare and self-correcting
+/// (the next heartbeat or sweep sorts out who actually holds the row).
 async fn claim_or_reclaim(
     store: &Arc<dyn TaskStore>,
     task_id: &str,
@@ -371,7 +390,12 @@ mod tests {
         // mutation safe is `ENV_LOCK`, held for this test's entire
         // critical section (see its own docs): at most one `HOSTNAME`-
         // mutating test in this module ever runs at a time.
-        let _env_lock = ENV_LOCK.lock().unwrap();
+        // Minor 15 (whole-branch review): `.unwrap_or_else(|e| e.into_inner())`,
+        // not `.unwrap()` — a panic in one `HOSTNAME`-mutating test while
+        // holding this lock would otherwise poison it for every sibling
+        // test that acquires it afterward, turning one failure into a
+        // whole module of unrelated-looking ones.
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = HostnameGuard(std::env::var("HOSTNAME").ok());
         unsafe {
             std::env::set_var("HOSTNAME", TEST_HOSTNAME);
@@ -437,7 +461,12 @@ mod tests {
     #[test]
     fn live_owner_id_is_cached_once_per_process_not_minted_per_call() {
         const TEST_HOSTNAME: &str = "live-owner-id-unit-test-hostname-9a2e";
-        let _env_lock = ENV_LOCK.lock().unwrap();
+        // Minor 15 (whole-branch review): `.unwrap_or_else(|e| e.into_inner())`,
+        // not `.unwrap()` — a panic in one `HOSTNAME`-mutating test while
+        // holding this lock would otherwise poison it for every sibling
+        // test that acquires it afterward, turning one failure into a
+        // whole module of unrelated-looking ones.
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = HostnameGuard(std::env::var("HOSTNAME").ok());
         unsafe {
             std::env::set_var("HOSTNAME", TEST_HOSTNAME);
