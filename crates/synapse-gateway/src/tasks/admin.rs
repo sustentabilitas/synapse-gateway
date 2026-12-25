@@ -704,13 +704,20 @@ async fn approve_task(
         // Fix round 3: scoped to `edit` (the A2A `message` object the
         // operator actually supplied in this request's own JSON body, at
         // `message` top-level) — not `data`, the full resume/edited
-        // payload the `task_approval_edit_blocked` event below stores at
-        // `details.edited`. An auditor who has followed `approval_event_
-        // seq` to that event must extract `edited.body.params.message`
-        // from it (the exact path this same `insert` just wrote `edit`
-        // into) to reproduce this digest — deliberately that path, not
-        // `data` wholesale: the message is what the operator supplied,
-        // the rest of `data` is the gateway's own unedited bookkeeping
+        // payload. Minor (whole-branch review): which key that payload
+        // lands under depends on which event this edit ends up producing,
+        // and an auditor following `approval_event_seq` must use the right
+        // one for the event they actually landed on:
+        // - if re-screening refuses this edit, the `task_approval_edit_
+        //   blocked` event below stores it at `details.edited`, so the
+        //   path to reproduce this digest is `edited.body.params.message`;
+        // - if it is accepted, `data` becomes the `task_approved` event's
+        //   `details.resume` (admin.rs's `approve_task`, below) instead, so
+        //   the equivalent path there is `resume.body.params.message`.
+        // Either way it is the exact path this same `insert` just wrote
+        // `edit` into — deliberately that path, not `data` wholesale: the
+        // message is what the operator supplied, the rest of `data` is the
+        // gateway's own unedited bookkeeping
         // (identity headers, policy name, timestamps) around it.
         digest = Some(stable_digest(&edit));
 
