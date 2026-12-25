@@ -26,7 +26,17 @@
 //! a load-bearing trait method (it is the reaper's sole read path for finding
 //! abandoned work — a backend that ships it as a no-op, or that forgets the
 //! terminal-state exclusion, would starve the reaper or hand it rows it must
-//! never touch). Per the standing ruling from Task 2: any task that makes
+//! never touch), plus `heartbeat_extends_expiry_for_the_holder_and_fails_for_
+//! others`, added for the whole-branch review's Important 3 — `heartbeat` was
+//! load-bearing (every `LeaseGuard` spawns a background loop that calls it)
+//! from the moment Task 17 introduced it, but had carried no conformance case
+//! of its own since, plus `read_events_cursor_is_exclusive_and_limit_returns_
+//! earliest`, added for that same review's Important 4 — `read_events`'s
+//! cursor (`after_seq` exclusive) and `limit` (earliest N, not latest N)
+//! semantics were pinned only at `(task_id, 0, 10)`, never exercising
+//! either one, though both decide whether `events.rs`'s replay pagination
+//! terminates and whether `dispatch::pending_approval`'s exactly-once
+//! admission reads what it claims to. Per the standing ruling from Task 2: any task that makes
 //! a trait method load-bearing extends this suite with a case for it — a backend
 //! that ships a method as a silent no-op must fail the suite, not pass it.
 //!
@@ -249,6 +259,82 @@ pub async fn claim_lease_fails_on_stale_expectation(store: Arc<dyn TaskStore>) {
             panic!("expected Conflict on a stale expectation, got Acquired({owner})")
         }
     }
+}
+
+/// Important 3 (whole-branch review): `heartbeat` is load-bearing — every
+/// `LeaseGuard` spawns a background loop that calls it on an interval
+/// (`tasks::lease`), and the reaper's entire "an expired lease really means
+/// the holder died" argument rests on a holder's own heartbeat actually
+/// renewing `lease_expires_at`. A backend that shipped `heartbeat` as
+/// `Ok(())` with no write would pass every other case in this suite and
+/// then let a second reaper double-act on every long-running re-attach —
+/// third instance of this class of gap on this branch. Pins the trait doc's
+/// three guarantees directly: a heartbeat by the holder extends
+/// `lease_expires_at`; a heartbeat by a non-holder fails (`LeaseConflict`);
+/// a heartbeat never changes `lease_owner`.
+pub async fn heartbeat_extends_expiry_for_the_holder_and_fails_for_others(
+    store: Arc<dyn TaskStore>,
+) {
+    let task_id = "conformance-heartbeat-extends-expiry-for-the-holder-and-fails-for-others";
+    store
+        .create(&sample_record(task_id))
+        .await
+        .expect("create task");
+
+    let short_ttl = Duration::from_secs(30);
+    let first_expiry = match store
+        .claim_lease(task_id, "worker-a", None, short_ttl)
+        .await
+        .expect("claim lease")
+    {
+        LeaseClaim::Acquired { expires_at, .. } => expires_at,
+        LeaseClaim::Conflict { held_by } => {
+            panic!("expected the first claim to succeed, got Conflict({held_by})")
+        }
+    };
+
+    // A non-holder's heartbeat must fail outright, not silently extend the
+    // real holder's lease nor silently no-op.
+    let err = store
+        .heartbeat(task_id, "worker-b", short_ttl)
+        .await
+        .expect_err("heartbeat from a non-holder must fail");
+    assert!(
+        matches!(err, TaskStoreError::LeaseConflict { .. }),
+        "expected LeaseConflict from a non-holder's heartbeat, got {err:?}"
+    );
+    let after_foreign_heartbeat = store
+        .get(task_id)
+        .await
+        .expect("get task")
+        .expect("task exists");
+    assert_eq!(
+        after_foreign_heartbeat.lease_owner.as_deref(),
+        Some("worker-a"),
+        "a non-holder's failed heartbeat must not change lease_owner"
+    );
+
+    // The holder's own heartbeat, with a strictly longer TTL, must extend
+    // lease_expires_at — and must not change lease_owner.
+    let longer_ttl = Duration::from_secs(600);
+    store
+        .heartbeat(task_id, "worker-a", longer_ttl)
+        .await
+        .expect("heartbeat by the holder must succeed");
+    let after_own_heartbeat = store
+        .get(task_id)
+        .await
+        .expect("get task")
+        .expect("task exists");
+    assert_eq!(
+        after_own_heartbeat.lease_owner.as_deref(),
+        Some("worker-a"),
+        "a heartbeat must never change lease_owner"
+    );
+    assert!(
+        after_own_heartbeat.lease_expires_at.expect("still leased") > first_expiry,
+        "a heartbeat by the holder must extend lease_expires_at, not leave it unchanged"
+    );
 }
 
 /// 8 reapers race to claim an unleased task's lease with `expected: None`, all
@@ -725,6 +811,58 @@ pub async fn appended_event_is_immediately_readable(store: Arc<dyn TaskStore>) {
     }
 }
 
+/// Important 4 (whole-branch review): `read_events`'s cursor and `limit`
+/// semantics are load-bearing but were pinned only as `read_events(task_id,
+/// 0, 10)` — never exercising a non-zero `after_seq` or a `limit` smaller
+/// than the log. `events.rs`'s own `replay_then_tail` pagination advances
+/// its cursor with `state.last_seq` — the seq of the event it *just*
+/// delivered — which only terminates if `after_seq` is **exclusive**: an
+/// inclusive cursor would re-deliver that same event forever, and combined
+/// with a latest-N `limit` (rather than earliest-N) could make the loop
+/// never converge. `dispatch::pending_approval`'s exactly-once admission
+/// reads the **tail** of the log the same way, and only means what it
+/// claims if `limit` returns the earliest N events *above* the cursor, not
+/// the latest N overall. All three in-tree backends already agree on both;
+/// this is a third-party-backend contract hole, which is exactly what this
+/// suite exists to close.
+pub async fn read_events_cursor_is_exclusive_and_limit_returns_earliest(store: Arc<dyn TaskStore>) {
+    let task_id = "conformance-read-events-cursor-is-exclusive-and-limit-returns-earliest";
+    store
+        .create(&sample_record(task_id))
+        .await
+        .expect("create task");
+
+    let mut seqs = Vec::new();
+    for event_type in ["event-0", "event-1", "event-2", "event-3", "event-4"] {
+        let seq = store
+            .append_event(task_id, &sample_event(event_type))
+            .await
+            .expect("append event");
+        seqs.push(seq);
+    }
+
+    // after_seq is exclusive: reading from the third event's own seq must
+    // not return that event again, only the ones strictly after it.
+    let after_third = store
+        .read_events(task_id, seqs[2], 10)
+        .await
+        .expect("read events");
+    assert_eq!(
+        after_third.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        seqs[3..].to_vec(),
+        "after_seq must be an exclusive cursor: the event at after_seq itself must not be \
+         re-returned, and every later event must be, in order"
+    );
+
+    // limit returns the earliest N events above the cursor, not the latest N.
+    let earliest_two = store.read_events(task_id, 0, 2).await.expect("read events");
+    assert_eq!(
+        earliest_two.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        seqs[0..2].to_vec(),
+        "limit must return the earliest N events above the cursor, not the latest N"
+    );
+}
+
 // --- Guarantee 5: parking a request and moving to InputRequired are one indivisible
 // operation; taking a parked request consumes it exactly once. ---
 
@@ -1081,6 +1219,7 @@ pub async fn run_conformance_suite(store: Arc<dyn TaskStore>) {
     concurrent_appends_allocate_distinct_seqs(Arc::clone(&store)).await;
     claim_lease_succeeds_on_matching_owner(Arc::clone(&store)).await;
     claim_lease_fails_on_stale_expectation(Arc::clone(&store)).await;
+    heartbeat_extends_expiry_for_the_holder_and_fails_for_others(Arc::clone(&store)).await;
     concurrent_reapers_yield_exactly_one_winner(Arc::clone(&store)).await;
     release_lease_by_holder_unblocks_reclaim(Arc::clone(&store)).await;
     expired_leases_lists_only_non_terminal_expired_leases_respecting_limit(Arc::clone(&store))
@@ -1090,6 +1229,7 @@ pub async fn run_conformance_suite(store: Arc<dyn TaskStore>) {
     mark_degraded_is_independent_of_terminal_state(Arc::clone(&store)).await;
     set_upstream_task_id_persists_and_leaves_state_untouched(Arc::clone(&store)).await;
     appended_event_is_immediately_readable(Arc::clone(&store)).await;
+    read_events_cursor_is_exclusive_and_limit_returns_earliest(Arc::clone(&store)).await;
     park_and_transition_are_atomic(Arc::clone(&store)).await;
     take_parked_is_single_shot(Arc::clone(&store)).await;
     list_isolates_by_tenant_agent_and_state(Arc::clone(&store)).await;
