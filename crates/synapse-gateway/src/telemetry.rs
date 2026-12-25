@@ -150,6 +150,15 @@ pub struct GatewayMetrics {
     /// a typo: the name is brief-mandated (spec §5.7) as written, so it is
     /// kept exactly as specified rather than "fixed" to match its sibling.
     a2a_lease_expirations: Counter<u64>,
+    /// Critical 1 (whole-branch review): a task left `InputRequired` with an
+    /// operator-approved, still-undispatched `task_approved` event was
+    /// driven to a terminal state by some writer other than the dispatcher
+    /// (overwhelmingly, the live path completing the continuation the
+    /// approval itself invited) before the dispatcher's own sweep ever
+    /// claimed it — `TaskBroker::apply`'s `record_abandoned_approval_if_any`
+    /// is the one choke point that detects this, for every writer. For
+    /// `synapse_a2a_task_approval_abandoned_total`.
+    a2a_task_approval_abandoned: Counter<u64>,
     /// One push-notification delivery's terminal outcome (`success`,
     /// `blocked`, `exhausted`, `dropped`), for
     /// `synapse_a2a_push_attempts_total{outcome}` (`tasks/push.rs`, Task 9).
@@ -254,6 +263,9 @@ impl GatewayMetrics {
                 .build(),
             a2a_lease_expirations: meter
                 .u64_counter("synapse_a2a_lease_expirations_total")
+                .build(),
+            a2a_task_approval_abandoned: meter
+                .u64_counter("synapse_a2a_task_approval_abandoned_total")
                 .build(),
             a2a_push_attempts: meter.u64_counter("synapse_a2a_push_attempts_total").build(),
             active_tasks_by_agent: parking_lot::Mutex::new(HashMap::new()),
@@ -588,6 +600,13 @@ impl GatewayMetrics {
     /// `synapse_a2a_lease_expirations_total`.
     pub fn lease_expiration(&self) {
         self.a2a_lease_expirations.add(1, &[]);
+    }
+
+    /// Critical 1 (whole-branch review): an approved action was never
+    /// dispatched before its task reached a terminal state, for
+    /// `synapse_a2a_task_approval_abandoned_total`.
+    pub fn task_approval_abandoned(&self) {
+        self.a2a_task_approval_abandoned.add(1, &[]);
     }
 
     /// One push-notification delivery's terminal outcome — `"success"`,

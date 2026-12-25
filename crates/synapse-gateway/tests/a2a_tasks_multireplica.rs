@@ -507,6 +507,7 @@ mod reaper_tests {
     use synapse::tasks::reaper::{Reaper, ReaperClients};
     use synapse::telemetry::{scrape, test_metrics};
     use synapse_a2a::{A2aRegistration, A2aRegistry};
+    use synapse_task_store::{ParkedRequest, TaskListFilter};
     use wiremock::{Match, Mock, MockServer, Request as WireRequest, ResponseTemplate};
 
     /// Matches a mocked upstream call whose JSON-RPC `method` field equals
@@ -1128,6 +1129,134 @@ mod reaper_tests {
         );
     }
 
+    /// Builds a leased-and-expired task sitting at `InputRequired` with a
+    /// genuinely **parked**, still-undecided request (`parked == Some`) —
+    /// Important 6's own shape (whole-branch review), reachable whenever a
+    /// concurrent stream held the `live-` lease for the request it was
+    /// about to park (or had just parked) and that replica died before
+    /// releasing it. `TaskBroker::park` itself needs no lease — the park
+    /// call is a plain store write — so this fixture claims one separately,
+    /// exactly like `seed_abandoned_input_required_task` does, to simulate
+    /// the stream's own now-dead claim. No `upstream_task_id` is ever set:
+    /// a request parked before dispatch never reached upstream.
+    async fn seed_abandoned_parked_task(
+        broker: &TaskBroker,
+        store: &Arc<dyn TaskStore>,
+        agent_id: &str,
+    ) -> String {
+        let task_id = broker
+            .create(NewTask {
+                agent_id: agent_id.to_string(),
+                tenant: "reaper-tenant".into(),
+                workspace: None,
+                user: None,
+                context_id: None,
+            })
+            .await
+            .expect("create task")
+            .task_id;
+        broker
+            .park(
+                &task_id,
+                &ParkedRequest {
+                    request_id: "req-parked".into(),
+                    data: json!({ "body": { "jsonrpc": "2.0", "method": "message/send" } }),
+                },
+            )
+            .await
+            .expect("park");
+        store
+            .claim_lease(&task_id, "dead-owner", None, Duration::ZERO)
+            .await
+            .expect("claim an instantly-expired lease, simulating a dead claimant");
+        task_id
+    }
+
+    /// Important 6 (whole-branch review): `reaper.rs`'s `pending_approval`
+    /// guard answers "was this *already approved* and not yet dispatched?"
+    /// — it says nothing about a row still **awaiting** that decision in
+    /// the first place. Before this fix, a parked, still-undecided row
+    /// with an expired lease fell straight through to `fail_with_lease_
+    /// expired` (`streaming_agent` is always `None` here: no
+    /// `upstream_task_id` was ever learned), transitioning it to `Failed`
+    /// with `failure_reason = "lease_expired"` — and `admin::approve_task`/
+    /// `reject_task` both refuse anything but `InputRequired`, so the
+    /// operator's still-pending decision became permanently
+    /// un-actionable. The correct action is the same one `pending_approval`
+    /// already takes for an approved-but-undispatched row: release the
+    /// lease and leave the row exactly as it was for a human to decide.
+    ///
+    /// RED evidence: with the `still_parked` check in `reap_one` removed,
+    /// this test's row is reaped — `after.state` reads `Failed` with
+    /// `failure_reason: Some("lease_expired")`, and a later `take_parked`
+    /// on it would return `None` — rather than staying `InputRequired`
+    /// with the parked request intact. Confirmed by commenting out that
+    /// check and observing exactly that failure before restoring the fix.
+    #[tokio::test]
+    async fn reaper_defers_a_parked_task_still_awaiting_a_decision() {
+        let upstream = MockServer::start().await;
+        let store: Arc<dyn TaskStore> = Arc::new(
+            SqliteTaskStore::connect("sqlite::memory:")
+                .await
+                .expect("connect"),
+        );
+        let broker = Arc::new(TaskBroker::new(
+            store.clone(),
+            TasksMode::Broker,
+            TaskLimits::default(),
+        ));
+        let registry = Arc::new(A2aRegistry::new());
+        register_test_agent(
+            &registry,
+            "worker",
+            &format!("{}/a2a", upstream.uri()),
+            false,
+        );
+
+        let task_id = seed_abandoned_parked_task(&broker, &store, "worker").await;
+
+        let clients = ReaperClients {
+            registry: registry.clone(),
+            http: reqwest::Client::new(),
+            metrics: Arc::new(GatewayMetrics::default()),
+        };
+        let _handle = Reaper::spawn(broker.clone(), clients, Duration::from_millis(20));
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let after = store
+            .get(&task_id)
+            .await
+            .unwrap()
+            .expect("task must still exist");
+        assert_eq!(
+            after.state,
+            TaskState::InputRequired,
+            "a row still awaiting a human decision must be left exactly as it was, not reaped: \
+             {after:?}"
+        );
+        assert!(after.failure_reason.is_none(), "{after:?}");
+        assert!(
+            upstream.received_requests().await.unwrap().is_empty(),
+            "a parked, undecided row has nothing in flight to re-attach to and must never reach \
+             the upstream agent"
+        );
+
+        let rows = broker
+            .list(&TaskListFilter {
+                task_id: Some(task_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect("list");
+        let parked = rows
+            .into_iter()
+            .next()
+            .and_then(|row| row.parked)
+            .expect("the parked request must survive the reaper untouched");
+        assert_eq!(parked.request_id, "req-parked", "{parked:?}");
+    }
+
     /// Important 3 (Task 18 fix round 1): pins the accepted-duplication
     /// decision documented at `reaper.rs`'s module docs and at
     /// `apply_one_frame`'s `append_then_forward` call site.
@@ -1514,11 +1643,20 @@ mod reaper_tests {
             });
             format!("data: {envelope}\n\n").into_bytes()
         };
-        // Two frames, both well inside the 100ms budget below (sweep
-        // interval 200ms), followed by silence held open far longer than
-        // any budget this test configures — long enough that, absent the
-        // idle-timeout fix, this test would hang rather than merely run
-        // slowly; see the RED-evidence note above.
+        // Two frames, both well inside the 300ms budget below (sweep
+        // interval 600ms — Important 11, whole-branch review: widened from
+        // a 100ms budget/200ms interval so the 20ms gap between frames
+        // leaves comfortable margin against CI scheduling jitter, matching
+        // this file's sibling test `reaper_slow_but_progressing_reattach_
+        // is_not_reaped`'s own 120ms-gaps-against-300ms-budget ratio
+        // instead of a tighter one; a frame arriving late enough to blow
+        // through too tight a budget would still land this test on
+        // `Failed`/`lease_expired`, but for the wrong reason — the
+        // idle-timeout firing on CI slowness, not on the 3600s silence
+        // this test means to exercise), followed by silence held open far
+        // longer than any budget this test configures — long enough that,
+        // absent the idle-timeout fix, this test would hang rather than
+        // merely run slowly; see the RED-evidence note above.
         let steps: Vec<(Duration, Vec<u8>)> = vec![
             (Duration::ZERO, frame(1, "working")),
             (Duration::from_millis(20), frame(2, "working")),
@@ -1584,14 +1722,14 @@ mod reaper_tests {
 
         let clients = ReaperClients {
             registry: registry.clone(),
-            // No client-level timeout: only `reattach_budget` (100ms,
-            // derived from the 200ms sweep interval below) can cut this
+            // No client-level timeout: only `reattach_budget` (300ms,
+            // derived from the 600ms sweep interval below) can cut this
             // attempt short, and here it must — the silence after the
             // second frame is held open for 3600s, far past the budget.
             http: reqwest::Client::new(),
             metrics: Arc::new(GatewayMetrics::default()),
         };
-        let _handle = Reaper::spawn(broker.clone(), clients, Duration::from_millis(200));
+        let _handle = Reaper::spawn(broker.clone(), clients, Duration::from_millis(600));
 
         let after = wait_for_task_state(&store, &task_id, TaskState::is_terminal).await;
         assert_eq!(

@@ -961,6 +961,127 @@ async fn an_approved_task_driven_to_working_by_a_live_continuation_is_still_disp
     );
 }
 
+/// Critical 1 (whole-branch review). The test above closes the case where
+/// a live continuation drives an approved-but-undispatched task from
+/// `InputRequired` to `Working` — the dispatcher still gets to perform it
+/// later. A continuation can just as easily drive the same task straight to
+/// a **terminal** state instead, and before this fix nothing recorded that
+/// the approval was lost in that case: no event, no metric, no log —
+/// `task_approved` would stand with no `task_dispatched` marker forever,
+/// and no actor (not the dispatcher's sweep, not the reaper, not
+/// `approve_task`, which refuses anything but `InputRequired`) could ever
+/// recover it.
+///
+/// Builds exactly that interleaving, deterministically: approve, then run
+/// a live continuation whose own upstream response resolves the task
+/// directly to `completed` — *before* any `DispatchWorker` is even
+/// spawned, so the dispatcher's sweep never gets a chance to see the
+/// still-undispatched approval before the task goes terminal. No
+/// `DispatchWorker` is spawned anywhere in this test: once the task is
+/// terminal there is nothing left for one to do, which is exactly the
+/// point — the approval is gone for good, and the only question this test
+/// asks is whether that loss is recorded.
+///
+/// RED evidence: with `TaskBroker::apply`'s call to `record_abandoned_
+/// approval_if_any` removed, this test's task still reaches `Completed`
+/// (the live continuation's own job, unaffected), but none of the three
+/// assertions below hold — no `task_approval_abandoned` event is ever
+/// appended and the `synapse_a2a_task_approval_abandoned_total` metric
+/// never appears in the Prometheus scrape — so this test fails exactly
+/// where the fix's own choke point would have fired. Confirmed by
+/// commenting out that call and observing both assertions fail, before
+/// restoring the fix.
+#[tokio::test]
+async fn approved_task_completed_by_a_live_continuation_records_the_abandonment() {
+    let upstream = MockServer::start().await;
+    // The live continuation's own response resolves the task directly to
+    // `completed` — never `working` — so no `task_dispatched` marker is
+    // ever appended and the dispatcher sweep never becomes relevant at all.
+    Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/a2a"))
+        .and(MessageTextContains("continuing"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": { "id": "upstream-continue", "status": { "state": "completed" } }
+        })))
+        .mount(&upstream)
+        .await;
+
+    let (gw, store, _broker, _ledger, exporter) = build_gateway(
+        TasksMode::Mirror,
+        TaskLimits::default(),
+        Some(APPROVE_GUARDRAILS),
+    )
+    .await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    let task_id = park_task(app.clone(), "worker").await;
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "default-org",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    // Deliberately no `DispatchWorker` anywhere in this test: this live
+    // continuation is the only actor that ever touches this task again,
+    // and the row is unleased between the approval above and here — a
+    // clean lease acquisition, not a contention case, exactly as the
+    // brief describes.
+    let (status, body) = post_a2a(
+        app.clone(),
+        "worker",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-continue",
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "role": "user",
+                    "taskId": task_id,
+                    "parts": [{ "kind": "text", "text": "continuing" }]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body["result"]["status"]["state"], "completed", "{body:?}");
+
+    wait_for_task_state(&store, &task_id, |s| s == TaskState::Completed).await;
+
+    let events = store.read_events(&task_id, 0, 100).await.unwrap();
+    assert!(
+        events.iter().any(|e| e.event_type == "task_approved"),
+        "the original approval event must still stand, undispatched: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| e.event_type == "task_dispatched"),
+        "no task_dispatched marker must ever have been appended — the approval was never \
+         honoured, only recorded as lost: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_type == "task_approval_abandoned"),
+        "the loss of the approval must be recorded as an auditable event, not left silent: \
+         {events:?}"
+    );
+
+    let prom = scrape(&exporter);
+    assert!(
+        prom.lines().any(|l| {
+            l.starts_with("synapse_a2a_task_approval_abandoned_total") && !l.starts_with('#')
+        }),
+        "the abandonment must also be observable as a metric, not only an event: {prom}"
+    );
+}
+
 /// Important 1 (Task 17 fix round 1): `apply_on_response` alone is not,
 /// contrary to a prior round's report, "the exact 'does this call drive
 /// the state machine' predicate" — it governs only the *unary* apply. On

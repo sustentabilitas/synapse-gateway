@@ -144,7 +144,13 @@ pub struct TaskLimits {
     pub tail_poll_interval: Duration,
     /// `SYNAPSE_TASKS_MAX_EVENTS_PER_TASK` (default 10_000) — event-log cap.
     pub max_events_per_task: u32,
-    /// `SYNAPSE_TASKS_EVENT_RETENTION_SECS` (default 604_800s) — event sweep.
+    /// `SYNAPSE_TASKS_EVENT_RETENTION_SECS` (default 604_800s). Minor 18 /
+    /// Important 8 (whole-branch review): parsed since Task 4 but read by
+    /// nothing until now — `tasks::dispatch::sweep_once` uses it to bound
+    /// the `Working`-state sweep's population (`TaskListFilter::since`),
+    /// excluding a `Working` task older than this from being re-listed
+    /// forever. Not a retention sweeper: nothing here deletes or archives
+    /// anything: a stale row simply stops being swept, it is not removed.
     pub event_retention: Duration,
     /// `SYNAPSE_TASKS_APPROVAL_TTL_SECS` (default 86_400s) — pending-approval deadline.
     pub approval_ttl: Duration,

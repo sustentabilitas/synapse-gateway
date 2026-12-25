@@ -103,7 +103,10 @@ use crate::quotas::{QuotaCheck, QuotaSurface, QuotaTarget};
 
 use super::admin::re_park;
 use super::lease::{replica_id, LeaseGuard};
-use super::machine::{derive_event_from_envelope, TaskBroker, UpstreamEvent};
+use super::machine::{
+    derive_event_from_envelope, pending_approval, TaskBroker, UpstreamEvent,
+    TASK_DISPATCHED_EVENT_TYPE,
+};
 use super::rewrite::extract_upstream_task_id;
 use super::state_to_str;
 
@@ -111,16 +114,6 @@ use super::state_to_str;
 /// response — see the module docs on why this is distinct from
 /// `events::FRAME_EVENT_TYPE`.
 const DISPATCH_RESULT_EVENT_TYPE: &str = "dispatch_result";
-
-/// `event_type` for the durable "this approval was acted on" marker (fix
-/// round 1, Important 2 / Ruling D). Appended once the
-/// `InputRequired -> Working` transition this worker owns has actually
-/// committed — not merely attempted — and strictly before the live
-/// upstream call (fix round 2, Important 1: appending it any earlier risks
-/// burning the marker for a transition that then fails, which permanently
-/// defeats `pending_approval`'s seq filter for that task) — see
-/// [`dispatch_approved`] and [`pending_approval`].
-const TASK_DISPATCHED_EVENT_TYPE: &str = "task_dispatched";
 
 /// How many tasks [`sweep_once`] pages through per call to `TaskBroker::list`.
 /// `synapse_task_store::MAX_TASK_LIST_LIMIT` — every backend caps a single
@@ -236,10 +229,40 @@ impl DispatchWorker {
 /// what may dispatch. (`TaskListFilter::tenant: None` on both sweeps below —
 /// a plain passthrough query, not tenant-scoped the way the admin routes
 /// are, since this worker is not acting on behalf of any one caller.)
+///
+/// **Important 8 (whole-branch review): the `Working` sweep's population is
+/// bounded by `TaskLimits::event_retention`, the `InputRequired` sweep's is
+/// not.** A task that goes `Working` and is never continued — or whose
+/// stream ends cleanly without a terminal frame, releasing its lease via
+/// `A2aStreamFinalizer`'s `Drop` rather than leaving it to expire — stays
+/// `Working` forever: `expired_leases` requires `lease_expires_at IS NOT
+/// NULL`, so the reaper can never see it, and nothing else ever moves it.
+/// Before this fix, every such row was listed and admission-filtered
+/// (`pending_approval`, one event-log read) on every tick, forever, with no
+/// lever to reach for. A full retention sweeper — actually deleting or
+/// archiving stale rows — is not required and not implemented; this instead
+/// gives `event_retention` (parsed since Task 4, never read until now) a
+/// real consumer: a `Working` row older than it is presumed abandoned for
+/// this sweep's purposes and simply stops being looked at, bounding the
+/// population this sweep ever re-examines to at most one retention
+/// window's worth. `InputRequired` is deliberately left unbounded: every
+/// row there is already bounded by a *correctness* mechanism instead of a
+/// cost one — `maybe_expire`'s `approval_ttl` (default 24h, far inside the
+/// default 7-day retention) for a still-parked row, and prompt dispatch for
+/// an approved-but-undispatched one — so narrowing its population further
+/// would risk silently excluding a row this sweep still has a genuine job
+/// to do on.
 async fn sweep_once(broker: &TaskBroker, clients: &DispatchClients, owner: &str) {
-    for state in [TaskState::InputRequired, TaskState::Working] {
-        sweep_state(broker, clients, owner, state).await;
-    }
+    sweep_state(broker, clients, owner, TaskState::InputRequired, None).await;
+    let retention = chrono::Duration::from_std(broker.limits().event_retention).unwrap_or_default();
+    sweep_state(
+        broker,
+        clients,
+        owner,
+        TaskState::Working,
+        Some(Utc::now() - retention),
+    )
+    .await;
 }
 
 /// One state's worth of [`sweep_once`]: keyset-paginated exactly like the
@@ -271,11 +294,13 @@ async fn sweep_state(
     clients: &DispatchClients,
     owner: &str,
     state: TaskState,
+    since: Option<chrono::DateTime<Utc>>,
 ) {
     let mut after_task_id = None;
     loop {
         let filter = TaskListFilter {
             state: Some(state),
+            since,
             after_task_id: after_task_id.clone(),
             limit: LIST_PAGE_SIZE,
             ..Default::default()
@@ -613,67 +638,6 @@ async fn dispatch_approved(
     perform_dispatch(broker, clients, record, &resume).await;
 }
 
-/// Finds the most recently appended `task_approved` event's `details.resume`
-/// payload — the finalized (possibly operator-edited) body Task 15's
-/// `approve_task` recorded — but only when it has not already been acted on
-/// (fix round 1, Important 2 / Ruling D): eligible only when that event's
-/// own seq exceeds the latest [`TASK_DISPATCHED_EVENT_TYPE`] marker's seq,
-/// or no such marker exists yet. Without this, once Task 17 makes leases
-/// reclaimable, a task that returns to `InputRequired` after a dispatch
-/// would still carry its old `task_approved` event and this function would
-/// hand the same payload back, re-dispatching an already-performed action.
-///
-/// Reads the **tail** of the log — `read_events(task_id, last_seq.
-/// saturating_sub(limit), limit)` — anchored on the caller's own
-/// `last_seq`, rather than the head (fix round 2, Minor 3; `last_seq` is
-/// the caller's responsibility to supply fresh, see the two call sites in
-/// [`dispatch_approved`]). The log is not actually bounded by
-/// `TaskLimits::max_events_per_task` the way this function used to claim:
-/// that cap is enforced only at `EventLog::append_then_forward` (frame
-/// appends) — broker-direct appends (`push.rs`'s `push_delivery_*`,
-/// `admin.rs`'s `task_approved`, and this module's own `task_dispatched`/
-/// `dispatch_result`) bypass it, so the log can exceed the cap. A
-/// head-anchored window would then exclude the newest events, which now
-/// matters for more than "which payload to resume": since this read also
-/// decides exactly-once (the paragraph above), a boundary falling between
-/// an adjacent `task_approved` and its marker would make a genuine,
-/// already-acted-on-or-not approval misread. Reading the tail makes both
-/// problems moot. [`dispatch_approved`] calls this twice — once as a
-/// pre-claim admission filter, once as a post-claim re-read — each call
-/// still costing exactly this one read, never an extra query beyond it.
-///
-/// `pub(super)` (Task 18 fix round 1, Critical): `tasks::reaper` re-reads
-/// this same predicate under its own claim before deciding whether a
-/// lease-expired row is actually abandoned, or is instead a human-approved
-/// action still waiting for this module's own sweep to dispatch it. This is
-/// the exact exactly-once admission test the dispatcher already trusts for
-/// that question — exposing it is cheaper and safer than a second,
-/// independently-maintained copy of "is there an undispatched approval"
-/// living in `reaper.rs`.
-pub(super) async fn pending_approval(
-    broker: &TaskBroker,
-    task_id: &str,
-    last_seq: u64,
-) -> Option<Value> {
-    let limit = u64::from(broker.limits().max_events_per_task);
-    let after_seq = last_seq.saturating_sub(limit);
-    let events = broker
-        .read_events(task_id, after_seq, limit as usize)
-        .await
-        .ok()?;
-    let latest_dispatched_seq = events
-        .iter()
-        .rev()
-        .find(|e| e.event_type == TASK_DISPATCHED_EVENT_TYPE)
-        .map(|e| e.seq);
-    events
-        .into_iter()
-        .rev()
-        .find(|e| e.event_type == "task_approved")
-        .filter(|e| latest_dispatched_seq.is_none_or(|dispatched| e.seq > dispatched))
-        .and_then(|e| e.details.get("resume").cloned())
-}
-
 /// Resolves the agent, re-acquires quota, and makes the one live upstream
 /// call — the heart of this module. Every early return below leaves the
 /// task at `Working` only via an explicit [`apply_and_record`] call to a
@@ -748,6 +712,14 @@ async fn perform_dispatch(
         }
     };
 
+    // Minor 17 (whole-branch review): these three early returns, unlike
+    // their siblings below (lines after the actual upstream call), do not
+    // call `quota_lease.record_usage(0, 0.0)` before returning — none of
+    // them ever reached the network, so there is nothing to record beyond
+    // the zero `record_usage` already implies. Harmless either way:
+    // `QuotaLease::drop` calls `record_usage(0, 0.0)` itself whenever
+    // `recorded` is still `false`, so `quota_lease` going out of scope here
+    // covers it regardless.
     let Some(body) = resume.get("body").cloned() else {
         apply_and_record(broker, clients, record, UpstreamEvent::UpstreamUnavailable).await;
         return;
@@ -1036,6 +1008,9 @@ async fn apply_and_record(
         .flatten()
         .map(|r| r.state);
     let outcome = broker.apply(&record.task_id, event).await.ok()?;
+    if outcome.approval_abandoned {
+        clients.gateway.metrics().task_approval_abandoned();
+    }
     if outcome.late_frame {
         return None;
     }

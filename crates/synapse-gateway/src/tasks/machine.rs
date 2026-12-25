@@ -149,7 +149,32 @@ pub fn next_state(from: TaskState, ev: &UpstreamEvent) -> Result<TaskState, Tran
 pub struct ApplyOutcome {
     pub record: TaskRecord,
     pub late_frame: bool,
+    /// Critical 1 (whole-branch review): `true` exactly when this call is
+    /// the one that drove the task out of `InputRequired` into a terminal
+    /// state while an operator's `task_approved` decision was still
+    /// undispatched (no newer [`TASK_DISPATCHED_EVENT_TYPE`] marker) — an
+    /// approved action that will now never be performed. Reported per call,
+    /// for the same reason `late_frame` is (see this struct's own docs
+    /// above): a caller must be able to tell *its own* call apart from some
+    /// other task's event landing in the same window. See `TaskBroker::
+    /// apply`'s docs for why this is recorded rather than honoured, and
+    /// `record_abandoned_approval_if_any` for the mechanism.
+    pub approval_abandoned: bool,
 }
+
+/// `event_type` for the durable "this approval was acted on" marker
+/// `dispatch_approved` appends once its own `InputRequired -> Working`
+/// transition has committed (see `pending_approval`'s docs below). Lives
+/// here, not in `tasks::dispatch`, because [`pending_approval`] — the
+/// predicate both this module's own [`TaskBroker::apply`] and `tasks::
+/// dispatch`/`tasks::reaper` need — reads it, and `machine` must stay
+/// buildable under `--no-default-features` (no `server`-gated module can
+/// be named from here).
+pub(super) const TASK_DISPATCHED_EVENT_TYPE: &str = "task_dispatched";
+
+/// `event_type` for Critical 1's abandonment record — see
+/// `record_abandoned_approval_if_any`.
+const TASK_APPROVAL_ABANDONED_EVENT_TYPE: &str = "task_approval_abandoned";
 
 /// The `failure_reason` string stored alongside a broker-owned transition, or
 /// `None` for events that do not fail the task. Exact strings are pinned by
@@ -601,6 +626,19 @@ impl TaskBroker {
     /// all — it marks the task `degraded` via `TaskStore::mark_degraded`,
     /// which itself is not refused on a terminal task, and counts it as
     /// unparseable rather than late.
+    ///
+    /// **Critical 1 (whole-branch review).** Chosen as the one choke point
+    /// for the undispatched-approval check (`record_abandoned_approval_if_
+    /// any`, called from the successful-transition arm below) rather than
+    /// each call site that can drive a task terminal (`a2a_proxy.rs`'s live
+    /// path, `tasks::dispatch`'s worker, `tasks::reaper`'s recovery path):
+    /// this is the single place every one of those already passes through
+    /// on the way to a terminal state, including any future writer that
+    /// does too, so the check cannot be skipped by a call site that forgets
+    /// it — which three independent writers remembering it correctly
+    /// cannot promise. The cost is that `machine` (unconditional, must
+    /// build under `--no-default-features`) now owns `pending_approval`,
+    /// previously `tasks::dispatch`-only; see that function's own docs.
     pub async fn apply(
         &self,
         task_id: &str,
@@ -626,16 +664,20 @@ impl TaskBroker {
                     .map(|record| ApplyOutcome {
                         record,
                         late_frame: false,
+                        approval_abandoned: false,
                     })
             }
             (Ok(to), ev) => {
                 let reason = failure_reason_for(&ev);
                 match self.store.transition(task_id, to, reason).await {
                     Ok(updated) => {
+                        let approval_abandoned =
+                            self.record_abandoned_approval_if_any(&current, to).await;
                         self.notify_push(task_id, updated.state);
                         Ok(ApplyOutcome {
                             record: updated,
                             late_frame: false,
+                            approval_abandoned,
                         })
                     }
                     Err(TaskStoreError::TerminalState { .. }) => {
@@ -650,6 +692,67 @@ impl TaskBroker {
                     .await
             }
         }
+    }
+
+    /// Critical 1 (whole-branch review): when `before.state` was
+    /// `InputRequired` and the transition this call just committed landed
+    /// on a terminal `to`, checks whether an operator's `task_approved`
+    /// decision was still undispatched (`pending_approval`, the exact
+    /// predicate `dispatch_approved` admits on and `reaper::reap_one`
+    /// defers on) — and, if so, records it as abandoned: a `warn!` naming
+    /// the task, a durable `task_approval_abandoned` event (so an auditor
+    /// reading the log sees *why* `task_approved` stands with no
+    /// `task_dispatched` forever, not silence), and `true` on the returned
+    /// `ApplyOutcome` so the caller can count
+    /// `synapse_a2a_task_approval_abandoned_total` exactly once.
+    ///
+    /// **Honouring the approval here is not possible, only recording it
+    /// is.** By the time this runs, `to` has already been decided by
+    /// whatever produced `ev` — an upstream frame already received (the
+    /// live continuation's own response), or a guard/quota/lease-expiry
+    /// verdict with no upstream call coming at all — and the store has
+    /// already committed `to`. There is no "perform the approved action
+    /// instead" available at a choke point that only ever sees a decision
+    /// already made; that would require *preventing* the terminal
+    /// transition in the first place, which would mean failing or stalling
+    /// the live client's own in-flight call on account of a background
+    /// approval it has no way to know about — exactly the outcome the
+    /// advisory-lease ruling (`a2a_proxy.rs`'s own docs) already rejected
+    /// as worse than the race it prevents. Recording is therefore the only
+    /// correct response, not a fallback.
+    ///
+    /// Cheap on the overwhelmingly common path: `before.state !=
+    /// InputRequired` (true for almost every transition this broker ever
+    /// applies) short-circuits before any event-log read.
+    async fn record_abandoned_approval_if_any(&self, before: &TaskRecord, to: TaskState) -> bool {
+        if before.state != TaskState::InputRequired || !to.is_terminal() {
+            return false;
+        }
+        let Some(resume) = pending_approval(self, &before.task_id, before.last_seq).await else {
+            return false;
+        };
+        tracing::warn!(
+            target: "synapse::tasks",
+            task_id = %before.task_id,
+            to = ?to,
+            "an operator-approved action was never dispatched before the task reached a \
+             terminal state; the approval is abandoned"
+        );
+        let event = NewTaskEvent {
+            timestamp: Utc::now(),
+            event_type: TASK_APPROVAL_ABANDONED_EVENT_TYPE.to_string(),
+            details: json!({ "to": to, "resume": resume }),
+        };
+        if let Err(e) = self.store.append_event(&before.task_id, &event).await {
+            tracing::warn!(
+                target: "synapse::tasks",
+                task_id = %before.task_id,
+                error = %e,
+                "failed to record the task_approval_abandoned event; the loss above is still \
+                 logged, but not durably"
+            );
+        }
+        true
     }
 
     /// Fires `push_notifier`, if one is attached, for exactly the two
@@ -695,8 +798,82 @@ impl TaskBroker {
         Ok(ApplyOutcome {
             record: current,
             late_frame: true,
+            // Never the abandoning call: whichever actor first committed the
+            // InputRequired -> terminal move already ran
+            // `record_abandoned_approval_if_any` on *that* call (see
+            // `apply`'s docs); every later arrival lands here instead,
+            // finding the task already terminal, and must not re-record
+            // (or re-count) a loss someone else already recorded.
+            approval_abandoned: false,
         })
     }
+}
+
+/// Finds the most recently appended `task_approved` event's `details.resume`
+/// payload — the finalized (possibly operator-edited) body Task 15's
+/// `approve_task` recorded — but only when it has not already been acted on
+/// (fix round 1, Important 2 / Ruling D): eligible only when that event's
+/// own seq exceeds the latest [`TASK_DISPATCHED_EVENT_TYPE`] marker's seq,
+/// or no such marker exists yet. Without this, once Task 17 makes leases
+/// reclaimable, a task that returns to `InputRequired` after a dispatch
+/// would still carry its old `task_approved` event and this function would
+/// hand the same payload back, re-dispatching an already-performed action.
+///
+/// Reads the **tail** of the log — `read_events(task_id, last_seq.
+/// saturating_sub(limit), limit)` — anchored on the caller's own
+/// `last_seq`, rather than the head (fix round 2, Minor 3; `last_seq` is
+/// the caller's responsibility to supply fresh, see the two call sites in
+/// `tasks::dispatch`'s `dispatch_approved`). The log is not actually bounded
+/// by `TaskLimits::max_events_per_task` the way this function used to claim:
+/// that cap is enforced only at `EventLog::append_then_forward` (frame
+/// appends) — broker-direct appends (`push.rs`'s `push_delivery_*`,
+/// `admin.rs`'s `task_approved`, and `tasks::dispatch`'s own
+/// `task_dispatched`/`dispatch_result`) bypass it, so the log can exceed the
+/// cap. A head-anchored window would then exclude the newest events, which
+/// now matters for more than "which payload to resume": since this read
+/// also decides exactly-once (the paragraph above), a boundary falling
+/// between an adjacent `task_approved` and its marker would make a genuine,
+/// already-acted-on-or-not approval misread. Reading the tail makes both
+/// problems moot. `dispatch_approved` calls this twice — once as a
+/// pre-claim admission filter, once as a post-claim re-read — each call
+/// still costing exactly this one read, never an extra query beyond it.
+/// `TaskBroker::apply`'s own `record_abandoned_approval_if_any` is a third
+/// caller, costing one more such read, only on the already-rare path of a
+/// task leaving `InputRequired` for a terminal state.
+///
+/// `pub(super)` (Task 18 fix round 1, Critical; moved here from `tasks::
+/// dispatch` for Critical 1 of the whole-branch review): `tasks::reaper`
+/// re-reads this same predicate under its own claim before deciding whether
+/// a lease-expired row is actually abandoned, or is instead a human-approved
+/// action still waiting for `tasks::dispatch`'s own sweep to dispatch it,
+/// and `TaskBroker::apply` (this module) now re-reads it too, before
+/// committing any task out of `InputRequired` into a terminal state. All
+/// three — `tasks::dispatch`, `tasks::reaper`, and `machine` itself — trust
+/// the exact same read rather than each maintaining an independently-kept
+/// copy of "is there an undispatched approval", which is cheaper and safer
+/// than letting any of them drift from the others.
+pub(super) async fn pending_approval(
+    broker: &TaskBroker,
+    task_id: &str,
+    last_seq: u64,
+) -> Option<Value> {
+    let limit = u64::from(broker.limits().max_events_per_task);
+    let after_seq = last_seq.saturating_sub(limit);
+    let events = broker
+        .read_events(task_id, after_seq, limit as usize)
+        .await
+        .ok()?;
+    let latest_dispatched_seq = events
+        .iter()
+        .rev()
+        .find(|e| e.event_type == TASK_DISPATCHED_EVENT_TYPE)
+        .map(|e| e.seq);
+    events
+        .into_iter()
+        .rev()
+        .find(|e| e.event_type == "task_approved")
+        .filter(|e| latest_dispatched_seq.is_none_or(|dispatched| e.seq > dispatched))
+        .and_then(|e| e.details.get("resume").cloned())
 }
 
 #[cfg(test)]

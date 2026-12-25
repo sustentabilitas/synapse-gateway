@@ -209,7 +209,7 @@
 //! leased-and-expired row is not necessarily an abandoned one. Three
 //! reachable sequences leave a row with a dispatchable, undispatched
 //! `task_approved` event — the dispatcher's own exactly-once admission
-//! condition, [`pending_approval`](super::dispatch::pending_approval) — and
+//! condition, [`pending_approval`](super::machine::pending_approval) — and
 //! an expired lease at the same time: a dispatcher killed after claiming
 //! but before the `InputRequired -> Working` transition; one killed after
 //! that transition but before the `task_dispatched` marker lands; or a live
@@ -220,7 +220,7 @@
 //! Because this reaper claims the lease *before* reading the event log,
 //! while `dispatch_approved` reads it *before* claiming, this reaper
 //! structurally wins that race more often than not. [`reap_one`] therefore
-//! re-checks [`pending_approval`](super::dispatch::pending_approval) itself,
+//! re-checks [`pending_approval`](super::machine::pending_approval) itself,
 //! under its own claim, immediately after the re-read below, and defers —
 //! releasing the lease and returning without touching the row at all — the
 //! moment it finds one. This check does not depend on which state the row
@@ -236,16 +236,15 @@ use std::time::Duration;
 use futures::stream::{self, StreamExt};
 use serde_json::Value;
 use synapse_a2a::A2aRegistry;
-use synapse_task_store::{TaskRecord, TaskStoreError};
+use synapse_task_store::{TaskListFilter, TaskRecord, TaskState, TaskStoreError};
 use uuid::Uuid;
 
 use crate::a2a_proxy::MAX_PARKED_BODY_BYTES;
 use crate::telemetry::GatewayMetrics;
 
-use super::dispatch::pending_approval;
 use super::events::{parse_sse_envelope, translate_frame, EventLog};
 use super::lease::{replica_id, LeaseGuard};
-use super::machine::{derive_event_from_envelope, TaskBroker, UpstreamEvent};
+use super::machine::{derive_event_from_envelope, pending_approval, TaskBroker, UpstreamEvent};
 use super::state_to_str;
 
 /// How many expired-lease rows [`Reaper`] asks for per sweep tick. Unlike
@@ -500,6 +499,40 @@ async fn reap_one(
             target: "synapse::tasks",
             task_id = %current.task_id,
             "reaper: deferring to the dispatcher — an undispatched approval is still pending"
+        );
+        return;
+    }
+
+    // Important 6 (whole-branch review): `pending_approval` only answers
+    // "was this *already approved* and not yet dispatched?" — it says
+    // nothing about a row still *awaiting* that decision in the first
+    // place. `InputRequired` with a parked request and an expired lease is
+    // reachable whenever a concurrent stream held a `live-` lease for the
+    // request it was about to park (or just parked) and that replica died
+    // before releasing it — the park itself needs no lease (`TaskBroker::
+    // park` is a plain store call), but the stream wrapping it does. Such a
+    // row has nothing in flight to recover (no upstream call was ever made
+    // — `streaming_agent` below would be `None` regardless of the agent's
+    // capabilities, since `upstream_task_id` was never learned) and
+    // `admin::approve_task`/`reject_task` both refuse anything but
+    // `InputRequired` — failing this row to `lease_expired` would make the
+    // operator's still-pending decision permanently un-actionable. The
+    // correct action is exactly the one `pending_approval` already takes:
+    // release the lease and leave the row parked for a human to decide.
+    let still_parked = broker
+        .list(&TaskListFilter {
+            task_id: Some(current.task_id.clone()),
+            ..Default::default()
+        })
+        .await
+        .ok()
+        .and_then(|rows| rows.into_iter().next())
+        .is_some_and(|row| row.parked.is_some());
+    if still_parked {
+        tracing::info!(
+            target: "synapse::tasks",
+            task_id = %current.task_id,
+            "reaper: deferring — task is parked awaiting a human decision"
         );
         return;
     }
@@ -856,7 +889,15 @@ async fn apply_one_frame(ctx: &ReattachCtx<'_>, frame: &[u8]) -> FrameOutcome {
         .and_then(derive_event_from_envelope);
     match event {
         Some(event) => {
-            match apply_and_record(ctx.broker, ctx.metrics, ctx.task_id, ctx.agent_id, event).await
+            match apply_and_record(
+                ctx.broker,
+                ctx.metrics,
+                ctx.task_id,
+                ctx.agent_id,
+                event,
+                None,
+            )
+            .await
             {
                 Some(updated) if updated.state.is_terminal() => FrameOutcome::Terminal,
                 _ => FrameOutcome::Continue,
@@ -909,6 +950,7 @@ async fn fail_with_lease_expired(
         &record.task_id,
         &record.agent_id,
         UpstreamEvent::LeaseExpired,
+        Some(record.state),
     )
     .await
     .is_some()
@@ -930,9 +972,24 @@ async fn apply_and_record(
     task_id: &str,
     agent_id: &str,
     event: UpstreamEvent,
+    before_state: Option<TaskState>,
 ) -> Option<TaskRecord> {
-    let before = broker.get(task_id).await.ok().flatten().map(|r| r.state);
+    // Minor 16 (whole-branch review): `before_state`, when the caller
+    // already has a fresh record in hand (`fail_with_lease_expired`, ~20
+    // lines above `reap_one`'s own read), skips a `broker.get` this
+    // function would otherwise redo for no reason — the record cannot have
+    // changed between that read and this call, since nothing runs between
+    // them. `apply_one_frame`'s per-frame call has no such record cached
+    // (the state may have moved since the *previous* frame), so it passes
+    // `None` and this still reads fresh, exactly as before.
+    let before = match before_state {
+        Some(state) => Some(state),
+        None => broker.get(task_id).await.ok().flatten().map(|r| r.state),
+    };
     let outcome = broker.apply(task_id, event).await.ok()?;
+    if outcome.approval_abandoned {
+        metrics.task_approval_abandoned();
+    }
     if outcome.late_frame {
         return None;
     }

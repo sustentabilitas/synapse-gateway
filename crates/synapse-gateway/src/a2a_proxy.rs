@@ -2124,6 +2124,9 @@ async fn apply_broker_event_and_record_metrics(
     let Ok(outcome) = broker.apply(synapse_id, event).await else {
         return;
     };
+    if outcome.approval_abandoned {
+        gateway.metrics.task_approval_abandoned();
+    }
     if outcome.late_frame {
         gateway.metrics.task_late_frame();
         return;
