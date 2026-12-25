@@ -133,6 +133,16 @@ pub struct GatewayMetrics {
     /// advisory, not authoritative — see `a2a_proxy.rs`'s own docs), for
     /// `synapse_a2a_task_lease_contention_total`.
     a2a_task_lease_contention: Counter<u64>,
+    /// Task 18 (spec §5.7): a task the reaper recovered from an expired
+    /// lease was transitioned to `Failed` with `failure_reason =
+    /// "lease_expired"` — either because its agent card does not declare
+    /// `capabilities.streaming` (no basis to resume it), or because one
+    /// re-attach attempt did not reach a terminal state. For
+    /// `synapse_a2a_lease_expirations_total`. Deliberately not incremented
+    /// for a lease the reaper reclaimed and *successfully* resumed to a
+    /// terminal state — that is `task_transition`'s own ordinary terminal
+    /// count, not an expiration.
+    a2a_lease_expirations: Counter<u64>,
     /// One push-notification delivery's terminal outcome (`success`,
     /// `blocked`, `exhausted`, `dropped`), for
     /// `synapse_a2a_push_attempts_total{outcome}` (`tasks/push.rs`, Task 9).
@@ -234,6 +244,9 @@ impl GatewayMetrics {
                 .build(),
             a2a_task_lease_contention: meter
                 .u64_counter("synapse_a2a_task_lease_contention_total")
+                .build(),
+            a2a_lease_expirations: meter
+                .u64_counter("synapse_a2a_lease_expirations_total")
                 .build(),
             a2a_push_attempts: meter.u64_counter("synapse_a2a_push_attempts_total").build(),
             active_tasks_by_agent: parking_lot::Mutex::new(HashMap::new()),
@@ -561,6 +574,13 @@ impl GatewayMetrics {
     /// §5.7's advisory ruling), for `synapse_a2a_task_lease_contention_total`.
     pub fn task_lease_contention(&self) {
         self.a2a_task_lease_contention.add(1, &[]);
+    }
+
+    /// The reaper (Task 18) resolved an expired-lease task to `Failed` with
+    /// `failure_reason = "lease_expired"`, for
+    /// `synapse_a2a_lease_expirations_total`.
+    pub fn lease_expiration(&self) {
+        self.a2a_lease_expirations.add(1, &[]);
     }
 
     /// One push-notification delivery's terminal outcome — `"success"`,

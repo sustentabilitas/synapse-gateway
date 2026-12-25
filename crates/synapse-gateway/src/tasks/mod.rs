@@ -39,6 +39,13 @@ pub mod admin;
 #[cfg(feature = "server")]
 pub mod dispatch;
 
+// `server`-gated only, for the same reason `dispatch` is: Task 18's reaper
+// needs `synapse_a2a::A2aRegistry` (resolving an agent id to its endpoint
+// and card) and a `reqwest::Client` to make its own re-attach call with —
+// both `server`-feature-reachable surfaces.
+#[cfg(feature = "server")]
+pub mod reaper;
+
 // Unconditional: `TaskBroker::create` is the core API (spec §5.2) and must be
 // available with `--no-default-features`. `machine` depends only on
 // `synapse-task-store`, `uuid`, `chrono` and `crate::trace_ctx` — all

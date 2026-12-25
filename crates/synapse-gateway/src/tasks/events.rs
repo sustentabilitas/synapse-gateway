@@ -695,7 +695,12 @@ fn split_line_terminator(line: &str) -> (&str, &str) {
 /// place; that one only ever needed `.get("result")`) since `events.rs`
 /// sits below `a2a_proxy.rs` in this crate's dependency direction and must
 /// not depend on it.
-fn parse_sse_envelope(raw: &[u8]) -> Option<Value> {
+///
+/// `pub(crate)` (Task 18): `tasks::reaper`'s one-shot re-attach drains a
+/// buffered upstream response the same way a replay drains a stored page —
+/// parse the envelope, read `result`, hand it to `derive_event_from_envelope`
+/// — so it reuses this parser rather than growing a third copy.
+pub(crate) fn parse_sse_envelope(raw: &[u8]) -> Option<Value> {
     let text = String::from_utf8_lossy(raw);
     let data_lines: Vec<&str> = text
         .split('\n')

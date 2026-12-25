@@ -159,6 +159,9 @@ async fn main() -> Result<()> {
     // — plus the `Gateway`/`A2aRegistry` that coordinator builds, so it is
     // not actually spawned until after that call (see below).
     let task_broker_for_dispatch = task_broker.clone();
+    // Task 18: the reaper needs the same deferred wiring, for the same
+    // reason — its own clone, spawned only once `coordinator` exists.
+    let task_broker_for_reaper = task_broker.clone();
 
     let k8s_controller = if config.k8s_watch {
         let controller =
@@ -233,6 +236,32 @@ async fn main() -> Result<()> {
                 .unwrap_or_default(),
         };
         synapse::tasks::dispatch::DispatchWorker::spawn(broker, clients, Duration::from_secs(5))
+    });
+
+    // Task 18: recovers tasks whose owning replica died before releasing
+    // its lease (spec §5.7) — the thing that actually terminates the rows
+    // `_dispatch_handle`'s own widened `Working` sweep above would
+    // otherwise keep re-examining every sweep interval forever. Same
+    // zero-change-when-disabled and lifetime shape as the dispatcher: only
+    // spawned when a task broker exists, kept alive for the life of this
+    // function, nothing to gracefully drain on shutdown.
+    let _reaper_handle = task_broker_for_reaper.map(|broker| {
+        let clients = synapse::tasks::reaper::ReaperClients {
+            registry: Arc::clone(coordinator.a2a_registry()),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                // Longer than the dispatcher's own unary-call client: a
+                // re-attach's one `tasks/resubscribe` response is read in
+                // full (`attempt_reattach`'s own docs) before this worker
+                // can decide whether the task recovered, so the timeout
+                // must cover the whole resumed stream, not just a single
+                // round trip.
+                .timeout(Duration::from_secs(120))
+                .build()
+                .unwrap_or_default(),
+            metrics: Arc::clone(coordinator.gateway().metrics()),
+        };
+        synapse::tasks::reaper::Reaper::spawn(broker, clients, Duration::from_secs(5))
     });
 
     let admin_listener_and_app = match (admin_app, &config.admin_addr) {

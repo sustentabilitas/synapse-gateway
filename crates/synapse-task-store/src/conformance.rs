@@ -21,7 +21,12 @@
 //! `release_lease_by_holder_unblocks_reclaim`, added when Task 17 made
 //! `release_lease` a load-bearing trait method (the means `LeaseGuard`'s `Drop`
 //! uses to make a task reclaimable the instant a claimant finishes rather than
-//! waiting out `ttl`). Per the standing ruling from Task 2: any task that makes
+//! waiting out `ttl`), plus `expired_leases_lists_only_non_terminal_expired_
+//! leases_respecting_limit`, added when Task 18's reaper made `expired_leases`
+//! a load-bearing trait method (it is the reaper's sole read path for finding
+//! abandoned work — a backend that ships it as a no-op, or that forgets the
+//! terminal-state exclusion, would starve the reaper or hand it rows it must
+//! never touch). Per the standing ruling from Task 2: any task that makes
 //! a trait method load-bearing extends this suite with a case for it — a backend
 //! that ships a method as a silent no-op must fail the suite, not pass it.
 //!
@@ -396,6 +401,97 @@ pub async fn release_lease_by_holder_unblocks_reclaim(store: Arc<dyn TaskStore>)
         record.lease_owner.as_deref(),
         Some("worker-c"),
         "a stale release must not disturb the current holder's lease"
+    );
+}
+
+/// `expired_leases` is the reaper's (Task 18, spec §5.7) sole read path: a
+/// backend that returns the wrong rows here either starves it (a genuinely
+/// abandoned task never recovers) or hands it work it must never touch —
+/// the exact "reaper picking up tasks forever" failure mode Task 3's ruling
+/// already fixed for `release_lease`. Pins every boundary the trait doc
+/// requires in one case: a non-terminal task whose lease has actually
+/// expired is returned; one whose lease is still live is not; one with no
+/// lease at all is not; one whose lease is expired but whose state is
+/// terminal is not (the trait doc's own "stale data, not reaper work"
+/// rule); and `limit` caps how many rows come back even when more qualify.
+pub async fn expired_leases_lists_only_non_terminal_expired_leases_respecting_limit(
+    store: Arc<dyn TaskStore>,
+) {
+    // A zero ttl expires the instant it is claimed (`lease_expires_at =
+    // Utc::now() + 0`), so by the time `expired_leases` below reads
+    // `Utc::now()` again — even microseconds later, with no explicit sleep
+    // — it is already in the past. Avoids depending on `tokio`'s `time`
+    // feature, which this crate's minimal `conformance` feature set does
+    // not pull in.
+    let instantly_expired_ttl = Duration::ZERO;
+
+    let expired_a = "conformance-expired-leases-expired-a";
+    let expired_b = "conformance-expired-leases-expired-b";
+    let live_id = "conformance-expired-leases-still-live";
+    let unleased_id = "conformance-expired-leases-unleased";
+    let terminal_id = "conformance-expired-leases-expired-but-terminal";
+
+    for id in [expired_a, expired_b, live_id, unleased_id, terminal_id] {
+        store.create(&sample_record(id)).await.expect("create task");
+        store
+            .transition(id, TaskState::Working, None)
+            .await
+            .expect("move to working");
+    }
+
+    store
+        .claim_lease(expired_a, "dead-owner-a", None, instantly_expired_ttl)
+        .await
+        .expect("claim lease");
+    store
+        .claim_lease(expired_b, "dead-owner-b", None, instantly_expired_ttl)
+        .await
+        .expect("claim lease");
+    store
+        .claim_lease(live_id, "live-owner", None, Duration::from_secs(300))
+        .await
+        .expect("claim lease");
+    store
+        .claim_lease(terminal_id, "dead-owner-c", None, instantly_expired_ttl)
+        .await
+        .expect("claim lease");
+    store
+        .transition(terminal_id, TaskState::Completed, None)
+        .await
+        .expect("move to completed while leased");
+
+    let expired = store
+        .expired_leases(10)
+        .await
+        .expect("expired_leases must succeed");
+    let expired_ids: std::collections::HashSet<&str> =
+        expired.iter().map(|r| r.task_id.as_str()).collect();
+    assert!(
+        expired_ids.contains(expired_a) && expired_ids.contains(expired_b),
+        "every non-terminal task whose lease has actually expired must be returned: {expired:?}"
+    );
+    assert!(
+        !expired_ids.contains(live_id),
+        "a task whose lease is still live must not be returned: {expired:?}"
+    );
+    assert!(
+        !expired_ids.contains(unleased_id),
+        "a task with no lease at all must not be returned: {expired:?}"
+    );
+    assert!(
+        !expired_ids.contains(terminal_id),
+        "an expired lease on an already-terminal task is stale data, not reaper work, and must \
+         not be returned: {expired:?}"
+    );
+
+    let capped = store
+        .expired_leases(1)
+        .await
+        .expect("expired_leases must respect limit");
+    assert_eq!(
+        capped.len(),
+        1,
+        "limit must cap the number of rows returned even though more qualify: {capped:?}"
     );
 }
 
@@ -987,6 +1083,8 @@ pub async fn run_conformance_suite(store: Arc<dyn TaskStore>) {
     claim_lease_fails_on_stale_expectation(Arc::clone(&store)).await;
     concurrent_reapers_yield_exactly_one_winner(Arc::clone(&store)).await;
     release_lease_by_holder_unblocks_reclaim(Arc::clone(&store)).await;
+    expired_leases_lists_only_non_terminal_expired_leases_respecting_limit(Arc::clone(&store))
+        .await;
     transition_out_of_terminal_is_refused(Arc::clone(&store)).await;
     cancel_racing_terminal_frame_leaves_one_terminal_state(Arc::clone(&store)).await;
     mark_degraded_is_independent_of_terminal_state(Arc::clone(&store)).await;

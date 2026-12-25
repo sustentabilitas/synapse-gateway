@@ -2632,7 +2632,11 @@ fn enqueue_a2a_usage(
 ///
 /// Callers pass `search_from = prev_unconsumed_len.saturating_sub(3)` so
 /// multi-chunk partial frames are scanned incrementally in `O(N)` total time.
-fn find_sse_frame_boundary(window: &[u8], search_from: usize) -> Option<(usize, usize)> {
+/// `pub(crate)` (Task 18): `tasks::reaper`'s one-shot re-attach splits a
+/// fully-buffered upstream response into the same SSE frames this live
+/// path's own `feed_chunk` finds incrementally — same boundary rule
+/// (`\n\n` or `\r\n\r\n`), reused rather than duplicated.
+pub(crate) fn find_sse_frame_boundary(window: &[u8], search_from: usize) -> Option<(usize, usize)> {
     let mut pos = search_from.min(window.len());
     while let Some(rel) = window[pos..].iter().position(|&b| b == b'\n') {
         let nl = pos + rel;

@@ -69,6 +69,16 @@ pub enum UpstreamEvent {
     /// Task 16: the pending-approval deadline (`SYNAPSE_TASKS_APPROVAL_TTL_SECS`,
     /// spec §5.5) elapsed before an operator recorded a decision.
     ApprovalExpired,
+    /// Task 18 (spec §5.7/§5.13): the reaper recovered a task whose owning
+    /// replica's lease expired and either found no basis to resume it (the
+    /// agent card does not declare `capabilities.streaming`, so there is no
+    /// upstream method to resubscribe with) or made one re-attach attempt
+    /// that did not reach a terminal state. `failure_reason` is
+    /// `"lease_expired"` — a distinct string from every other failure
+    /// reason this broker stores, so an operator reading the record can
+    /// tell "the replica that was brokering this died" apart from an
+    /// ordinary upstream or quota failure.
+    LeaseExpired,
 }
 
 impl UpstreamEvent {
@@ -76,7 +86,7 @@ impl UpstreamEvent {
     /// `TaskState` carried by `Frame` does not affect which match arm of
     /// `next_state` fires (the arm only inspects the variant tag), so any value
     /// is representative.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::GuardBlocked,
         Self::QuotaDenied,
         Self::UpstreamUnavailable,
@@ -84,6 +94,7 @@ impl UpstreamEvent {
         Self::Unparseable,
         Self::QuotaDeniedAfterApproval,
         Self::ApprovalExpired,
+        Self::LeaseExpired,
     ];
 }
 
@@ -117,6 +128,7 @@ pub fn next_state(from: TaskState, ev: &UpstreamEvent) -> Result<TaskState, Tran
         (_, UpstreamEvent::Frame(to)) => Ok(*to),
         (_, UpstreamEvent::QuotaDeniedAfterApproval) => Ok(TaskState::Rejected),
         (_, UpstreamEvent::ApprovalExpired) => Ok(TaskState::Rejected),
+        (_, UpstreamEvent::LeaseExpired) => Ok(TaskState::Failed),
     }
 }
 
@@ -149,6 +161,7 @@ fn failure_reason_for(ev: &UpstreamEvent) -> Option<&'static str> {
         UpstreamEvent::UpstreamUnavailable => Some("upstream_unavailable"),
         UpstreamEvent::QuotaDeniedAfterApproval => Some("quota_after_approval"),
         UpstreamEvent::ApprovalExpired => Some("approval_expired"),
+        UpstreamEvent::LeaseExpired => Some("lease_expired"),
         UpstreamEvent::Frame(_) | UpstreamEvent::Unparseable => None,
     }
 }
@@ -499,6 +512,17 @@ impl TaskBroker {
         ttl: Duration,
     ) -> Result<LeaseClaim, TaskStoreError> {
         self.store.claim_lease(task_id, owner, expected, ttl).await
+    }
+
+    /// Lists non-terminal tasks whose leases have expired (spec §5.7) — a
+    /// plain passthrough to `TaskStore::expired_leases`, kept on the broker
+    /// for the same reason every other store operation here is. Task 18's
+    /// `Reaper` is the first caller: it is the single read path that turns
+    /// an abandoned lease (the owning replica died before `LeaseGuard`'s
+    /// `Drop` could release it) into recovery work.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
+        self.store.expired_leases(limit).await
     }
 
     /// Hands out a clone of the underlying `Arc<dyn TaskStore>` — needed by
@@ -992,6 +1016,27 @@ mod tests {
         assert_eq!(
             failure_reason_for(&UpstreamEvent::QuotaDenied),
             Some("quota")
+        );
+    }
+
+    /// Task 18 (spec §5.7): the reaper's own failure path — a lease-expired
+    /// task fails with a distinct reason from every other failure, never
+    /// silently reusing `"upstream_unavailable"` or `"approval_expired"`.
+    ///
+    /// RED evidence: before this variant existed, `next_state`/
+    /// `failure_reason_for` had no arm for it at all — the match was
+    /// non-exhaustive over `UpstreamEvent::ALL`, so this test (and
+    /// `next_state_is_total_over_every_state_event_pair`) could not even be
+    /// written against the old enum, let alone pass.
+    #[test]
+    fn lease_expired_fails_with_lease_expired_reason() {
+        assert_eq!(
+            next_state(TaskState::Working, &UpstreamEvent::LeaseExpired),
+            Ok(TaskState::Failed)
+        );
+        assert_eq!(
+            failure_reason_for(&UpstreamEvent::LeaseExpired),
+            Some("lease_expired")
         );
     }
 
