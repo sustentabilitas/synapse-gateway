@@ -39,7 +39,9 @@ use synapse::tasks::machine::{NewTask, TaskBroker, UpstreamEvent};
 use synapse::tasks::sqlite::SqliteTaskStore;
 use synapse::tasks::{TaskLimits, TasksMode};
 use synapse::telemetry::GatewayMetrics;
-use synapse_task_store::{LeaseClaim, TaskRecord, TaskState, TaskStore, TaskStoreError};
+use synapse_task_store::{
+    LeaseClaim, NewTaskEvent, TaskRecord, TaskState, TaskStore, TaskStoreError,
+};
 
 fn sample_record(task_id: &str) -> TaskRecord {
     let now = Utc::now();
@@ -500,7 +502,7 @@ mod reaper_tests {
     use super::*;
 
     use parking_lot::Mutex;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use synapse::tasks::machine::PushNotifier;
     use synapse::tasks::reaper::{Reaper, ReaperClients};
     use synapse::telemetry::{scrape, test_metrics};
@@ -609,6 +611,61 @@ mod reaper_tests {
         task_id
     }
 
+    /// Appends a `task_approved` event shaped like `admin.rs`'s
+    /// `approve_task` writes (`details.resume` carrying the finalized
+    /// payload), without ever appending the `task_dispatched` marker
+    /// `dispatch::pending_approval` looks for. This is the exact row shape
+    /// Critical 1 (Task 18 fix round 1) describes: a human-approved action
+    /// still waiting for `tasks::dispatch`'s own sweep, on a row whose
+    /// lease has (for this fixture) already expired.
+    async fn append_undispatched_approval(broker: &TaskBroker, task_id: &str) {
+        broker
+            .append_event(
+                task_id,
+                &NewTaskEvent {
+                    timestamp: Utc::now(),
+                    event_type: "task_approved".to_string(),
+                    details: json!({
+                        "resume": { "body": { "jsonrpc": "2.0", "method": "message/send" } },
+                    }),
+                },
+            )
+            .await
+            .expect("append task_approved event");
+    }
+
+    /// Builds a leased-and-expired task sitting at `InputRequired` with
+    /// `parked == None` — path 1 of Critical 1's three reachable sequences:
+    /// a dispatcher killed after `LeaseGuard::acquire` but before the
+    /// `InputRequired -> Working` transition. Distinct from
+    /// `seed_abandoned_task`, which always leaves the task `Working`.
+    async fn seed_abandoned_input_required_task(
+        broker: &TaskBroker,
+        store: &Arc<dyn TaskStore>,
+        agent_id: &str,
+    ) -> String {
+        let task_id = broker
+            .create(NewTask {
+                agent_id: agent_id.to_string(),
+                tenant: "reaper-tenant".into(),
+                workspace: None,
+                user: None,
+                context_id: None,
+            })
+            .await
+            .expect("create task")
+            .task_id;
+        broker
+            .apply(&task_id, UpstreamEvent::Frame(TaskState::InputRequired))
+            .await
+            .expect("move to input-required");
+        store
+            .claim_lease(&task_id, "dead-owner", None, Duration::ZERO)
+            .await
+            .expect("claim an instantly-expired lease, simulating a dead claimant");
+        task_id
+    }
+
     async fn wait_for_task_state(
         store: &Arc<dyn TaskStore>,
         task_id: &str,
@@ -637,6 +694,16 @@ mod reaper_tests {
     /// `expired_leases` at all — this task would sit at `Working`, leased
     /// to `dead-owner`, forever (bounded only by a human noticing), and
     /// `wait_for_task_state` below would time out.
+    ///
+    /// Also closes two of the three test Minors from Task 18 fix round 1:
+    /// the mocked response is delayed just long enough to give a reliable
+    /// window to observe the lease owner mid-flight, asserting the
+    /// `reap-` prefix is actually what gets stamped (previously asserted
+    /// only in a doc comment, never in a test); and the metric assertion
+    /// at the end proves `synapse_a2a_lease_expirations_total` does *not*
+    /// count this successful reattach, closing the gap the doc on
+    /// `reaper_increments_lease_expirations_metric` named but never
+    /// itself verified.
     #[tokio::test]
     async fn expired_lease_on_a_streaming_agent_is_resubscribed_upstream() {
         let upstream = MockServer::start().await;
@@ -650,7 +717,13 @@ mod reaper_tests {
                         b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"id\":\"upstream-reattach-1\",\"status\":{\"state\":\"completed\"}}}\n\n"
                             .to_vec(),
                         "text/event-stream",
-                    ),
+                    )
+                    // Long enough to give the polling loop below a
+                    // reliable window to observe the lease mid-flight,
+                    // short enough to stay well inside the 150ms
+                    // `reattach_budget` this test's 300ms sweep interval
+                    // grants.
+                    .set_delay(Duration::from_millis(40)),
             )
             .mount(&upstream)
             .await;
@@ -676,12 +749,40 @@ mod reaper_tests {
         let task_id =
             seed_abandoned_task(&broker, &store, "worker", Some("upstream-reattach-1")).await;
 
+        let (metrics, exporter) = test_metrics();
         let clients = ReaperClients {
             registry: registry.clone(),
             http: reqwest::Client::new(),
-            metrics: Arc::new(GatewayMetrics::default()),
+            metrics,
         };
-        let _handle = Reaper::spawn(broker.clone(), clients, Duration::from_millis(20));
+        let _handle = Reaper::spawn(broker.clone(), clients, Duration::from_millis(300));
+
+        // Minor (fix round 1): poll for the lease mid-flight and assert
+        // the owner carries the `reap-` prefix `tasks::lease::replica_id`
+        // is combined with — distinct from `dispatch-` and `live-` — not
+        // merely the module docs' claim about it.
+        let saw_reap_owner = tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                if let Ok(Some(record)) = store.get(&task_id).await {
+                    if let Some(owner) = record.lease_owner.as_deref() {
+                        if owner.starts_with("reap-") {
+                            return true;
+                        }
+                    }
+                    if record.state.is_terminal() {
+                        return false;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            saw_reap_owner,
+            "the reaper's own claim must carry a `reap-`-prefixed owner, distinct from \
+             `dispatch-` and `live-`"
+        );
 
         let after = wait_for_task_state(&store, &task_id, TaskState::is_terminal).await;
         assert_eq!(
@@ -702,6 +803,21 @@ mod reaper_tests {
             requests.len(),
             1,
             "exactly one re-attach attempt must be made: {requests:?}"
+        );
+
+        // Minor (fix round 1): a successful reattach must not be counted
+        // as a lease expiration — the metric's own doc says it counts the
+        // `lease_expired` failure outcome only, "not every reaper
+        // recovery", but nothing previously scraped after a success to
+        // prove it.
+        let prom = scrape(&exporter);
+        assert!(
+            !prom
+                .lines()
+                .any(|l| l.starts_with("synapse_a2a_lease_expirations_total")
+                    && !l.ends_with(" 0")),
+            "a successful reattach must not increment synapse_a2a_lease_expirations_total: \
+             {prom}"
         );
     }
 
@@ -763,6 +879,74 @@ mod reaper_tests {
         );
     }
 
+    /// Minor (Task 18 fix round 1): the third of the three test Minors.
+    /// "Exactly one re-attach attempt" was previously proven only through
+    /// an attempt that *succeeded* — this is the failed-attempt half: a
+    /// streaming-capable agent whose `tasks/resubscribe` call itself fails
+    /// (a plain 500, no `text/event-stream` body at all) must still be
+    /// tried exactly once, not retried by this reaper once the task has
+    /// already been resolved to `Failed`.
+    ///
+    /// RED evidence: this assertion is the one the brief singles out as
+    /// missing before this round — there was no test distinguishing "one
+    /// attempt, period" from "one attempt that happened to succeed". It is
+    /// not a regression guard against a behavioural bug (nothing in
+    /// `reap_one`/`attempt_reattach` ever looped), so there is no code
+    /// change to revert-and-confirm-red against; what is new is that the
+    /// claim is now asserted rather than merely true by the control flow's
+    /// shape.
+    #[tokio::test]
+    async fn reaper_does_not_retry_a_failed_reattach() {
+        let upstream = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/a2a"))
+            .and(MethodIs("tasks/resubscribe"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&upstream)
+            .await;
+
+        let store: Arc<dyn TaskStore> = Arc::new(
+            SqliteTaskStore::connect("sqlite::memory:")
+                .await
+                .expect("connect"),
+        );
+        let broker = Arc::new(TaskBroker::new(
+            store.clone(),
+            TasksMode::Broker,
+            TaskLimits::default(),
+        ));
+        let registry = Arc::new(A2aRegistry::new());
+        register_test_agent(
+            &registry,
+            "worker",
+            &format!("{}/a2a", upstream.uri()),
+            true,
+        );
+
+        let task_id = seed_abandoned_task(&broker, &store, "worker", Some("upstream-fail-1")).await;
+
+        let clients = ReaperClients {
+            registry: registry.clone(),
+            http: reqwest::Client::new(),
+            metrics: Arc::new(GatewayMetrics::default()),
+        };
+        let _handle = Reaper::spawn(broker.clone(), clients, Duration::from_millis(20));
+
+        let after = wait_for_task_state(&store, &task_id, TaskState::is_terminal).await;
+        assert_eq!(after.state, TaskState::Failed, "{after:?}");
+        assert_eq!(after.failure_reason.as_deref(), Some("lease_expired"));
+
+        // Several further sweep ticks: the task is already terminal, so
+        // `expired_leases` must never list it again regardless of how long
+        // this reaper keeps running.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            upstream.received_requests().await.unwrap().len(),
+            1,
+            "a failed re-attach must be tried exactly once, never retried"
+        );
+    }
+
     /// `synapse_a2a_lease_expirations_total` counts exactly the
     /// lease-expired-failure outcome, not every reaper recovery.
     ///
@@ -809,5 +993,349 @@ mod reaper_tests {
                 .any(|l| l == "synapse_a2a_lease_expirations_total 1"),
             "exactly one lease-expired failure must be counted: {prom}"
         );
+    }
+
+    /// Critical 1 (Task 18 fix round 1): a `Working` row whose lease has
+    /// expired is not necessarily abandoned — it may be a human-approved
+    /// action the dispatcher has not yet dispatched (a dispatcher died
+    /// after the `InputRequired -> Working` transition but before the
+    /// `task_dispatched` marker landed, or a live continuation drove it
+    /// under a now-dead `live-` lease). This is path 2/3 of the brief's
+    /// three reachable sequences.
+    ///
+    /// RED evidence: with the `pending_approval` guard in `reap_one`
+    /// removed, this test fails — the row reaches `Failed`/`lease_expired`
+    /// well within the wait below, exactly like
+    /// `expired_lease_without_streaming_support_fails_with_lease_expired`
+    /// above (confirmed live by temporarily deleting the guard and
+    /// re-running; reverted immediately after).
+    #[tokio::test]
+    async fn reaper_defers_a_working_task_with_an_undispatched_approval() {
+        let upstream = MockServer::start().await;
+        // Deliberately no mock mounted: a deferred row must never reach the
+        // upstream agent at all, streaming-capable or not.
+
+        let store: Arc<dyn TaskStore> = Arc::new(
+            SqliteTaskStore::connect("sqlite::memory:")
+                .await
+                .expect("connect"),
+        );
+        let broker = Arc::new(TaskBroker::new(
+            store.clone(),
+            TasksMode::Broker,
+            TaskLimits::default(),
+        ));
+        let registry = Arc::new(A2aRegistry::new());
+        register_test_agent(
+            &registry,
+            "worker",
+            &format!("{}/a2a", upstream.uri()),
+            true,
+        );
+
+        let task_id = seed_abandoned_task(&broker, &store, "worker", None).await;
+        append_undispatched_approval(&broker, &task_id).await;
+
+        let clients = ReaperClients {
+            registry: registry.clone(),
+            http: reqwest::Client::new(),
+            metrics: Arc::new(GatewayMetrics::default()),
+        };
+        let _handle = Reaper::spawn(broker.clone(), clients, Duration::from_millis(20));
+
+        // Several sweep ticks' worth of time, then assert the row is
+        // untouched — same pattern `a2a_tasks_hitl.rs` uses to prove a
+        // negative against a racing background worker.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let after = store
+            .get(&task_id)
+            .await
+            .unwrap()
+            .expect("task must still exist");
+        assert_eq!(
+            after.state,
+            TaskState::Working,
+            "a pending approval must leave the row non-terminal: {after:?}"
+        );
+        assert!(after.failure_reason.is_none(), "{after:?}");
+
+        let events = broker.read_events(&task_id, 0, 100).await.unwrap();
+        assert!(
+            events.iter().any(|e| e.event_type == "task_approved"),
+            "the approval itself must survive untouched: {events:?}"
+        );
+        assert!(
+            upstream.received_requests().await.unwrap().is_empty(),
+            "a deferred row must never reach the upstream agent"
+        );
+    }
+
+    /// Same guard, the other reachable shape (path 1 of the brief's three):
+    /// `InputRequired` with `parked == None` and an expired lease, from a
+    /// dispatcher killed after claiming but before the `InputRequired ->
+    /// Working` transition. `pending_approval` is a predicate over the event
+    /// log, not `TaskRecord::state`, so this is the same guard as the
+    /// `Working` case above, not a second one — this test exists to prove
+    /// that claim rather than merely assert it in a doc comment.
+    #[tokio::test]
+    async fn reaper_defers_an_input_required_task_with_an_undispatched_approval() {
+        let upstream = MockServer::start().await;
+        let store: Arc<dyn TaskStore> = Arc::new(
+            SqliteTaskStore::connect("sqlite::memory:")
+                .await
+                .expect("connect"),
+        );
+        let broker = Arc::new(TaskBroker::new(
+            store.clone(),
+            TasksMode::Broker,
+            TaskLimits::default(),
+        ));
+        let registry = Arc::new(A2aRegistry::new());
+        register_test_agent(
+            &registry,
+            "worker",
+            &format!("{}/a2a", upstream.uri()),
+            false,
+        );
+
+        let task_id = seed_abandoned_input_required_task(&broker, &store, "worker").await;
+        append_undispatched_approval(&broker, &task_id).await;
+
+        let clients = ReaperClients {
+            registry: registry.clone(),
+            http: reqwest::Client::new(),
+            metrics: Arc::new(GatewayMetrics::default()),
+        };
+        let _handle = Reaper::spawn(broker.clone(), clients, Duration::from_millis(20));
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let after = store
+            .get(&task_id)
+            .await
+            .unwrap()
+            .expect("task must still exist");
+        assert_eq!(
+            after.state,
+            TaskState::InputRequired,
+            "a pending approval must leave the row non-terminal: {after:?}"
+        );
+        assert!(after.failure_reason.is_none(), "{after:?}");
+        assert!(
+            upstream.received_requests().await.unwrap().is_empty(),
+            "a deferred row must never reach the upstream agent"
+        );
+    }
+
+    /// Important 3 (Task 18 fix round 1): pins the accepted-duplication
+    /// decision documented at `reaper.rs`'s module docs and at
+    /// `attempt_reattach_within_budget`'s `append_then_forward` call site.
+    /// A frame identical to one already in the log before the re-attach is
+    /// persisted a second time rather than suppressed — proving the
+    /// documented behaviour is the actual behaviour, not merely asserted.
+    ///
+    /// No RED evidence in the usual sense: no implementation changed for
+    /// this item (the brief's own escape hatch — "document the duplication
+    /// as accepted ... rather than implementing a dedup you do not believe
+    /// in" — was taken), so there is no prior behaviour this test could
+    /// fail against before a fix landed. What this test pins did not exist
+    /// as a named, asserted fact before this round; it is not a regression
+    /// guard against a code change that has not happened.
+    #[tokio::test]
+    async fn reaper_reattach_does_not_dedup_against_the_existing_tail() {
+        let store: Arc<dyn TaskStore> = Arc::new(
+            SqliteTaskStore::connect("sqlite::memory:")
+                .await
+                .expect("connect"),
+        );
+        let broker = Arc::new(TaskBroker::new(
+            store.clone(),
+            TasksMode::Broker,
+            TaskLimits::default(),
+        ));
+        let task_id = seed_abandoned_task(&broker, &store, "worker", Some("upstream-dup-1")).await;
+
+        // The "working" frame's `result.id` is the *local* (Synapse) task
+        // id, not `upstream-dup-1` — so `events::translate_frame` (which
+        // only rewrites an `id` matching the upstream id it is told about)
+        // has nothing to substitute, and its mandatory reserialization of
+        // an already-canonical `serde_json::Value::to_string()` is
+        // idempotent. This makes the frame this test pre-seeds below
+        // byte-for-byte identical to what the reaper will itself append
+        // after resubscribing — a deliberate choice to make the dedup
+        // question decidable by exact equality without depending on
+        // `translate_frame`'s own (non-`pub`) internals from this
+        // external test crate.
+        let working_envelope = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "id": task_id, "status": { "state": "working" } },
+        });
+        let working_frame_text = format!("data: {working_envelope}\n\n");
+        let completed_envelope = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": { "id": task_id, "status": { "state": "completed" } },
+        });
+        let completed_frame_text = format!("data: {completed_envelope}\n\n");
+
+        let upstream = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/a2a"))
+            .and(MethodIs("tasks/resubscribe"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_raw(
+                        format!("{working_frame_text}{completed_frame_text}").into_bytes(),
+                        "text/event-stream",
+                    ),
+            )
+            .mount(&upstream)
+            .await;
+
+        let registry = Arc::new(A2aRegistry::new());
+        register_test_agent(
+            &registry,
+            "worker",
+            &format!("{}/a2a", upstream.uri()),
+            true,
+        );
+
+        // Simulate the dead replica having already persisted the "working"
+        // frame above before its lease expired — the exact condition
+        // Important 3 describes: the row this reaper re-attaches to is not
+        // starting its event log from empty.
+        broker
+            .append_event(
+                &task_id,
+                &NewTaskEvent {
+                    timestamp: Utc::now(),
+                    event_type: "frame".to_string(),
+                    details: json!({
+                        "frame_b64": base64_encode(working_frame_text.as_bytes()),
+                    }),
+                },
+            )
+            .await
+            .expect("seed the dead replica's own already-persisted frame");
+
+        let clients = ReaperClients {
+            registry: registry.clone(),
+            http: reqwest::Client::new(),
+            metrics: Arc::new(GatewayMetrics::default()),
+        };
+        let _handle = Reaper::spawn(broker.clone(), clients, Duration::from_millis(20));
+
+        let after = wait_for_task_state(&store, &task_id, TaskState::is_terminal).await;
+        assert_eq!(after.state, TaskState::Completed, "{after:?}");
+
+        let events = broker.read_events(&task_id, 0, 100).await.unwrap();
+        let working_frame_b64 = base64_encode(working_frame_text.as_bytes());
+        let working_frame_count = events
+            .iter()
+            .filter(|e| {
+                e.event_type == "frame"
+                    && e.details.get("frame_b64").and_then(Value::as_str)
+                        == Some(&working_frame_b64)
+            })
+            .count();
+        assert_eq!(
+            working_frame_count, 2,
+            "the re-attach must not dedup against the dead replica's own already-persisted \
+             frame — both copies must be present: {events:?}"
+        );
+    }
+
+    /// Minimal standalone base64 encode, matching `events.rs`'s own
+    /// `FRAME_EVENT_TYPE` encoding, so
+    /// `reaper_reattach_does_not_dedup_against_the_existing_tail` can seed a
+    /// pre-existing frame in exactly the shape `translate_frame` produces
+    /// without depending on that function's own (non-`pub`) internals.
+    fn base64_encode(bytes: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    /// Important 2 (Task 18 fix round 1): a still-working upstream agent —
+    /// one whose `tasks/resubscribe` response never finishes arriving, the
+    /// normal shape of "still working", not a failure — must not pin this
+    /// reaper's sweep behind the outbound `reqwest::Client`'s own (much
+    /// longer) timeout. `Reaper::spawn`'s `sweep_interval` here is 200ms, so
+    /// `reattach_budget` grants `attempt_reattach` 100ms; the mocked
+    /// response is delayed 10s, far longer than both that budget and this
+    /// test's own 5s `wait_for_task_state` ceiling.
+    ///
+    /// RED evidence: before this round, `attempt_reattach` read `resp.
+    /// bytes()` with no timeout of its own, bounded only by the outbound
+    /// client's 120s (here, this test's `reqwest::Client::new()` has no
+    /// timeout at all, so it would wait for the full 10s delay plus
+    /// whatever `wiremock` adds). Verified live: temporarily replacing
+    /// `tokio::time::timeout(ctx.budget, ...)` in `attempt_reattach` with a
+    /// bare `.await` on the inner future made this test hang well past its
+    /// own 5s `wait_for_task_state` timeout (reverted immediately after).
+    #[tokio::test]
+    async fn expired_lease_reattach_times_out_within_its_budget_not_the_full_client_timeout() {
+        let upstream = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/a2a"))
+            .and(MethodIs("tasks/resubscribe"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_raw(
+                        b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"id\":\"ignored\",\
+                          \"status\":{\"state\":\"completed\"}}}\n\n"
+                            .to_vec(),
+                        "text/event-stream",
+                    )
+                    // Longer than this test's own `wait_for_task_state`
+                    // ceiling (5s) and far longer than `reattach_budget`
+                    // (100ms) — if the per-attempt timeout were missing,
+                    // this test would hang until this delay elapses, not
+                    // merely run slowly.
+                    .set_delay(Duration::from_secs(10)),
+            )
+            .mount(&upstream)
+            .await;
+
+        let store: Arc<dyn TaskStore> = Arc::new(
+            SqliteTaskStore::connect("sqlite::memory:")
+                .await
+                .expect("connect"),
+        );
+        let broker = Arc::new(TaskBroker::new(
+            store.clone(),
+            TasksMode::Broker,
+            TaskLimits::default(),
+        ));
+        let registry = Arc::new(A2aRegistry::new());
+        register_test_agent(
+            &registry,
+            "worker",
+            &format!("{}/a2a", upstream.uri()),
+            true,
+        );
+
+        let task_id = seed_abandoned_task(&broker, &store, "worker", Some("upstream-slow-1")).await;
+
+        let clients = ReaperClients {
+            registry: registry.clone(),
+            // No client-level timeout at all: the only thing that can cut
+            // this short is `attempt_reattach`'s own per-attempt budget.
+            http: reqwest::Client::new(),
+            metrics: Arc::new(GatewayMetrics::default()),
+        };
+        let _handle = Reaper::spawn(broker.clone(), clients, Duration::from_millis(200));
+
+        let after = wait_for_task_state(&store, &task_id, TaskState::is_terminal).await;
+        assert_eq!(
+            after.state,
+            TaskState::Failed,
+            "a re-attach that never finishes inside its budget must be treated as failed, not \
+             awaited indefinitely: {after:?}"
+        );
+        assert_eq!(after.failure_reason.as_deref(), Some("lease_expired"));
     }
 }
