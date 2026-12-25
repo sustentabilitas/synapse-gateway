@@ -56,6 +56,15 @@ pub mod rewrite;
 // feature or on `axum`.
 pub mod push;
 
+// Unconditional, for the same reason the others above are: Task 17's lease
+// lifecycle (`LeaseGuard::acquire`/`replica_id`) depends only on
+// `synapse-task-store`, `tokio`, `chrono`, and `uuid` — all unconditional
+// dependencies of this crate — so it carries no `tasks-*`/`server` gate
+// either. `tasks::dispatch` (`server`-gated) is its first in-tree consumer;
+// `tests/a2a_tasks_multireplica.rs` exercises it directly against
+// `tasks-sqlite`, with no `server` feature required to do so.
+pub mod lease;
+
 // Unconditional, for the same reason again: `EventLog` (spec §5.4, Task 10)
 // depends only on `TaskBroker`'s own passthroughs, `GatewayMetrics` (itself
 // unconditional), `base64`, `chrono` and `serde_json` — none of them gated

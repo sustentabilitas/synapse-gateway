@@ -94,7 +94,7 @@ use chrono::Utc;
 use serde_json::{json, Value};
 use synapse_a2a::A2aRegistry;
 use synapse_task_store::{
-    LeaseClaim, NewTaskEvent, ParkedRequest, TaskListFilter, TaskRecord, TaskState,
+    NewTaskEvent, ParkedRequest, TaskListFilter, TaskRecord, TaskState, TaskStoreError,
 };
 
 use crate::a2a_proxy::MAX_PARKED_BODY_BYTES;
@@ -102,6 +102,7 @@ use crate::gateway::{Gateway, RequestCtx};
 use crate::quotas::{QuotaCheck, QuotaSurface, QuotaTarget};
 
 use super::admin::re_park;
+use super::lease::LeaseGuard;
 use super::machine::{derive_event_from_envelope, TaskBroker, UpstreamEvent};
 use super::rewrite::extract_upstream_task_id;
 use super::state_to_str;
@@ -339,15 +340,26 @@ async fn re_park_unless_already_resolved(broker: &TaskBroker, task_id: &str, tak
 /// None`. Before this fix, *any* such row got a lease stamped on it,
 /// including a task the upstream agent itself put into `input-required`
 /// awaiting the client (no approval was ever given, or ever will be for
-/// this episode) — and since nothing in this round releases a lease
-/// (Ruling E; that is Task 17's), a bogus claim on a never-approved task
-/// permanently blocks any *later*, genuine approval on that same task from
-/// ever being claimed. The pre-claim lookup is only an admission filter,
-/// though: the lease CAS below remains the sole arbiter of exactly-once,
-/// so the resume payload is **re-read after the claim wins** rather than
-/// trusted from the pre-check — see [`pending_approval`]'s own docs for why
-/// a second read (not a cached one) is required once Important 2's
-/// `task_dispatched` marker exists.
+/// this episode) — and since (before Task 17) nothing released a lease, a
+/// bogus claim on a never-approved task permanently blocked any *later*,
+/// genuine approval on that same task from ever being claimed. The
+/// pre-claim lookup is only an admission filter, though: the lease CAS
+/// remains the sole arbiter of exactly-once, so the resume payload is
+/// **re-read after the claim wins** rather than trusted from the pre-check
+/// — see [`pending_approval`]'s own docs for why a second read (not a
+/// cached one) is required once Important 2's `task_dispatched` marker
+/// exists.
+///
+/// **Task 17: the claim is a [`LeaseGuard`], not a bare `claim_lease`
+/// call.** Held as a local for the rest of this function, it is released
+/// — via its `Drop` — the moment this call returns, on *every* path: a
+/// clean dispatch, a quota denial, an unreachable agent, or (closing Task
+/// 16's open Critical) a failed `InputRequired -> Working` transition that
+/// leaves the task exactly where it started. Before Task 17, that last
+/// case stranded the lease until `lease_ttl` decayed, during which any
+/// further approval on the same task was unclaimable; now the very next
+/// sweep's `claim_lease(expected: None)` succeeds as soon as this guard's
+/// release lands.
 async fn dispatch_approved(
     broker: &TaskBroker,
     clients: &DispatchClients,
@@ -365,27 +377,25 @@ async fn dispatch_approved(
     }
 
     let lease_ttl = broker.limits().lease_ttl;
-    let claim = match broker
-        .claim_lease(&record.task_id, owner, None, lease_ttl)
-        .await
-    {
-        Ok(claim) => claim,
-        Err(e) => {
-            tracing::warn!(
-                target: "synapse::tasks",
-                task_id = %record.task_id,
-                error = %e,
-                "dispatch: failed to claim lease"
-            );
-            return;
-        }
-    };
-    if matches!(claim, LeaseClaim::Conflict { .. }) {
-        // Another worker (this process or a different replica) already
-        // owns this task's dispatch. Not an error — this is the exactly-
-        // once arbiter doing its job.
-        return;
-    }
+    let _lease =
+        match LeaseGuard::acquire(broker.store_handle(), &record.task_id, owner, lease_ttl).await {
+            Ok(guard) => guard,
+            Err(TaskStoreError::LeaseConflict { .. }) => {
+                // Another worker (this process or a different replica) already
+                // owns this task's dispatch. Not an error — this is the
+                // exactly-once arbiter doing its job.
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "synapse::tasks",
+                    task_id = %record.task_id,
+                    error = %e,
+                    "dispatch: failed to claim lease"
+                );
+                return;
+            }
+        };
 
     // Re-read under the lease: the `list` snapshot that found this row may
     // be stale by now (an admin could have canceled it in the meantime).

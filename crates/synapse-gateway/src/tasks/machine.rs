@@ -501,6 +501,23 @@ impl TaskBroker {
         self.store.claim_lease(task_id, owner, expected, ttl).await
     }
 
+    /// Hands out a clone of the underlying `Arc<dyn TaskStore>` — needed by
+    /// `tasks::lease::LeaseGuard::acquire`, whose heartbeat loop and release
+    /// run in a detached `tokio::spawn`ed task that must outlive any
+    /// borrow of `self`. Every other store operation on this type takes
+    /// `&self` and returns once the single call it wraps completes; this is
+    /// the one exception, and exists only so `dispatch.rs` (and any other
+    /// `LeaseGuard` caller) can hold a lease independently of the broker
+    /// that claimed it.
+    ///
+    /// Its only in-tree caller (`tasks::dispatch`) is `server`-gated, so
+    /// under `--no-default-features` this has none — same situation as
+    /// `tasks/mod.rs`'s `state_to_str`, and the same fix.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn store_handle(&self) -> Arc<dyn TaskStore> {
+        Arc::clone(&self.store)
+    }
+
     /// Lists tasks for the admin inbox (Task 15, spec §5.5) — a plain
     /// passthrough to `TaskStore::list`, kept on the broker for the same
     /// reason `get`/`take_parked` are.

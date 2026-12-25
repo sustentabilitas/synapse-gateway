@@ -21,7 +21,7 @@
 #![cfg(all(feature = "server", feature = "tasks-sqlite"))]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -461,6 +461,9 @@ impl TaskStore for FailAppendStore {
     ) -> Result<(), TaskStoreError> {
         self.inner.heartbeat(task_id, owner, ttl).await
     }
+    async fn release_lease(&self, task_id: &str, owner: &str) -> Result<bool, TaskStoreError> {
+        self.inner.release_lease(task_id, owner).await
+    }
     async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
         self.inner.expired_leases(limit).await
     }
@@ -574,6 +577,9 @@ impl TaskStore for FailTransitionStore {
         ttl: Duration,
     ) -> Result<(), TaskStoreError> {
         self.inner.heartbeat(task_id, owner, ttl).await
+    }
+    async fn release_lease(&self, task_id: &str, owner: &str) -> Result<bool, TaskStoreError> {
+        self.inner.release_lease(task_id, owner).await
     }
     async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
         self.inner.expired_leases(limit).await
@@ -3334,6 +3340,9 @@ impl TaskStore for RacesToTerminalBeforeExpiryApply {
     ) -> Result<(), TaskStoreError> {
         self.inner.heartbeat(task_id, owner, ttl).await
     }
+    async fn release_lease(&self, task_id: &str, owner: &str) -> Result<bool, TaskStoreError> {
+        self.inner.release_lease(task_id, owner).await
+    }
     async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
         self.inner.expired_leases(limit).await
     }
@@ -3473,25 +3482,15 @@ async fn late_frame_during_expiry_does_not_trigger_a_spurious_re_park() {
 /// exactly once for a chosen task (then recovers, like `FailTransitionStore`
 /// but transient rather than permanent), reproducing the exact condition
 /// `dispatch_approved`'s `apply_and_record(Frame(Working))` call can hit
-/// after winning the lease. `claim_lease` is otherwise a faithful
-/// passthrough — a lease, once claimed, is never released by anything in
-/// this crate (Ruling E; that is Task 17's) — *except* while
-/// `simulate_future_lease_release` has been armed by the test: then an
-/// `expected: None` claim (exactly what `dispatch_approved` always passes)
-/// is rewritten to `expected: Some(current_owner)` against the real store,
-/// a legitimate CAS the existing `claim_lease` API already supports
-/// (lease renewal/transfer), rather than a new release primitive. This
-/// purely-test-side simulation stands in for the lease-reclaim mechanism
-/// Task 17 will eventually add, so this test can isolate and verify only
-/// the marker-ordering fix Important 1 is about, independent of that
-/// already-acknowledged, separately-scoped gap (round 1's Critical 1
-/// report: "a task that needs a *second* dispatch after already having one
-/// lease claimed on it stays stuck until Task 17").
+/// after winning the lease. `claim_lease` is a faithful passthrough —
+/// Task 17's `LeaseGuard` is what now actually releases the lease (via its
+/// `Drop`) once `dispatch_approved` returns after the injected failure, so
+/// this double no longer needs to simulate a release itself the way it did
+/// before Task 17 existed.
 struct TransitionFailsOnceThenRecoversStore {
     inner: Arc<dyn TaskStore>,
     target_task_id: OnceLock<String>,
     fired: AtomicBool,
-    simulate_future_lease_release: AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -3541,20 +3540,7 @@ impl TaskStore for TransitionFailsOnceThenRecoversStore {
         expected: Option<&str>,
         ttl: Duration,
     ) -> Result<LeaseClaim, TaskStoreError> {
-        match (
-            expected,
-            self.simulate_future_lease_release.load(Ordering::SeqCst),
-        ) {
-            (None, true) => match self.inner.get(task_id).await? {
-                None => Err(TaskStoreError::NotFound),
-                Some(current) => {
-                    self.inner
-                        .claim_lease(task_id, owner, current.lease_owner.as_deref(), ttl)
-                        .await
-                }
-            },
-            _ => self.inner.claim_lease(task_id, owner, expected, ttl).await,
-        }
+        self.inner.claim_lease(task_id, owner, expected, ttl).await
     }
     async fn heartbeat(
         &self,
@@ -3563,6 +3549,9 @@ impl TaskStore for TransitionFailsOnceThenRecoversStore {
         ttl: Duration,
     ) -> Result<(), TaskStoreError> {
         self.inner.heartbeat(task_id, owner, ttl).await
+    }
+    async fn release_lease(&self, task_id: &str, owner: &str) -> Result<bool, TaskStoreError> {
+        self.inner.release_lease(task_id, owner).await
     }
     async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
         self.inner.expired_leases(limit).await
@@ -3624,16 +3613,23 @@ impl TaskStore for TransitionFailsOnceThenRecoversStore {
 /// `task_approved` seq) made the approval permanently unrecoverable: it
 /// would never dispatch, never expire (`parked == None`), and never reach
 /// a terminal state — not even once the transient store failure clears, and
-/// (per the finding) not even once a future lease-reclaim mechanism
-/// (Task 17) lets the task be re-claimed, because the marker itself — not
-/// only the lease — was what blocked it.
+/// not even once Task 17's lease-reclaim mechanism lets the task be
+/// re-claimed, because the marker itself — not only the lease — was what
+/// blocked it.
+///
+/// Since Task 17, the failed attempt's `LeaseGuard` releases the lease via
+/// its own `Drop` the instant `dispatch_approved` returns (no test-side
+/// simulation needed any more, unlike the round this test was written in):
+/// the very next sweep tick's `claim_lease(expected: None)` wins the lease
+/// again and retries, with nothing holding it back but the marker-ordering
+/// bug this test actually targets.
 ///
 /// RED evidence: reverting the fix (restoring the marker-append block to
 /// its round 1 position, before `apply_and_record`) makes this test hang
 /// at `wait_for_requests`/`wait_for_task_state` — the task never reaches
 /// `Working` and upstream is never called, because the marker burned on the
-/// failing attempt permanently blocks `pending_approval` even after this
-/// test's own simulated lease-release lets the lease be re-claimed.
+/// failing attempt permanently blocks `pending_approval` even once the
+/// lease itself is reclaimed.
 #[tokio::test]
 async fn failed_transition_does_not_burn_the_dispatched_marker_so_recovery_still_dispatches() {
     let upstream = MockServer::start().await;
@@ -3646,7 +3642,6 @@ async fn failed_transition_does_not_burn_the_dispatched_marker_so_recovery_still
             inner: sqlite_store.clone(),
             target_task_id: OnceLock::new(),
             fired: AtomicBool::new(false),
-            simulate_future_lease_release: AtomicBool::new(false),
         });
     let store: Arc<dyn TaskStore> = decorated.clone();
     let (gw, broker) = build_gateway_for_dispatch_with_store(
@@ -3678,41 +3673,170 @@ async fn failed_transition_does_not_burn_the_dispatched_marker_so_recovery_still
     };
     let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
 
-    // Let the first sweep tick win the lease and hit the injected transition
-    // failure. The task must stay `InputRequired`, and — the actual
-    // Important 1 invariant — no `task_dispatched` marker must have been
-    // written for this failed attempt.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let mid = store.get(&task_id).await.unwrap().unwrap();
-    assert_eq!(
-        mid.state,
-        TaskState::InputRequired,
-        "the failed transition must not leave the task anywhere but InputRequired: {mid:?}"
-    );
-    assert!(
-        mid.lease_owner.is_some(),
-        "the lease CAS must have been won before the transition failed: {mid:?}"
-    );
-    let events_after_failure = store.read_events(&task_id, 0, 100).await.unwrap();
-    assert!(
-        !events_after_failure
-            .iter()
-            .any(|e| e.event_type == "task_dispatched"),
-        "a failed transition must not burn the task_dispatched marker: {events_after_failure:?}"
-    );
-
-    // Simulate the lease-reclaim mechanism Task 17 will eventually add
-    // (see the struct's own docs) so this test can observe the fix's real
-    // end-to-end effect — the approval dispatching once the task is
-    // reachable again — without this round adding any such mechanism
-    // itself.
-    decorated
-        .simulate_future_lease_release
-        .store(true, Ordering::SeqCst);
+    // Wait for the injected transition failure to actually fire once.
+    // Unlike before Task 17, this test cannot then pause to inspect an
+    // "only just failed, not yet recovered" snapshot: the failed attempt's
+    // `LeaseGuard` releases the lease via `Drop` as soon as
+    // `dispatch_approved` returns, and the worker's own sweep loop (still
+    // running, every 10ms) reclaims and retries with no test-side
+    // simulation needed — fast enough that any fixed sleep here would race
+    // the recovery it's trying to observe before it happens.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !decorated.fired.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the injected transition failure never fired");
 
     let after = wait_for_task_state(&store, &task_id, |s| s == TaskState::Working).await;
     assert_eq!(after.state, TaskState::Working, "{after:?}");
     wait_for_requests(&upstream, 1).await;
+
+    // The actual Important 1 invariant, checked once the task has settled:
+    // the failed attempt must not have left a stray `task_dispatched`
+    // marker of its own — recovery must have gone through exactly one
+    // successful transition and exactly one marker, not two.
+    let events = store.read_events(&task_id, 0, 100).await.unwrap();
+    let dispatched_markers = events
+        .iter()
+        .filter(|e| e.event_type == "task_dispatched")
+        .count();
+    assert_eq!(
+        dispatched_markers, 1,
+        "a failed transition must not burn its own task_dispatched marker, leaving more than \
+         one once recovery succeeds: {events:?}"
+    );
+}
+
+/// Closes Task 16's open Critical, carried into Task 17 for exactly this
+/// reason: reproduces the carry file's five-step path end to end through
+/// the real HTTP surface (not a fabricated event log) and proves it
+/// dispatches rather than being lost forever to the first turn's own,
+/// never-released lease.
+///
+/// 1. Park (the agent's own `requiresApproval`, no guardrail policy
+///    needed), approve, and let the real `DispatchWorker` claim the lease
+///    and dispatch — exactly like `approved_task_is_dispatched_with_no_
+///    live_request`.
+/// 2. The mocked upstream answers this first call with `input-required`
+///    (a follow-up question, not a park): `Frame(InputRequired)` applies,
+///    `parked` stays `None`, and — before Task 17 — the lease stays held
+///    by this first dispatch forever, because nothing released it.
+/// 3. The client answers on the *same* task (`params.message.taskId`);
+///    `resolve_existing_task_context` finds it, and `requiresApproval`
+///    parks it again.
+/// 4. A second, genuine approval lands — a new `task_approved` event whose
+///    seq exceeds the first dispatch's `task_dispatched` marker.
+/// 5. The dispatch worker's sweep must claim the lease again and perform
+///    this second dispatch — the mocked upstream's second reply
+///    (`working`) is what proves it actually happened, not merely that
+///    the admission filter let it through.
+///
+/// RED evidence: reverting `tasks::dispatch::dispatch_approved` to a bare
+/// `claim_lease` with nothing ever releasing it (this module's shape
+/// before Task 17) makes this test hang at the second `wait_for_task_
+/// state`: every sweep after step 4 sees `Conflict` against the first
+/// dispatch's own still-live owner and returns, forever — upstream never
+/// receives a second request.
+#[tokio::test]
+async fn second_approved_turn_dispatches_despite_a_lease_still_held_from_the_first() {
+    let upstream = MockServer::start().await;
+    let call_count = Arc::new(AtomicUsize::new(0));
+    {
+        let call_count = call_count.clone();
+        Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/a2a"))
+            .and(MethodIs("message/send"))
+            .respond_with(move |_req: &WireRequest| {
+                let state = match call_count.fetch_add(1, Ordering::SeqCst) {
+                    0 => "input-required",
+                    _ => "working",
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "id": "upstream-1", "status": { "state": state } }
+                }))
+            })
+            .mount(&upstream)
+            .await;
+    }
+
+    let (gw, store, broker) = build_gateway_for_dispatch(
+        "[guardrails.default]\nscanners = []\n",
+        TaskLimits::default(),
+        None,
+    )
+    .await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent_requiring_approval(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    // Step 1: park (agent_requires_approval) and approve turn 1.
+    let task_id = park_task(app.clone(), "worker", "tenant-a").await;
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "tenant-a",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    let clients = DispatchClients {
+        gateway: gw.clone(),
+        registry: registry.clone(),
+        http: reqwest::Client::new(),
+    };
+    let _handle = DispatchWorker::spawn(broker.clone(), clients, Duration::from_millis(10));
+
+    // Step 2: the worker dispatches turn 1; upstream's `input-required`
+    // reply sends the task back to `InputRequired` with no park of its
+    // own, and (pre-Task-17) a lease nothing will ever release.
+    wait_for_requests(&upstream, 1).await;
+
+    // Step 3: the client answers on the same task; `requiresApproval`
+    // parks it again.
+    let (status, body) = post_a2a_as(
+        app.clone(),
+        "worker",
+        "tenant-a",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "req-turn-2",
+            "method": "message/send",
+            "params": {
+                "message": {
+                    "role": "user",
+                    "parts": [{ "kind": "text", "text": "here is my answer" }],
+                    "taskId": task_id,
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(
+        body["result"]["status"]["state"], "input-required",
+        "{body:?}"
+    );
+
+    // Step 4: a second, genuine approval.
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "tenant-a",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    // Step 5: the sweep must dispatch the second approval rather than
+    // losing forever to the first turn's still-unreleased lease.
+    let after = wait_for_task_state(&store, &task_id, |s| s == TaskState::Working).await;
+    assert_eq!(after.state, TaskState::Working, "{after:?}");
+    wait_for_requests(&upstream, 2).await;
 }
 
 /// A `TaskStore` decorator that deterministically reproduces the exact race
@@ -3797,6 +3921,9 @@ impl TaskStore for DecoyLateFrameOnTransition {
         ttl: Duration,
     ) -> Result<(), TaskStoreError> {
         self.inner.heartbeat(task_id, owner, ttl).await
+    }
+    async fn release_lease(&self, task_id: &str, owner: &str) -> Result<bool, TaskStoreError> {
+        self.inner.release_lease(task_id, owner).await
     }
     async fn expired_leases(&self, limit: usize) -> Result<Vec<TaskRecord>, TaskStoreError> {
         self.inner.expired_leases(limit).await
