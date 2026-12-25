@@ -203,7 +203,7 @@ fn clamped_heartbeat_interval(ttl: Duration, requested: Duration) -> Duration {
 /// already passed through [`clamped_heartbeat_interval`] — so a 30s `ttl`,
 /// the production default `TaskLimits::lease_ttl`, renews on the 10s
 /// cadence `TaskLimits::heartbeat_interval` defaults to, since 10s is
-/// already under that `ttl`'s 10s floor) until it is told to stop, at which
+/// at that `ttl`'s 10s floor) until it is told to stop, at which
 /// point it makes one best-effort `release_lease` call and exits. A failed
 /// heartbeat or release is logged and swallowed — there is no caller left
 /// to report it to by the time this runs detached from whatever created
