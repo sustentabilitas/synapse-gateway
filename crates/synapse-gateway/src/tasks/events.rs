@@ -1556,7 +1556,7 @@ mod tests {
         ) -> Result<Vec<TaskEvent>, TaskStoreError> {
             let still_failing = self
                 .failures_remaining
-                .fetch_update(
+                .try_update(
                     std::sync::atomic::Ordering::SeqCst,
                     std::sync::atomic::Ordering::SeqCst,
                     |n| n.checked_sub(1),
@@ -1990,7 +1990,7 @@ mod tests {
         async fn get(&self, task_id: &str) -> Result<Option<TaskRecord>, TaskStoreError> {
             let allowed = self
                 .calls_allowed
-                .fetch_update(
+                .try_update(
                     std::sync::atomic::Ordering::SeqCst,
                     std::sync::atomic::Ordering::SeqCst,
                     |n| n.checked_sub(1),
