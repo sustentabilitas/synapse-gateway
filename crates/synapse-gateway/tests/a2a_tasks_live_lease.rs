@@ -1121,6 +1121,99 @@ async fn a_single_frame_stream_resolving_straight_to_completed_records_the_aband
     );
 }
 
+/// Important (final fix wave completion): the event and `warn!` inside
+/// `TaskBroker::record_abandoned_approval_if_any` fire unconditionally from
+/// the choke point (`apply`), but `synapse_a2a_task_approval_abandoned_
+/// total` is a per-call flag (`ApplyOutcome::approval_abandoned`) each
+/// caller must read itself — `a2a_proxy.rs`, `tasks::dispatch`, and
+/// `tasks::reaper` all do; `admin.rs`'s `cancel_task` did not. `cancel_task`
+/// only requires non-terminal (not specifically `InputRequired`), so an
+/// approved-but-undispatched row at `InputRequired`, cancelled by an
+/// operator or client, is a genuine abandonment whose event and warn fire
+/// but whose counter did not — an operator alerting on the metric alone
+/// would miss it.
+///
+/// Builds exactly that: park, approve, and — deliberately with no
+/// `DispatchWorker` ever spawned in this test, so the approval stays
+/// genuinely undispatched (no `task_dispatched` marker) — cancel via the
+/// admin route.
+///
+/// RED evidence: with the `if outcome.approval_abandoned { state.gateway.
+/// metrics.task_approval_abandoned(); }` line removed from `cancel_task`,
+/// this test's `task_approval_abandoned` *event* assertion still passes
+/// (that fires from the unconditional choke point inside `apply`, which
+/// this fix never touched), but the metric assertion fails — the counter
+/// never appears in the scrape even though the event says the approval was
+/// lost. Confirmed by commenting out that line and observing only the
+/// metric assertion fail, before restoring the fix.
+#[tokio::test]
+async fn cancelling_an_approved_undispatched_task_counts_the_abandoned_approval() {
+    let upstream = MockServer::start().await;
+    let (gw, store, _broker, _ledger, exporter) = build_gateway(
+        TasksMode::Mirror,
+        TaskLimits::default(),
+        Some(APPROVE_GUARDRAILS),
+    )
+    .await;
+    let registry = Arc::new(A2aRegistry::new());
+    register_test_agent(&registry, "worker", &format!("{}/a2a", upstream.uri()));
+    let (app, _) = apps_with_auth(gw.clone(), registry.clone(), true, GatewayAuth::disabled());
+
+    let task_id = park_task(app.clone(), "worker").await;
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/approve"),
+        "default-org",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    // Deliberately no `DispatchWorker` anywhere in this test: the approval
+    // must still be genuinely undispatched when cancel runs below, and
+    // cancel itself never calls upstream (see `admin.rs`'s module docs).
+    let (status, body) = post_admin(
+        app.clone(),
+        &format!("/internal/tasks/{task_id}/cancel"),
+        "default-org",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert!(
+        upstream.received_requests().await.unwrap().is_empty(),
+        "cancel records the decision; it must never call upstream itself"
+    );
+
+    let record = store.get(&task_id).await.unwrap().unwrap();
+    assert_eq!(record.state, TaskState::Canceled, "{record:?}");
+
+    let events = store.read_events(&task_id, 0, 100).await.unwrap();
+    assert!(
+        events.iter().any(|e| e.event_type == "task_approved"),
+        "the original approval event must still stand, undispatched: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| e.event_type == "task_dispatched"),
+        "no task_dispatched marker must ever have been appended: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_type == "task_approval_abandoned"),
+        "the loss of the approval must be recorded as an auditable event: {events:?}"
+    );
+
+    let prom = scrape(&exporter);
+    assert!(
+        prom.lines().any(|l| {
+            l.starts_with("synapse_a2a_task_approval_abandoned_total") && !l.starts_with('#')
+        }),
+        "cancelling an approved-but-undispatched task must also count the abandonment \
+         metric, not only append the event: {prom}"
+    );
+}
+
 /// Important 1 (Task 17 fix round 1): `apply_on_response` alone is not,
 /// contrary to a prior round's report, "the exact 'does this call drive
 /// the state machine' predicate" — it governs only the *unary* apply. On

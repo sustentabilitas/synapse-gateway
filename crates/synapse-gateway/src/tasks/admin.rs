@@ -411,6 +411,16 @@ async fn cancel_task(
         .await
     {
         Ok(outcome) => {
+            // Important (final fix wave completion): the choke-point event
+            // and warn inside `apply` fire unconditionally, but the metric
+            // is a per-call flag each caller must read (`a2a_proxy.rs`,
+            // `dispatch.rs`, `reaper.rs` already do) — an operator-approved,
+            // still-undispatched task cancelled here is a genuine
+            // abandonment and must be counted too, or an operator alerting
+            // on `synapse_a2a_task_approval_abandoned_total` misses it.
+            if outcome.approval_abandoned {
+                state.gateway.metrics.task_approval_abandoned();
+            }
             let updated = outcome.record;
             state
                 .gateway

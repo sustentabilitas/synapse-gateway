@@ -974,13 +974,24 @@ async fn apply_and_record(
     event: UpstreamEvent,
     before_state: Option<TaskState>,
 ) -> Option<TaskRecord> {
-    // Minor 16 (whole-branch review): `before_state`, when the caller
-    // already has a fresh record in hand (`fail_with_lease_expired`, ~20
-    // lines above `reap_one`'s own read), skips a `broker.get` this
-    // function would otherwise redo for no reason — the record cannot have
-    // changed between that read and this call, since nothing runs between
-    // them. `apply_one_frame`'s per-frame call has no such record cached
-    // (the state may have moved since the *previous* frame), so it passes
+    // Minor 16 (whole-branch review; corrected, Minor from the final fix
+    // wave completion): `before_state`, when the caller already has a
+    // fresh record in hand (`fail_with_lease_expired`, ~20 lines above
+    // `reap_one`'s own read), skips a `broker.get` this function would
+    // otherwise redo for no reason. Not because nothing can run between
+    // that read and this call — `attempt_reattach` does run between them,
+    // applying frames via this very function, so `current.state` can be
+    // stale by the time `fail_with_lease_expired` passes `Some(record.
+    // state)` — but because the staleness cannot change the outcome: the
+    // event passed here is always `UpstreamEvent::LeaseExpired`, whose
+    // `next_state` destination is always `Failed`, and the early `current.
+    // state.is_terminal()` return in `reap_one` guarantees this is only
+    // ever reached for a non-terminal `current.state`, so `before` can
+    // never equal `Failed` regardless of which snapshot it came from —
+    // `before == Some(updated.state)` below is `false` either way, and the
+    // metrics this function records on that branch fire identically.
+    // `apply_one_frame`'s per-frame call has no such record cached (the
+    // state may have moved since the *previous* frame), so it passes
     // `None` and this still reads fresh, exactly as before.
     let before = match before_state {
         Some(state) => Some(state),
