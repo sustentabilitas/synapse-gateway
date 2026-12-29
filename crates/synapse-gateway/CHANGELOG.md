@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-29
+
 ### Added
 
 - **Tenant-scoped MCP server registration: self-service routes, scope-aware resolution, and an optional durable registration store (`src/mcp_self_service.rs`, `src/mcp_gateway.rs`, `src/registry/`, `migrations/0003_mcp_registrations.sql`)**:
