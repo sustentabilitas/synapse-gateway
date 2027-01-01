@@ -107,6 +107,50 @@ def releasable_from_libs_workflow() -> set[str]:
     return found
 
 
+def crate_version(crate: str) -> str | None:
+    """The version in a crate's own manifest — the only source of truth for it."""
+    text = (CRATES / crate / "Cargo.toml").read_text(encoding="utf-8")
+    m = re.search(r'^version = "([^"]+)"', text, re.M)
+    return m.group(1) if m else None
+
+
+# Pages carrying a hand-written `| [`crate`](#anchor) | X.Y.Z |` table row.
+VERSION_TABLE_PAGES = [
+    "docs/docs/internals/workspace-crates.md",
+    "docs/i18n/es/docusaurus-plugin-content-docs/current/internals/workspace-crates.md",
+]
+
+
+def docs_version_drift() -> list[str]:
+    """Rows whose stated version disagrees with the crate's manifest.
+
+    This exists because that table has now gone stale twice in one day — once
+    listing five crates when there were eight and claiming all were published,
+    and again one release later with five of eight versions wrong. A version
+    table is genuinely useful to a reader, so the answer is not to delete it but
+    to stop it drifting silently, the same way the publish order is derived
+    rather than restated.
+    """
+    problems: list[str] = []
+    row = re.compile(r"^\| \[`(synapse-[a-z0-9-]+)`\]\(#[^)]+\) \| ([0-9]+\.[0-9]+\.[0-9]+) \|")
+    for page in VERSION_TABLE_PAGES:
+        path = REPO / page
+        if not path.is_file():
+            problems.append(f"{page}: missing")
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            m = row.match(line)
+            if not m:
+                continue
+            crate, stated = m.group(1), m.group(2)
+            actual = crate_version(crate)
+            if actual is None:
+                problems.append(f"{page}: row for unknown crate {crate}")
+            elif stated != actual:
+                problems.append(f"{page}: {crate} says {stated}, manifest says {actual}")
+    return problems
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true", help="exit 1 on an unreleasable crate")
@@ -130,6 +174,8 @@ def main() -> int:
     releasable = releasable_from_libs_workflow() | BINARY_WORKFLOWS
     missing = sorted(depended_on - releasable)
 
+    failed = False
+
     if missing:
         print("\nERROR: these crates are depended on but cannot be released:", file=sys.stderr)
         for crate in missing:
@@ -142,10 +188,25 @@ def main() -> int:
             "`no matching package named '<crate>' found`.",
             file=sys.stderr,
         )
-        return 1
+        failed = True
+    else:
+        print("\nOK: every depended-on crate is releasable.")
 
-    print("\nOK: every depended-on crate is releasable.")
-    return 0
+    drift = docs_version_drift()
+    if drift:
+        print("\nERROR: the docs version table disagrees with the manifests:", file=sys.stderr)
+        for problem in drift:
+            print(f"  {problem}", file=sys.stderr)
+        print(
+            "\nUpdate the table in docs/docs/internals/workspace-crates.md and its\n"
+            "Spanish mirror. A version bump must move the table in the same change.",
+            file=sys.stderr,
+        )
+        failed = True
+    else:
+        print("OK: the docs version table matches the manifests.")
+
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

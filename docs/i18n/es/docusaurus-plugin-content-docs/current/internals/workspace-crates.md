@@ -10,14 +10,14 @@ edición 2021 y tienen la licencia MPL-2.0. Las versiones de esta página son la
 
 | Crate | Versión | Nombre de la biblioteca | Binario | Imagen de Docker | En crates.io |
 |---|---|---|---|---|---|
-| [`synapse-gateway`](#synapse-gateway) | 3.0.1 | `synapse` | `synapse-gateway` | `sustentabilitas/synapse-gateway` | Sí |
-| [`synapse-proxy`](#synapse-proxy) | 1.0.2 | `synapse_proxy` | `synapse-proxy` | `sustentabilitas/synapse-proxy` | Sí |
+| [`synapse-gateway`](#synapse-gateway) | 3.0.2 | `synapse` | `synapse-gateway` | `sustentabilitas/synapse-gateway` | Sí |
+| [`synapse-proxy`](#synapse-proxy) | 1.0.3 | `synapse_proxy` | `synapse-proxy` | `sustentabilitas/synapse-proxy` | Sí |
 | [`synapse-context`](#synapse-context) | 2.0.0 | `synapse_context` | — | — | Sí |
 | [`synapse-a2a`](#synapse-a2a) | 2.0.0 | `synapse_a2a` | — | — | Sí |
-| [`synapse-mcp`](#synapse-mcp) | 2.0.0 | `synapse_mcp` | — | — | Sí |
-| [`synapse-registration-store`](#synapse-registration-store) | 0.1.0 | `synapse_registration_store` | — | — | **Todavía no** |
-| [`synapse-identity`](#synapse-identity) | 0.1.0 | `synapse_identity` | — | — | **Todavía no** |
-| [`synapse-task-store`](#synapse-task-store) | 0.1.0 | `synapse_task_store` | — | — | **Todavía no** |
+| [`synapse-mcp`](#synapse-mcp) | 3.0.0 | `synapse_mcp` | — | — | Sí |
+| [`synapse-registration-store`](#synapse-registration-store) | 1.0.0 | `synapse_registration_store` | — | — | **Todavía no** |
+| [`synapse-identity`](#synapse-identity) | 1.0.0 | `synapse_identity` | — | — | **Todavía no** |
+| [`synapse-task-store`](#synapse-task-store) | 1.0.0 | `synapse_task_store` | — | — | **Todavía no** |
 
 Una revisión anterior de esta página decía "Los cinco están publicados en crates.io". Las dos
 mitades dejaron de ser ciertas: hay ocho crates, y los tres más nuevos nunca se han
